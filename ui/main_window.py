@@ -10,7 +10,6 @@ from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -65,12 +64,14 @@ from features.footage.project.recovery_service import clear_recovery, load_recov
 from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, normalize_source_provider
 from features.footage.application.download_runner import DownloadRunner
 from infrastructure.browser.controller import BrowserController
+from infrastructure.browser.identity import apply_chrome_identity
 from providers.stock.envato.constants import ENVATO_HOME_URL
 from providers.stock.envato.login_check_script import CHECK_LOGIN_SCRIPT
 from infrastructure.proxy.proxy_service import proxy_signature, proxy_summary
 from ui.pages.settings_page import SettingsPage
 from features.footage.ui.queue_table import QueueTableController
 from ui.theme import APP_STYLE_SHEET, SECTION_TITLE_STYLE
+from ui.widgets.csv_dialog import choose_csv_file
 from features.footage.ui.footage_card import FootageCard
 from features.generation.application.video_runner import VideoRunner
 from features.generation.ui.video_page import VideoGenerationPage
@@ -201,6 +202,8 @@ class MainWindow(QMainWindow):
             google_flow_profile_dir(),
             profile_name="FootageFinderGoogleFlowProfile",
         )
+        # reCAPTCHA của Flow chấm browser có dấu vết QtWebEngine là "hoạt động bất thường".
+        apply_chrome_identity(self.google_flow_browser.profile)
         # Tool YTS Bridge dùng chung profile đăng nhập Google Flow (không tạo profile thứ hai cùng thư mục).
         self.flow_bridge = FlowBridgeClient(self.google_flow_browser.profile, self)
         self.video_runner = VideoRunner(self.flow_bridge, self)
@@ -247,6 +250,8 @@ class MainWindow(QMainWindow):
         self.video_page = VideoGenerationPage(self.video_runner, self.flow_bridge)
         self.video_page.log_message.connect(self._append_log)
         self.video_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
+        # Chưa đăng nhập Flow: người dùng đăng nhập trong browser của app (cùng profile với tool).
+        self.video_page.open_flow_requested.connect(lambda: self._show_google_flow_page(True, True))
         self.page_stack.addWidget(self.video_page)
         content_layout.addWidget(self.page_stack, 1)
         content_layout.addWidget(self._build_log_drawer())
@@ -926,7 +931,7 @@ class MainWindow(QMainWindow):
         self.downloader.run_finished.connect(self._on_download_finished)
 
     def _choose_csv(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Chọn file CSV", "", "CSV Files (*.csv)")
+        path = choose_csv_file(self)
         if not path:
             return
         self.csv_path_edit.setText(path)
@@ -2057,18 +2062,28 @@ class MainWindow(QMainWindow):
 
     def _confirm_close_while_generating(self) -> bool:
         active = self.video_runner.active_count()
-        answer = QMessageBox.question(
-            self,
-            "Đang tạo video VEO3",
-            f"Đang tạo {active} video trên Google Flow. Đóng app sẽ mất kết nối với các video này "
-            "(credit đã bị trừ, video có thể vẫn nằm trong Gallery Flow). Vẫn đóng?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        queued = self.video_runner.queued_count()
+        waiting = f"\nCòn {queued} video chưa tạo, lần sau mở lại CSV để tạo tiếp." if queued else ""
+        if active:
+            text = (
+                f"Đang tạo {active} video trên Google Flow.\n\n"
+                "Nếu đóng app, video đang tạo sẽ mất kết nối: credit đã bị trừ, video có thể vẫn nằm "
+                "trong Gallery Flow, và lần mở CSV sau dòng đó sẽ hiện Lỗi." + waiting
+                + "\n\nNên bấm Dừng và chờ video tải về xong rồi mới đóng app."
+            )
+        else:
+            text = "Phiên tạo video VEO3 đang chạy. Các video đã tạo xong vẫn được giữ." + waiting
+        box = QMessageBox(QMessageBox.Icon.Warning, "Đang tạo video VEO3", text, parent=self)
+        close_btn = box.addButton("Vẫn đóng app", QMessageBox.ButtonRole.DestructiveRole)
+        stay_btn = box.addButton("Ở lại", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(stay_btn)
+        box.setEscapeButton(stay_btn)
+        box.exec()
+        if box.clickedButton() is not close_btn:
             return False
-        self._append_log("WARN", f"Đóng app khi còn {active} video VEO3 đang tạo.")
-        self.video_runner.stop()
+        self._append_log("WARN", f"Đóng app khi còn {active} video VEO3 đang tạo, {queued} video chờ.")
+        # Giữ file hàng đợi để lần mở CSV sau được hỏi khôi phục.
+        self.video_runner.shutdown()
         return True
 
     def _workflow_busy(self) -> bool:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -278,14 +279,37 @@ def _recovery_paths_for_csv(csv_path: str | Path, current_path: str) -> list[Pat
     for path in sorted(recovery_dir().glob("*.json"), key=lambda item: item.stat().st_mtime):
         if path == stable_path:
             continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        saved_fingerprint = data.get("csv_fingerprint") if isinstance(data.get("csv_fingerprint"), dict) else {}
-        if saved_fingerprint.get("path") == current_path:
+        if _peek_fingerprint_path(path) == current_path:
             paths.append(path)
     return paths
+
+
+_FINGERPRINT_PATH_PATTERN = re.compile(r'"csv_fingerprint"\s*:\s*\{\s*"path"\s*:\s*("(?:[^"\\]|\\.)*")')
+_PEEK_BYTES = 8192
+
+
+def _peek_fingerprint_path(path: Path) -> str | None:
+    """Đọc csv_fingerprint.path từ đầu file thay vì parse cả file recovery (có file vài chục MB).
+
+    save_recovery ghi csv_fingerprint ngay đầu file; file không khớp mẫu thì mới parse toàn bộ.
+    """
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            head = handle.read(_PEEK_BYTES)
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = _FINGERPRINT_PATH_PATTERN.search(head)
+    if match:
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    saved_fingerprint = data.get("csv_fingerprint") if isinstance(data.get("csv_fingerprint"), dict) else {}
+    return saved_fingerprint.get("path")
 
 
 def _merge_recovery_data(base: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:

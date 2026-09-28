@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 
@@ -27,8 +28,11 @@ class ModelSpec:
     resolutions: tuple[str, ...]
     # Credit theo (resolution, duration). Theo AI Flow; dùng để ước tính, không phải số trừ thật.
     credits: dict[tuple[str, int], int]
-    # Thời gian tạo trung bình (giây) để ước tính % tiến trình.
+    # Thời gian tạo trung bình (giây) để ước tính % tiến trình: SDK không trả % thật.
     expected_seconds: int
+    # Quá thời gian này thì báo lỗi "Quá thời gian" nhưng vẫn nghe kết quả trả muộn.
+    # SDK không tự timeout (AI Flow 2026-09-28: Omni 1–2 phút, Lite/Fast 2–4 phút, Quality 5–10 phút).
+    timeout_seconds: int
 
 
 MODEL_SPECS: tuple[ModelSpec, ...] = (
@@ -41,7 +45,8 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             ("360p", 4): 4, ("360p", 6): 5, ("360p", 8): 6, ("360p", 10): 7,
             ("720p", 4): 7, ("720p", 6): 10, ("720p", 8): 12, ("720p", 10): 15,
         },
-        expected_seconds=45,
+        expected_seconds=60,
+        timeout_seconds=5 * 60,
     ),
     ModelSpec(
         display_name="Veo 3.1 - Lite",
@@ -49,7 +54,8 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         durations=(8,),
         resolutions=("720p",),
         credits={("720p", 8): 10},
-        expected_seconds=60,
+        expected_seconds=150,
+        timeout_seconds=8 * 60,
     ),
     ModelSpec(
         display_name="Veo 3.1 - Fast",
@@ -57,7 +63,8 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         durations=(8,),
         resolutions=("720p",),
         credits={("720p", 8): 20},
-        expected_seconds=75,
+        expected_seconds=180,
+        timeout_seconds=8 * 60,
     ),
     ModelSpec(
         display_name="Veo 3.1 - Quality",
@@ -65,12 +72,17 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         durations=(8,),
         resolutions=("720p",),
         credits={("720p", 8): 100},
-        expected_seconds=150,
+        expected_seconds=420,
+        timeout_seconds=15 * 60,
     ),
 )
 
-ASPECT_RATIOS = ("16:9", "9:16")
-MAX_CONCURRENCY = 3
+# Cố định theo yêu cầu dùng thực tế: 16:9, 720p (mức cao nhất SDK tải được), 1 luồng.
+ASPECT_RATIO = "16:9"
+RESOLUTION = "720p"
+CONCURRENCY = 1
+DEFAULT_DURATION = 8
+MAX_DELAY_SEC = 600
 
 
 def model_spec(display_name: str) -> ModelSpec:
@@ -81,24 +93,37 @@ def model_spec(display_name: str) -> ModelSpec:
     return MODEL_SPECS[0]
 
 
+def expected_frame_size(aspect_ratio: str = ASPECT_RATIO, resolution: str = RESOLUTION) -> tuple[int, int]:
+    """Kích thước file đúng chuẩn (đã kiểm chứng: 720p 16:9 → 1280×720, 360p 9:16 → 360×640)."""
+    short = 720 if resolution == "720p" else 360
+    long = short * 16 // 9
+    return (long, short) if aspect_ratio == "16:9" else (short, long)
+
+
 @dataclass
 class VideoSettings:
     """Cấu hình tạo video người dùng chọn trên trang VEO3."""
 
     model: str = "Veo 3.1 - Lite"
-    aspect_ratio: str = "16:9"
-    resolution: str = "720p"
-    duration: int = 8
-    concurrency: int = 2
+    duration: int = DEFAULT_DURATION
+    # Nghỉ ngẫu nhiên (giây, số nguyên) giữa hai lần gửi video.
+    delay_min: int = 10
+    delay_max: int = 20
+
+    aspect_ratio = ASPECT_RATIO
+    resolution = RESOLUTION
+    concurrency = CONCURRENCY
 
     def normalized(self) -> "VideoSettings":
         """Ép các giá trị về tổ hợp model hỗ trợ."""
         spec = model_spec(self.model)
-        resolution = self.resolution if self.resolution in spec.resolutions else spec.resolutions[-1]
-        duration = int(self.duration) if int(self.duration or 0) in spec.durations else spec.durations[-1]
-        aspect = self.aspect_ratio if self.aspect_ratio in ASPECT_RATIOS else ASPECT_RATIOS[0]
-        concurrency = max(1, min(MAX_CONCURRENCY, int(self.concurrency or 1)))
-        return VideoSettings(spec.display_name, aspect, resolution, duration, concurrency)
+        duration = int(self.duration or 0)
+        if duration not in spec.durations:
+            duration = DEFAULT_DURATION if DEFAULT_DURATION in spec.durations else spec.durations[-1]
+        low = max(0, min(MAX_DELAY_SEC, int(self.delay_min or 0)))
+        high = max(0, min(MAX_DELAY_SEC, int(self.delay_max or 0)))
+        low, high = min(low, high), max(low, high)
+        return VideoSettings(spec.display_name, duration, low, high)
 
     def credit_per_video(self) -> int:
         spec = model_spec(self.model)
@@ -115,7 +140,27 @@ class VideoSettings:
         }
 
     def label(self) -> str:
-        return f"{model_spec(self.model).short_name} · {self.resolution}"
+        return f"{model_spec(self.model).short_name} · {self.duration}s"
+
+
+@dataclass
+class GenerationFeatures:
+    """Công tắc cho các chức năng bridge/hàng đợi mới (lưu trong generation_settings.json)."""
+
+    # Ghi mã phiên vào frame tool và kiểm tra trước mỗi lời gọi (phát hiện tool bị tải lại).
+    bridge_pairing: bool = True
+    # Mở lại tool theo backoff khi lỗi tạm thời / không phản hồi quá lâu.
+    auto_reconnect: bool = True
+    # Lưu hàng đợi ra file để khôi phục sau khi app bị đóng/crash.
+    queue_persistence: bool = True
+    # Flow từ chối ("bất thường"/không trả video/giới hạn tốc độ): tự nghỉ tăng dần rồi thử 1 video,
+    # thay vì tự xóa cache/tạo lại.
+    auto_cooldown: bool = True
+
+    @classmethod
+    def from_dict(cls, data: object) -> "GenerationFeatures":
+        values = data if isinstance(data, dict) else {}
+        return cls(**{name: bool(values[name]) for name in cls.__dataclass_fields__ if name in values})
 
 
 @dataclass
@@ -135,6 +180,8 @@ class VideoJob:
     expected_seconds: int = 60
     label: str = ""
     media: dict[str, object] = field(default_factory=dict)
+    # Người dùng đã xác nhận tạo lại dù asset còn trong file inflight (có thể đã có video trên Flow).
+    allow_resubmit: bool = False
 
     @property
     def is_active(self) -> bool:
@@ -155,16 +202,42 @@ def estimate_credits(job_count: int, settings: VideoSettings) -> int:
 
 
 def classify_error(message: str) -> str:
-    """Rút gọn lỗi SDK thành lý do dễ hiểu; message gốc vẫn được lưu nguyên văn."""
+    """Rút gọn lỗi SDK thành lý do dễ hiểu; message gốc vẫn được lưu nguyên văn.
+
+    Theo AI Flow: SafetyError "Content violates safety policies", "Insufficient credits…",
+    "Unusual activity detected", ServerError "Internal server error"/"Service unavailable".
+    Message thật có thể là mã rút gọn (vd. mk`Flow.generate.video()`1080p) nên so theo từ khóa.
+    """
     text = str(message or "").lower()
     if "credit" in text:
         return "Không đủ credit"
-    if "policy" in text or "safety" in text or "blocked" in text:
+    # Gặp thật 2026-09-28 (Ultra, Veo Lite): Flow từ chối ~1s sau khi gửi, không có video.
+    if "expected object response with media" in text:
+        return "Flow không trả video"
+    if "unusual" in text or "suspicious" in text or "bất thường" in text or "captcha" in text:
+        return "Flow phát hiện bất thường"
+    if re.search(r"\bquota\b|\brate[ _-]?limit|\b429\b|too many", text):
+        return "Flow đang giới hạn tốc độ"
+    if "policy" in text or "safety" in text or "blocked" in text or "violat" in text:
         return "Prompt bị từ chối"
     if "1080p" in text or "resolution" in text:
         return "Độ phân giải không hỗ trợ"
     if "duration" in text:
         return "Thời lượng không hỗ trợ"
-    if "quota" in text or "rate" in text or "429" in text:
-        return "Flow đang giới hạn tốc độ"
+    if re.search(r"server|unavailable|\b50[0-4]\b", text):
+        return "Máy chủ Flow lỗi"
     return "Flow báo lỗi"
+
+
+# Lỗi do tạo quá nhanh: xóa cache trình duyệt (giữ cookie), nghỉ lâu hơn rồi tạo lại cùng video.
+RECOVERABLE_ERRORS = {"Flow phát hiện bất thường", "Flow đang giới hạn tốc độ", "Flow không trả video"}
+# Lỗi mà gửi tiếp chỉ lặp lại lỗi → dừng cả hàng đợi (lỗi phục hồi được mà lặp quá nhiều cũng dừng).
+HALTING_ERRORS = {"Không đủ credit"} | RECOVERABLE_ERRORS
+
+
+def error_halts_queue(reason: str) -> bool:
+    return reason in HALTING_ERRORS
+
+
+def error_is_recoverable(reason: str) -> bool:
+    return reason in RECOVERABLE_ERRORS

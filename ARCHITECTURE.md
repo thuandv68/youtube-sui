@@ -55,7 +55,7 @@ features/footage/ sở hữu SearchInputRow, StockCandidate, search/download wor
 
 ### Generation
 
-features/generation/ sở hữu VideoJob/VideoSettings, đọc dòng veo3 từ CSV, VideoRunner (hàng đợi, song song, tải về, ghi CSV, recovery inflight) và trang "Tạo video VEO3". Nó gọi Flow SDK qua providers/google_flow/bridge_client.py (tool "YTS Bridge" chạy trong Flow, trang ẩn dùng chung profile Google Flow). Ghi provider/path dùng lại features/footage/project/beat_csv_writer.py (contract CSV chung). Thiết kế: features/generation/docs/VIDEO_GENERATION.md mục 8.
+features/generation/ sở hữu VideoJob/VideoSettings, đọc dòng veo3 từ CSV, VideoRunner (hàng đợi 1 luồng, nghỉ ngẫu nhiên, tải về, ghi CSV, recovery inflight) và trang "Tạo video VEO3". Nó gọi Flow SDK qua providers/google_flow/bridge_client.py (tool "YTS Bridge" chạy trong Flow, trang ẩn dùng chung profile Google Flow). Ghi provider/path dùng lại features/footage/project/beat_csv_writer.py (contract CSV chung). Thiết kế: features/generation/docs/VIDEO_GENERATION.md mục 8.
 
 Hiện providers/google_flow/ chỉ còn phần đăng nhập Google Flow (profile browser riêng, kiểm tra login).
 

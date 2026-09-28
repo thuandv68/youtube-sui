@@ -9,7 +9,7 @@ App có menu riêng cho Tìm footage, Login Envato, Login Google Flow, Cài đ�
 ## Chức Năng Chính
 
 - Import CSV request theo beat.
-- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (tạo video trên Google Flow, lưu vào thư mục `veo3/` cạnh CSV).
+- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (tạo video trên Google Flow, lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset).
 - Search theo `visual_query` qua Envato, Pexels hoặc Pixabay tùy `provider`/settings.
 - Với video, app tự áp `min_media_length` và `max_media_length` theo từng row CSV.
 - Gom top candidate theo setting; OpenAI API scoring mặc định dùng text metadata, chỉ gửi thumbnail `detail=low` khi bật tùy chọn chấm thumbnail.
@@ -141,7 +141,6 @@ Ngoài code, project có các thư mục sau:
 | `assets/` | Icon app (`icons/app_icon.png`, các `.svg` dùng trong Settings) | Có |
 | `bin/` | `aria2c.exe` để tăng tốc download; `aria2c-docs/` là file license kèm theo | Có |
 | `examples/` | CSV đầu vào mẫu + `settings.example.json` để tra cứu tên setting | Có |
-| `tests/` | Unit test tự động: `python -m unittest discover -s tests` | Có |
 | `dev_scripts/` | Script chạy tay để debug Envato/AI, không thuộc workflow chính | Có |
 | `data/` | Toàn bộ dữ liệu runtime: DB, settings (có API key), browser profile, log, cache và recovery | **Không** |
 

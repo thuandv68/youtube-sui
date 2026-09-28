@@ -1,32 +1,41 @@
-"""Lưu cấu hình trang VEO3 và các job đang tạo dở của từng CSV."""
+"""Lưu cấu hình trang VEO3, job đang tạo dở, hàng đợi chờ gửi và khóa chạy của từng CSV."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import time
 from dataclasses import asdict
 from pathlib import Path
 
 from app.paths import recovery_dir, user_data_dir
-from features.generation.domain.models import VideoSettings
+from features.generation.domain.models import GenerationFeatures, VideoSettings
 
 DEFAULT_TOOL_URL = (
     "https://flow.google.com/project/1b70a44b-663c-4907-b39e-041384f247b0"
     "/tool/4792e94d-7973-4550-a9ef-e70b2166f054?mode=VIEW"
 )
+QUEUE_FILE_VERSION = 1
+# Khóa không được làm mới quá lâu → coi như phiên giữ khóa đã chết (crash, tắt máy).
+LOCK_STALE_SEC = 90
 
 
 def settings_path() -> Path:
     return user_data_dir() / "generation_settings.json"
 
 
-def load_generation_settings() -> tuple[VideoSettings, str]:
-    """Trả (cấu hình video, URL tool YTS Bridge)."""
+def _read_settings_file() -> dict:
     try:
         data = json.loads(settings_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        data = {}
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_generation_settings() -> tuple[VideoSettings, str]:
+    """Trả (cấu hình video, URL tool YTS Bridge)."""
+    data = _read_settings_file()
     video = data.get("video") if isinstance(data.get("video"), dict) else {}
     settings = VideoSettings(
         **{key: video[key] for key in VideoSettings.__dataclass_fields__ if key in video}
@@ -36,13 +45,29 @@ def load_generation_settings() -> tuple[VideoSettings, str]:
 
 
 def save_generation_settings(settings: VideoSettings, tool_url: str) -> None:
-    payload = {"video": asdict(settings.normalized()), "tool_url": tool_url.strip() or DEFAULT_TOOL_URL}
+    payload = _read_settings_file()
+    payload.update(video=asdict(settings.normalized()), tool_url=tool_url.strip() or DEFAULT_TOOL_URL)
     _write_json_atomic(settings_path(), payload)
 
 
+def load_generation_features() -> GenerationFeatures:
+    return GenerationFeatures.from_dict(_read_settings_file().get("features"))
+
+
+def save_generation_features(features: GenerationFeatures) -> None:
+    payload = _read_settings_file()
+    payload["features"] = asdict(features)
+    _write_json_atomic(settings_path(), payload)
+
+
+def _csv_key(csv_path: str | Path) -> str:
+    return hashlib.sha1(str(Path(csv_path).resolve()).lower().encode("utf-8")).hexdigest()[:16]
+
+
+# ---------- job đã gửi lên Flow nhưng chưa nhận video ----------
+
 def inflight_path(csv_path: str | Path) -> Path:
-    key = hashlib.sha1(str(Path(csv_path).resolve()).lower().encode("utf-8")).hexdigest()[:16]
-    return recovery_dir() / f"veo3_inflight_{key}.json"
+    return recovery_dir() / f"veo3_inflight_{_csv_key(csv_path)}.json"
 
 
 def load_inflight(csv_path: str | Path) -> dict[str, dict]:
@@ -58,12 +83,117 @@ def load_inflight(csv_path: str | Path) -> dict[str, dict]:
 def save_inflight(csv_path: str | Path, jobs: dict[str, dict]) -> None:
     path = inflight_path(csv_path)
     if not jobs:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+        _unlink(path)
         return
     _write_json_atomic(path, {"csv_path": str(Path(csv_path).resolve()), "jobs": jobs})
+
+
+# ---------- hàng đợi chưa gửi (khôi phục sau khi app bị đóng/crash) ----------
+
+def queue_path(csv_path: str | Path) -> Path:
+    return recovery_dir() / f"veo3_queue_{_csv_key(csv_path)}.json"
+
+
+def save_queue(
+    csv_path: str | Path,
+    asset_ids: list[str],
+    settings: VideoSettings,
+    tool_url: str,
+    *,
+    cooling_down: bool = False,
+    reason: str = "",
+) -> None:
+    """Ghi danh sách asset còn chờ gửi (theo thứ tự). Danh sách rỗng thì xóa file."""
+    path = queue_path(csv_path)
+    unique = list(dict.fromkeys(asset_ids))
+    if not unique:
+        _unlink(path)
+        return
+    _write_json_atomic(path, {
+        "version": QUEUE_FILE_VERSION,
+        "csv_path": str(Path(csv_path).resolve()),
+        "saved_at": time.time(),
+        "asset_ids": unique,
+        "settings": asdict(settings.normalized()),
+        "tool_url": tool_url,
+        "cooling_down": bool(cooling_down),
+        "reason": reason,
+    })
+
+
+def load_queue(csv_path: str | Path) -> dict | None:
+    """Hàng đợi đã lưu; None nếu không có hoặc file hỏng/không khớp CSV."""
+    try:
+        data = json.loads(queue_path(csv_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != QUEUE_FILE_VERSION:
+        return None
+    ids = data.get("asset_ids")
+    if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+        return None
+    if str(data.get("csv_path") or "").lower() != str(Path(csv_path).resolve()).lower():
+        return None
+    video = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+    data["settings"] = VideoSettings(
+        **{key: video[key] for key in VideoSettings.__dataclass_fields__ if key in video}
+    ).normalized()
+    data["asset_ids"] = list(dict.fromkeys(ids))
+    # File cũ (trước 2026-09-28) ghi "awaiting_verification" cho cùng trạng thái tạm dừng.
+    data["cooling_down"] = bool(data.get("cooling_down") or data.pop("awaiting_verification", False))
+    return data
+
+
+def clear_queue(csv_path: str | Path) -> None:
+    _unlink(queue_path(csv_path))
+
+
+# ---------- khóa chạy: hai cửa sổ app không cùng gửi một CSV ----------
+
+def lock_path(csv_path: str | Path) -> Path:
+    return recovery_dir() / f"veo3_lock_{_csv_key(csv_path)}.json"
+
+
+def acquire_run_lock(csv_path: str | Path, owner: str, now: float | None = None) -> tuple[bool, dict]:
+    """Giữ khóa CSV cho `owner`. Trả (False, thông tin khóa) nếu phiên khác đang giữ và còn sống."""
+    now = time.time() if now is None else now
+    current = _read_lock(csv_path)
+    if current and current.get("owner") != owner and now - float(current.get("heartbeat") or 0) < LOCK_STALE_SEC:
+        return False, current
+    info = {"owner": owner, "pid": os.getpid(), "acquired_at": now, "heartbeat": now}
+    _write_json_atomic(lock_path(csv_path), info)
+    return True, info
+
+
+def refresh_run_lock(csv_path: str | Path, owner: str, now: float | None = None) -> bool:
+    current = _read_lock(csv_path)
+    if current and current.get("owner") != owner:
+        return False
+    info = dict(current or {"owner": owner, "pid": os.getpid(), "acquired_at": time.time()})
+    info["heartbeat"] = time.time() if now is None else now
+    _write_json_atomic(lock_path(csv_path), info)
+    return True
+
+
+def release_run_lock(csv_path: str | Path, owner: str) -> None:
+    current = _read_lock(csv_path)
+    if current and current.get("owner") == owner:
+        _unlink(lock_path(csv_path))
+
+
+def _read_lock(csv_path: str | Path) -> dict | None:
+    try:
+        data = json.loads(lock_path(csv_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _unlink(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:

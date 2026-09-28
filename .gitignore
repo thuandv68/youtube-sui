@@ -14,3 +14,8 @@ dist/
 # Trang HTML chụp khi đang đăng nhập (có email/token phiên) — chỉ giữ ở máy
 providers/stock/envato/page_samples/*.html
 providers/google_flow/flow_tool_samples/*.html
+
+# Nghiên cứu độc lập, không thuộc app
+research/
+# Extension tải về để phân tích tĩnh
+captcha-extension.zip

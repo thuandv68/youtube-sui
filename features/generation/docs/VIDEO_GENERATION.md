@@ -229,22 +229,65 @@ Sau spike: cập nhật tài liệu này thành thiết kế chính thức (CSV,
 
 ## 8. Thiết kế chính thức (đã triển khai)
 
-Người dùng duyệt giao diện tối giản 2 khối ngày 2026-09-28.
+Người dùng duyệt giao diện tối giản 2 khối ngày 2026-09-28. Chỉnh cùng ngày: bỏ Từ/Đến dòng, tỷ lệ, độ phân giải, số luồng; thêm nghỉ ngẫu nhiên; lưu vào `footage/`; card chỉ hiện video của phiên.
 
 ### Luồng
 
-1. Chọn CSV → đọc các dòng `item_type=veo3` có `asset_id` và `visual_query` (prompt). Dòng có `path` tồn tại trên đĩa = đã xong.
-2. Bấm "Bắt đầu tạo" → hỏi xác nhận kèm ước tính credit → chỉ gửi các dòng **Chờ** trong phạm vi Từ/Đến dòng (số thứ tự cột `#`, đánh trên các dòng veo3).
+1. Chọn CSV → đọc **tất cả** dòng `item_type=veo3` có `asset_id` và `visual_query` (prompt). Dòng đã xong (cột `path` trỏ tới file có thật, hoặc đã có `footage/<asset_id>.mp4` phòng khi lần trước không ghi được CSV) hiện ✓ Xong trong bảng.
+2. Bấm "Bắt đầu tạo" → hỏi xác nhận kèm ước tính credit → gửi lần lượt các dòng **Chờ** theo thứ tự CSV, tức là tạo tiếp từ dòng chưa xong đầu tiên.
 3. App mở tool YTS Bridge trên một `QWebEnginePage` ẩn (dùng chung profile Google Flow của app, `setVisible(True)` để không bị throttle), dò frame có `window.ytsBridge` tối đa 60s, kiểm tra version `1.x` và đủ hàm.
-4. Gửi tối đa N job song song (`startVideo`), poll `listJobs` mỗi 5s. Job xong → `readChunk` 1MB/lần → decode → kiểm tra box MP4 → ghi `<thư mục CSV>/veo3/<asset_id>.mp4` qua file `.part` → ghi `provider=google_flow`, `path=<đường dẫn tuyệt đối>` vào CSV (atomic) → `release`.
-5. Lỗi SDK → trạng thái Lỗi, lưu message gốc + lý do rút gọn; không tự thử lại. Nút ↻ (bảng/card) hoặc "Tạo lại N video" (card đã chọn) gửi lại, luôn hỏi xác nhận credit.
-6. Dừng: ngừng gửi job mới, job đang tạo vẫn được chờ và tải về (credit đã trừ).
+4. Gửi **1 job một lúc** (`startVideo`), poll `listJobs` mỗi 5s. Job xong → `readChunk` 1MB/lần → decode → kiểm tra box MP4 → ghi `<thư mục CSV>/footage/<asset_id>.mp4` (chung thư mục với module Tìm footage) qua file `.part` → ghi `provider=google_flow`, `path=<đường dẫn tuyệt đối>` vào CSV (atomic) → `release`.
+5. Lỗi SDK → trạng thái Lỗi, lưu message gốc + lý do rút gọn; không tự thử lại. Lỗi "Không đủ credit", "Flow phát hiện bất thường" (unusual activity) hoặc "giới hạn tốc độ" → dừng gửi các video còn lại (gửi tiếp chỉ lặp lỗi, dễ bị đánh dấu tài khoản). Nút ↻ (bảng/card) hoặc "Tạo lại N video" (card đã chọn) gửi lại, luôn hỏi xác nhận credit.
+6. Sau mỗi video (xong hoặc lỗi) nghỉ ngẫu nhiên một số nguyên giây trong khoảng "Nghỉ giữa các video" rồi mới gửi video kế.
+7. Dừng: ngừng gửi job mới, job đang tạo vẫn được chờ và tải về (credit đã trừ).
+8. Khối kết quả chỉ hiện card của video tạo trong phiên hiện tại; video xong từ trước chỉ đánh dấu trong bảng.
 
 ### Recovery
 
 - Mỗi job gửi lên Flow được ghi vào `data/recovery/veo3_inflight_<hash CSV>.json` và chỉ xóa khi đã lưu video hoặc khi SDK báo lỗi (không tạo video).
 - Trang tool bị tải lại/crash, app bị đóng khi đang tạo, hoặc job biến mất khỏi `listJobs` → job thành Lỗi "Mất kết nối khi đang tạo…". Lần mở CSV sau, các asset còn trong file inflight hiện Lỗi thay vì Chờ, để người dùng kiểm tra Gallery Flow trước khi tạo lại (tránh tốn credit 2 lần).
-- Timeout một job: 12 phút.
+- Timeout theo model (SDK không tự timeout, không hủy được): Omni 5 phút, Veo Lite/Fast 8 phút, Veo Quality 15 phút. Quá thời gian → báo Lỗi "Quá thời gian", hàng đợi chạy tiếp, nhưng app vẫn theo dõi job đó: nếu Flow xong muộn trong lúc app còn chạy thì vẫn tải về và chuyển Xong.
+
+### Trạng thái nhận được từ SDK (hỏi AI Flow 2026-09-28, kiểm chứng một phần)
+
+| Câu hỏi | Trả lời | Cách app xử lý |
+|---|---|---|
+| Có % tiến độ / queued / processing? | **Không.** `Flow.generate.video` chỉ là 1 Promise: xong (base64) hoặc lỗi | % trên bảng/card là **ước tính theo thời gian** (`expected_seconds`: Omni 60s, Lite 150s, Fast 180s, Quality 420s), giữ tối đa 95% đến khi xong |
+| Có tự timeout? | **Không**, Promise treo đến khi server trả hoặc mạng đứt. Thời gian thường: Omni 1–2 phút, Lite/Fast 2–4 phút, Quality 5–10 phút+ | Timeout riêng của app, xem Recovery |
+| Lỗi trả về | Theo AI Flow: `SafetyError` "Content violates safety policies", "Insufficient credits…", "Unusual activity detected", `ServerError` "Internal server error"/"Service unavailable". Thực tế đã gặp message dạng mã rút gọn (`mk\`Flow.generate.video()\`1080p`), nên tên lỗi AI Flow nêu **chưa kiểm chứng** | Bridge giữ nguyên `error.name`/`error.message`; app phân loại theo từ khóa, luôn lưu message gốc (tooltip bảng, card, nhật ký) |
+| Tạo lỗi có trừ credit? | Theo AI Flow: không (chưa kiểm chứng) | Lỗi SDK xóa khỏi inflight, cho tạo lại bằng ↻ |
+| Chất lượng base64 | File mp4 gốc model xuất ở 720p, AI Flow ước 4–10 Mbps | App kiểm tra kích thước khung (720p 16:9 phải 1280×720), ghi Mbps vào nhật ký, sai kích thước thì cảnh báo |
+
+### Lỗi "hoạt động bất thường" (kiểm chứng 2026-09-28, tài khoản Ultra)
+
+- SDK trả `Error: Expected object response with media fields` khoảng 1–3s sau khi gửi; trên giao diện Flow là "Không thành công · Chúng tôi nhận thấy có hoạt động bất thường nào đó… Bạn chưa bị tính phí cho lượt tạo này". App phân loại "Flow không trả video".
+- Xảy ra sau 11 video (5 video nghỉ 11–17s, 6 video nghỉ 40–60s). Sau đó mọi yêu cầu (prompt khác, model Omni) đều bị từ chối, xóa HTTP cache không gỡ được, trong khi Cốc Cốc cùng tài khoản vẫn tạo được → Flow chấm điểm theo trình duyệt (reCAPTCHA), không chặn tài khoản.
+- Browser QtWebEngine mặc định lộ dấu vết: User-Agent có `QtWebEngine/6.11.1`, Client Hints chỉ có `Chromium`, 0 plugin, ngôn ngữ `en`. `infrastructure/browser/identity.py` sửa cho profile Google Flow khai giống Chrome (bỏ QtWebEngine, thêm thương hiệu Google Chrome, bật PDF viewer, `vi-VN`).
+- Khi tắt "Tự nghỉ rồi thử lại" (Tùy chọn): runner tự phục hồi: xóa HTTP cache (giữ cookie), mở lại tool, nghỉ 120s, tạo lại tối đa 2 lần/video; video lỗi đủ số lần thì bỏ qua; quá 3 lỗi liên tiếp thì dừng hàng đợi.
+- Mặc định (2026-09-28, bật "Tự nghỉ rồi thử lại"): xem mục "Bridge an toàn, hàng đợi và tự nghỉ" bên dưới. Luồng này **không gỡ được** lỗi chặn của Flow; nó chỉ ngừng gửi yêu cầu lặp lại và chờ Flow tự mở lại.
+
+### Bridge an toàn, hàng đợi và tự nghỉ (tích hợp từ `docs/research/local-bridge-study.md`)
+
+Chỉ áp dụng giữa các thành phần do dự án kiểm soát: app ↔ tool YTS Bridge (kênh `runJavaScript` của QtWebEngine, không mở cổng mạng). Phần gọi Flow SDK giữ nguyên cách cũ.
+
+- **Ghép cặp phiên** (`providers/google_flow/bridge_protocol.py`): khi thấy bridge, app ghi mã phiên ngẫu nhiên (không ghi đè được) vào frame tool; mỗi lời gọi kiểm mã trước. Iframe tool tải lại → mã mất → `page_reset` (job đang tạo báo mất kết nối, giữ inflight) thay vì gọi nhầm vào bridge mới. Đây là ràng buộc phiên, không chống được script độc hại cùng frame.
+- **Kiểm tra thông điệp**: `ok` phải là boolean; `listJobs` bỏ phần tử thiếu `jobId`/`status` lạ; `readChunk` phải là base64, đúng offset, không vượt `total`/độ dài yêu cầu. Sai → lỗi rõ ràng + dòng DIAG.
+- **Timeout / kết nối lại**: mỗi lời gọi vẫn timeout 15s; 3 lần liên tiếp không phản hồi → trạng thái "không phản hồi" (cam). Lỗi tạm thời khi mở tool (tải trang lỗi, không thấy bridge, render crash, ghép cặp lỗi) → mở lại theo backoff 5s·2ⁿ (tối đa 120s, ±20%, 5 lần) rồi mới báo lỗi. `listJobs` lỗi liên tục > 90s khi còn video đang tạo → mở lại tool (video đó báo mất kết nối, không tự gửi lại). Chưa đăng nhập / version không hợp lệ / URL sai không thử lại.
+- **Lưu và khôi phục hàng đợi**: `data/recovery/veo3_queue_<hash CSV>.json` ghi các asset chưa gửi (theo thứ tự), cấu hình, URL tool và cờ `cooling_down` (file cũ ghi `awaiting_verification` vẫn đọc được). Bấm Dừng/hết hàng đợi thì xóa; đóng app (`shutdown`), crash hoặc nghỉ hết số lần thì giữ. Mở lại CSV → banner "Khôi phục hàng đợi" (hỏi credit); chỉ khôi phục dòng còn Chờ; hàng đợi đang tạm nghỉ thì video đầu tiên là video thử.
+- **Chống gửi trùng**: một asset chỉ vào hàng đợi một lần; trước khi gửi bỏ qua nếu đã có `footage/<asset_id>.mp4` hoặc asset còn trong file inflight (trừ khi người dùng bấm ↻/Tạo lại và xác nhận, có cảnh báo tốn credit 2 lần). Khóa `veo3_lock_<hash>.json` (làm mới mỗi 5s, hết hạn 90s) chặn hai cửa sổ app cùng chạy một CSV.
+- **Tự nghỉ rồi thử lại** (thay bước "Chờ xác minh" từ 2026-09-28): lỗi "bất thường"/"không trả video"/giới hạn tốc độ → dừng gửi, đưa video vừa lỗi về đầu hàng đợi, video đang tạo vẫn được chờ/tải. App nghỉ tăng dần `COOLDOWN_STEPS_MIN` = 10 → 20 → 40 → 60 → 60 → 60 phút; hết mỗi lần nghỉ tự gửi đúng 1 video thử; thành công thì chạy tiếp và đếm lại từ đầu; thử lại bị từ chối → lần nghỉ kế tiếp; thử lỗi vì lý do khác → video kế tiếp là video thử. Hết 6 lần (~250 phút) vẫn bị từ chối → dừng, giữ file hàng đợi. Banner chỉ báo giờ thử lại và nút "Thử ngay"; không còn "Mở Flow"/"Tiếp tục" (nút "Mở Flow" chỉ còn ở banner chưa đăng nhập).
+- **Giao diện**: chấm trạng thái bridge thêm cam (đang kết nối lại có đếm lần / không phản hồi); dòng tiến độ chung (xong/tổng, video đang tạo + %, số chờ gửi, tạm dừng); banner lỗi (không kết nối được bridge, CSV đang chạy ở cửa sổ khác, chưa đăng nhập).
+- **Bật/tắt**: link "Tùy chọn" cạnh "Đổi URL tool", lưu ở `generation_settings.json` khóa `features`: `bridge_pairing`, `auto_reconnect`, `queue_persistence`, `auto_cooldown` (mặc định đều bật; khóa cũ `verification_pause` bị bỏ qua).
+
+### Log chẩn đoán
+
+- Mỗi lần chọn CSV trên trang VEO3 tạo một file `data/logs/veo3/veo3_<tên CSV>_<thời gian>.log` (giữ 30 file mới nhất). Đường dẫn file được in ở dòng đầu khung Nhật ký.
+- Ghi mọi dòng hiện trên Nhật ký (INFO/WARN/ERROR/SUCCESS) và dòng `DIAG` chỉ có trong file:
+  - môi trường (phiên bản app, Python, PySide6, Windows), CSV, thư mục output, cấu hình mỗi lần chạy, timeout theo model;
+  - bridge: mở URL, `loadFinished`, từng vòng dò frame, frame/version/hàm của bridge, đổi trạng thái, lời gọi lỗi/không phản hồi/chậm > 3s, `renderProcessTerminated`, cảnh báo/lỗi console của trang tool;
+  - mỗi job: options gửi `startVideo` (có prompt), kết quả trả về, JSON `listJobs` mỗi khi trạng thái đổi (kể cả `error.name`/`error.message` gốc), nhịp 60s cho job đang tạo, từng `readChunk`, thông tin MP4, file đã ghi, dòng CSV đã ghi, `release`, thời gian nghỉ, fail (sau bao lâu, có giữ inflight không), dừng, reset;
+  - lỗi Python bất ngờ trong callback: traceback đầy đủ (app báo "Lỗi nội bộ VEO3" trên Nhật ký thay vì im lặng).
+- base64 dài bị cắt khi ghi, log không phình to.
 
 ### Cấu trúc code
 
@@ -252,20 +295,24 @@ Người dùng duyệt giao diện tối giản 2 khối ngày 2026-09-28.
 |---|---|
 | `features/generation/domain/models.py` | `VideoJob`, `VideoSettings`, `MODEL_SPECS` (thời lượng/độ phân giải/credit/thời gian ước tính theo model), `% ước tính`, phân loại lỗi |
 | `features/generation/domain/mp4_probe.py` | Kiểm tra box MP4, đọc kích thước/thời lượng/audio |
-| `features/generation/project/csv_loader.py` | Đọc dòng veo3 từ CSV |
+| `features/generation/project/csv_loader.py` | Đọc dòng veo3 từ CSV, đường dẫn file output `footage/<asset_id>.mp4` |
 | `features/generation/project/job_store.py` | Cấu hình trang (`data/generation_settings.json`, gồm URL tool) và file inflight |
-| `features/generation/application/video_runner.py` | Hàng đợi, song song, poll, tải về, ghi file/CSV, recovery |
+| `features/generation/application/video_runner.py` | Hàng đợi 1 luồng, nghỉ ngẫu nhiên, poll, tải về, ghi file/CSV, recovery |
+| `features/generation/application/video_logger.py` | File log chẩn đoán `data/logs/veo3/` |
 | `features/generation/ui/video_page.py`, `video_card.py` | Trang 2 khối, card + lấy thumbnail (cache `data/veo3_thumbs/`) |
-| `providers/google_flow/bridge_client.py` | Trang ẩn chạy tool, dò frame, gọi bridge có timeout |
+| `providers/google_flow/bridge_client.py` | Trang ẩn chạy tool, dò frame, ghép cặp phiên, gọi bridge có timeout, kết nối lại có backoff |
+| `providers/google_flow/bridge_protocol.py` | Thuần Python: JS ghép cặp/bọc lời gọi, kiểm schema kết quả, `Backoff` |
 | `ui/main_window.py` | Chỉ nối: nút sidebar, page, bridge, runner, xác nhận khi đóng app lúc đang tạo |
 
 ### Cấu hình
 
-- Model: Omni 1.1 Flash (4/6/8/10s, 360p/720p), Veo 3.1 Lite/Fast/Quality (8s, 720p). Ô thời lượng/độ phân giải chỉ liệt kê giá trị model hỗ trợ.
-- Tỷ lệ 16:9/9:16, chạy song song 1–3.
+- Model: Omni 1.1 Flash (4/6/8/10s), Veo 3.1 Lite/Fast/Quality (8s). Thời lượng là hàng nút ngang, mặc định 8s; nút model không hỗ trợ bị mờ.
+- Cố định, không hiện trên giao diện: 16:9, 720p (mức cao nhất SDK tải được), 1 luồng.
+- Nghỉ giữa các video: từ … đến … giây (0–600), mặc định 10–20s.
 - URL tool đổi qua link "Đổi URL tool" dưới khối cấu hình; mặc định là tool đã tạo ở S0.
 
 ### Kiểm chứng
 
-- Unit test `tests/test_generation_video.py` (14 test): settings/credit, CSV, MP4 probe, runner với bridge giả (song song, lỗi SDK, bridge không sẵn sàng, dừng, mất kết nối + phát hiện lại khi mở CSV, tạo lại).
-- E2E thật 2026-09-28 qua code module: 2 video Omni 360p 4s song song, bridge sẵn sàng sau 5.8s, tạo xong 29s/35s, file 640×360 4.01s, CSV ghi đúng, dòng footage không bị động tới.
+- Thư mục `tests/` (unit test, đồ giả, smoke UI) đã bị xóa ngày 2026-09-28 theo yêu cầu; hiện không còn kiểm thử tự động cho module này.
+- E2E thật 2026-09-28 sau khi chốt 720p/1 luồng/footage: 1 video Omni 720p 4s, bridge sẵn sàng 5.2s, Flow tạo 42s, file `footage/V720_A001.mp4` 1280×720 4.011s 2.1 MB (4.5 Mbps), CSV ghi `provider=google_flow` + `path`.
+- E2E thật 2026-09-28 bản đầu: 2 video Omni 360p 4s song song, bridge sẵn sàng sau 5.8s, tạo xong 29s/35s, file 640×360 4.01s, CSV ghi đúng, dòng footage không bị động tới.

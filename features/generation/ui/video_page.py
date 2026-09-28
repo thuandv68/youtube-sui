@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
+    QButtonGroup,
     QComboBox,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -26,30 +29,53 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTableWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from app.paths import app_icon_path
-from features.generation.application.video_runner import VideoRunner, mark_lost_jobs, output_dir_for_csv
+from features.generation.application.video_runner import (
+    COOLDOWN_STEPS_MIN,
+    LOST_JOB_MESSAGE,
+    RESUBMIT_BLOCKED_MESSAGE,
+    VideoRunner,
+    mark_lost_jobs,
+)
 from features.generation.domain.models import (
-    ASPECT_RATIOS,
     JOB_DONE,
     JOB_DOWNLOADING,
     JOB_ERROR,
     JOB_GENERATING,
     JOB_PENDING,
-    MAX_CONCURRENCY,
+    MAX_DELAY_SEC,
     MODEL_SPECS,
+    GenerationFeatures,
     VideoJob,
     VideoSettings,
     estimate_credits,
     model_spec,
 )
-from features.generation.project.csv_loader import VideoCsvError, load_veo3_jobs
-from features.generation.project.job_store import load_generation_settings, save_generation_settings
+from features.generation.project.csv_loader import VideoCsvError, load_veo3_jobs, output_dir_for_csv
+from features.generation.project.job_store import (
+    clear_queue,
+    load_generation_features,
+    load_generation_settings,
+    load_queue,
+    save_generation_features,
+    save_generation_settings,
+)
 from features.generation.ui.video_card import FrameGrabber, VideoCard
-from providers.google_flow.bridge_client import BRIDGE_ERROR, BRIDGE_LOADING, BRIDGE_NOT_LOGGED_IN, BRIDGE_READY
+from providers.google_flow.bridge_client import (
+    BRIDGE_ERROR,
+    BRIDGE_LOADING,
+    BRIDGE_NOT_LOGGED_IN,
+    BRIDGE_READY,
+    BRIDGE_RECONNECTING,
+    BRIDGE_UNRESPONSIVE,
+    tool_url_problem,
+)
+from ui.widgets.csv_dialog import choose_csv_file
 
 PANEL_BG = "#0c1422"
 FIELD_STYLE = "background:#0f1726; border:1px solid #27364d; border-radius:8px; color:#f7f9ff; padding:6px 9px;"
@@ -67,6 +93,17 @@ STATUS_TEXT = {
     JOB_ERROR: ("Lỗi", "#f87171"),
 }
 BAR_COLOR = {JOB_DONE: "#4ade80", JOB_ERROR: "#f87171", JOB_GENERATING: "#8b5cf6", JOB_DOWNLOADING: "#8b5cf6"}
+ALERT_COLORS = {
+    "INFO": ("#0f2236", "#2b5b8a", "#bfdbfe"),
+    "WARN": ("#2a1f0b", "#8a6414", "#fde68a"),
+    "ERROR": ("#2a1015", "#7f1d1d", "#fecaca"),
+}
+FEATURE_LABELS = (
+    ("bridge_pairing", "Ghép cặp phiên với YTS Bridge"),
+    ("auto_reconnect", "Tự kết nối lại bridge (backoff)"),
+    ("queue_persistence", "Lưu và khôi phục hàng đợi"),
+    ("auto_cooldown", "Tự nghỉ rồi thử lại khi Flow từ chối"),
+)
 
 
 def _icon(name: str) -> QIcon:
@@ -77,11 +114,66 @@ def _icon_url(name: str) -> str:
     return (app_icon_path().parent / "tabler" / name).as_posix()
 
 
+class AlertBanner(QFrame):
+    """Thông báo cho người dùng (tạm nghỉ vì Flow từ chối, khôi phục hàng đợi, lỗi kết nối)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("VeoAlert")
+        self.kind = ""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+        top = QHBoxLayout()
+        self.text = QLabel("")
+        self.text.setWordWrap(True)
+        top.addWidget(self.text, 1)
+        close = QPushButton("×")
+        close.setFixedSize(20, 20)
+        close.setToolTip("Ẩn thông báo")
+        close.setStyleSheet("QPushButton { background:transparent; border:0; color:#8b9ab3; font-size:15px; }")
+        close.clicked.connect(self.dismiss)
+        top.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(top)
+        self.buttons = QHBoxLayout()
+        self.buttons.setSpacing(8)
+        layout.addLayout(self.buttons)
+        self.hide()
+
+    def show_message(self, kind: str, level: str, text: str, actions: list[tuple[str, Callable[[], None]]] = ()) -> None:
+        self.kind = kind
+        bg, border, fg = ALERT_COLORS.get(level, ALERT_COLORS["INFO"])
+        self.setStyleSheet(f"QFrame#VeoAlert {{ background:{bg}; border:1px solid {border}; border-radius:10px; }}")
+        self.text.setStyleSheet(f"background:transparent; color:{fg};")
+        self.text.setText(text)
+        while self.buttons.count():
+            item = self.buttons.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        for label, handler in actions:
+            button = QPushButton(label)
+            button.setStyleSheet(BUTTON_STYLE)
+            button.clicked.connect(lambda checked=False, handler=handler: handler())
+            self.buttons.addWidget(button)
+        self.buttons.addStretch(1)
+        self.show()
+
+    def hide_kind(self, kind: str) -> None:
+        if self.kind == kind:
+            self.dismiss()
+
+    def dismiss(self) -> None:
+        self.kind = ""
+        self.hide()
+
+
 class VideoGenerationPage(QWidget):
     """Trang tạo video. Chỉ render state và gửi lệnh cho VideoRunner."""
 
     log_message = Signal(str, str)
     logs_toggle_requested = Signal()
+    # Người dùng muốn mở Flow trong trình duyệt của app (cùng profile) để đăng nhập.
+    open_flow_requested = Signal()
 
     def __init__(self, runner: VideoRunner, bridge, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -93,17 +185,19 @@ class VideoGenerationPage(QWidget):
         self._row_widgets: dict[str, tuple[QProgressBar, QLabel, QPushButton]] = {}
         self._loading_settings = False
         self.settings, self.tool_url = load_generation_settings()
+        self.features = load_generation_features()
+        runner.set_options(self.features)
         self.grabber = FrameGrabber(self)
 
         self._build()
-        for spin in (self.from_spin, self.to_spin):
-            spin.valueChanged.connect(self._update_credit)
         self._apply_settings_to_controls()
         self._set_bridge_status(bridge.state, bridge.message)
 
         runner.job_changed.connect(self._on_job_changed)
         runner.log_message.connect(self.log_message)
         runner.running_changed.connect(self._on_running_changed)
+        runner.cooldown_changed.connect(self._on_cooldown_changed)
+        runner.alert.connect(lambda level, text: self.alert.show_message("alert", level, text))
         bridge.state_changed.connect(self._set_bridge_status)
 
         self._tick = QTimer(self)
@@ -191,6 +285,25 @@ class VideoGenerationPage(QWidget):
         self.credit_label.setStyleSheet("background:transparent; color:#6f7c91;")
         layout.addWidget(self.credit_label)
 
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.setStyleSheet(
+            "QProgressBar { background:#1f2b40; border:0; border-radius:2px; }"
+            " QProgressBar::chunk { background:#4ade80; border-radius:2px; }"
+        )
+        self.progress_bar.hide()
+        layout.addWidget(self.progress_bar)
+        self.progress_label = QLabel("")
+        self.progress_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setStyleSheet("background:transparent; color:#aab5c5; font-size:12px;")
+        layout.addWidget(self.progress_label)
+
+        self.alert = AlertBanner()
+        layout.addWidget(self.alert)
+
         bridge_row = QHBoxLayout()
         bridge_row.setSpacing(6)
         self.bridge_dot = QLabel("●")
@@ -207,6 +320,23 @@ class VideoGenerationPage(QWidget):
         self.tool_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.tool_btn.clicked.connect(self._edit_tool_url)
         bridge_row.addWidget(self.tool_btn)
+        self.options_btn = QToolButton()
+        self.options_btn.setText("Tùy chọn")
+        self.options_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.options_btn.setStyleSheet(
+            "QToolButton { background:transparent; border:0; color:#8b9ab3; font-size:11px; text-decoration:underline; }"
+            "QToolButton:hover { color:#c4b5fd; } QToolButton::menu-indicator { image:none; }"
+        )
+        options_menu = QMenu(self.options_btn)
+        self.feature_actions = {}
+        for name, text in FEATURE_LABELS:
+            action = options_menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(bool(getattr(self.features, name)))
+            action.toggled.connect(lambda checked, name=name: self._on_feature_toggled(name, checked))
+            self.feature_actions[name] = action
+        self.options_btn.setMenu(options_menu)
+        bridge_row.addWidget(self.options_btn)
         bridge_row.addStretch(1)
         layout.addLayout(bridge_row)
 
@@ -247,47 +377,69 @@ class VideoGenerationPage(QWidget):
             "QComboBox::down-arrow { image:url(" + _icon_url("chevron-down.svg") + "); width:12px; height:12px; }"
             "QComboBox:disabled, QSpinBox:disabled { color:#6f7c91; }"
         )
-        grid = QGridLayout(box)
-        grid.setContentsMargins(12, 12, 12, 12)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(4)
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(4)
+
+        def label(text: str) -> QLabel:
+            widget = QLabel(text)
+            widget.setStyleSheet(LABEL_STYLE)
+            return widget
 
         self.model_combo = QComboBox()
         for spec in MODEL_SPECS:
             self.model_combo.addItem(spec.display_name, spec.display_name)
-        self.aspect_combo = QComboBox()
-        for ratio in ASPECT_RATIOS:
-            self.aspect_combo.addItem(ratio, ratio)
-        self.resolution_combo = QComboBox()
-        self.duration_combo = QComboBox()
-        self.from_spin = QSpinBox()
-        self.to_spin = QSpinBox()
-        for spin in (self.from_spin, self.to_spin):
-            spin.setRange(1, 1)
+        layout.addWidget(label("Model"))
+        layout.addWidget(self.model_combo)
+        layout.addSpacing(10)
+
+        # Thời lượng: nút dàn ngang, thời lượng model không hỗ trợ thì mờ đi.
+        layout.addWidget(label("Thời lượng"))
+        segment = QFrame()
+        segment.setObjectName("VeoDuration")
+        segment.setStyleSheet(
+            "QFrame#VeoDuration { background:#0f1726; border:1px solid #27364d; border-radius:8px; }"
+            "QPushButton { background:transparent; border:1px solid transparent; border-radius:6px; color:#8b9ab3;"
+            " font-weight:600; padding:6px 0; }"
+            "QPushButton:hover { color:#f7f9ff; }"
+            "QPushButton:checked { background:#26364e; border:1px solid #3b4d6b; color:#ffffff; }"
+            "QPushButton:disabled { color:#3a475c; }"
+        )
+        seg_layout = QHBoxLayout(segment)
+        seg_layout.setContentsMargins(3, 3, 3, 3)
+        seg_layout.setSpacing(3)
+        self.duration_group = QButtonGroup(self)
+        self.duration_group.setExclusive(True)
+        self.duration_buttons: dict[int, QPushButton] = {}
+        for dur in sorted({dur for spec in MODEL_SPECS for dur in spec.durations}):
+            button = QPushButton(f"{dur}s")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.duration_group.addButton(button, dur)
+            self.duration_buttons[dur] = button
+            seg_layout.addWidget(button, 1)
+        layout.addWidget(segment)
+        layout.addSpacing(10)
+
+        layout.addWidget(label("Nghỉ giữa các video (giây, ngẫu nhiên)"))
+        delay_row = QHBoxLayout()
+        delay_row.setSpacing(8)
+        self.delay_min_spin = QSpinBox()
+        self.delay_max_spin = QSpinBox()
+        for spin in (self.delay_min_spin, self.delay_max_spin):
+            spin.setRange(0, MAX_DELAY_SEC)
             spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.concurrency_combo = QComboBox()
-        for value in range(1, MAX_CONCURRENCY + 1):
-            self.concurrency_combo.addItem(str(value), value)
-
-        def add(row: int, col: int, text: str, widget: QWidget, span: int = 1) -> None:
-            label = QLabel(text)
-            label.setStyleSheet(LABEL_STYLE)
-            grid.addWidget(label, row * 2, col, 1, span)
-            grid.addWidget(widget, row * 2 + 1, col, 1, span)
-
-        add(0, 0, "Model", self.model_combo, 3)
-        add(1, 0, "Tỷ lệ", self.aspect_combo)
-        add(1, 1, "Độ phân giải", self.resolution_combo)
-        add(1, 2, "Thời lượng", self.duration_combo)
-        add(2, 0, "Từ dòng", self.from_spin)
-        add(2, 1, "Đến dòng", self.to_spin)
-        add(2, 2, "Chạy song song", self.concurrency_combo)
-        for row in (2, 4):
-            grid.setRowMinimumHeight(row, 14)
+            spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        delay_row.addWidget(label("Từ"))
+        delay_row.addWidget(self.delay_min_spin, 1)
+        delay_row.addWidget(label("đến"))
+        delay_row.addWidget(self.delay_max_spin, 1)
+        layout.addLayout(delay_row)
 
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
-        for combo in (self.aspect_combo, self.resolution_combo, self.duration_combo, self.concurrency_combo):
-            combo.currentIndexChanged.connect(self._on_config_changed)
+        self.duration_group.idClicked.connect(lambda *_: self._on_config_changed())
+        for spin in (self.delay_min_spin, self.delay_max_spin):
+            spin.editingFinished.connect(self._on_config_changed)
         return box
 
     def _build_right(self) -> QWidget:
@@ -355,29 +507,17 @@ class VideoGenerationPage(QWidget):
         self._loading_settings = True
         self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(self.settings.model)))
         self._fill_model_options()
-        self.aspect_combo.setCurrentIndex(max(0, self.aspect_combo.findData(self.settings.aspect_ratio)))
-        self.concurrency_combo.setCurrentIndex(max(0, self.concurrency_combo.findData(self.settings.concurrency)))
+        self.delay_min_spin.setValue(self.settings.delay_min)
+        self.delay_max_spin.setValue(self.settings.delay_max)
         self._loading_settings = False
         self._update_credit()
 
     def _fill_model_options(self) -> None:
         spec = model_spec(self.model_combo.currentData())
-        wanted_res = self.settings.resolution
-        wanted_dur = self.settings.duration
-        self.resolution_combo.blockSignals(True)
-        self.duration_combo.blockSignals(True)
-        self.resolution_combo.clear()
-        for res in spec.resolutions:
-            self.resolution_combo.addItem(res, res)
-        self.duration_combo.clear()
-        for dur in spec.durations:
-            self.duration_combo.addItem(f"{dur}s", dur)
-        res_index = self.resolution_combo.findData(wanted_res)
-        dur_index = self.duration_combo.findData(wanted_dur)
-        self.resolution_combo.setCurrentIndex(res_index if res_index >= 0 else self.resolution_combo.count() - 1)
-        self.duration_combo.setCurrentIndex(dur_index if dur_index >= 0 else self.duration_combo.count() - 1)
-        self.resolution_combo.blockSignals(False)
-        self.duration_combo.blockSignals(False)
+        for dur, button in self.duration_buttons.items():
+            button.setEnabled(dur in spec.durations and not self.runner.running)
+        wanted = VideoSettings(spec.display_name, self.settings.duration).normalized().duration
+        self.duration_buttons[wanted].setChecked(True)
 
     def _on_model_changed(self) -> None:
         self._fill_model_options()
@@ -388,26 +528,43 @@ class VideoGenerationPage(QWidget):
             return
         self.settings = VideoSettings(
             model=self.model_combo.currentData(),
-            aspect_ratio=self.aspect_combo.currentData(),
-            resolution=self.resolution_combo.currentData() or "720p",
-            duration=int(self.duration_combo.currentData() or 8),
-            concurrency=int(self.concurrency_combo.currentData() or 1),
+            duration=int(self.duration_group.checkedId()),
+            delay_min=self.delay_min_spin.value(),
+            delay_max=self.delay_max_spin.value(),
         ).normalized()
+        # Nhập "từ" lớn hơn "đến" thì hiển thị lại theo giá trị đã sắp xếp.
+        self.delay_min_spin.setValue(self.settings.delay_min)
+        self.delay_max_spin.setValue(self.settings.delay_max)
         save_generation_settings(self.settings, self.tool_url)
+        # Khoảng nghỉ đổi được cả khi đang chạy, áp dụng từ lần nghỉ kế tiếp.
+        self.runner.update_delay(self.settings.delay_min, self.settings.delay_max)
         self._update_credit()
 
     def _edit_tool_url(self) -> None:
         url, ok = QInputDialog.getText(self, "URL tool YTS Bridge", "URL tool (mode=VIEW):", QLineEdit.EchoMode.Normal, self.tool_url)
         if not ok or not url.strip():
             return
+        problem = tool_url_problem(url)
+        if problem:
+            QMessageBox.warning(self, "URL tool chưa đúng", problem)
+            return
         self.tool_url = url.strip()
         save_generation_settings(self.settings, self.tool_url)
-        self.log_message.emit("INFO", f"Đã đổi URL tool YTS Bridge: {self.tool_url}")
+        self.runner.record("INFO", f"Đã đổi URL tool YTS Bridge: {self.tool_url}")
+
+    def _on_feature_toggled(self, name: str, checked: bool) -> None:
+        values = dict(vars(self.features))
+        values[name] = checked
+        self.features = GenerationFeatures(**values)
+        save_generation_features(self.features)
+        self.runner.set_options(self.features)
+        label = dict(FEATURE_LABELS)[name]
+        self.runner.record("INFO", f"{'Bật' if checked else 'Tắt'}: {label}.")
 
     # ================= CSV =================
 
     def _choose_csv(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Chọn file CSV", "", "CSV Files (*.csv)")
+        path = choose_csv_file(self)
         if path:
             self.load_csv(path)
 
@@ -425,21 +582,66 @@ class VideoGenerationPage(QWidget):
         self.jobs = jobs
         self.runner.set_project(self.csv_path)
         done = sum(1 for job in jobs if job.status == JOB_DONE)
-        for job in jobs:
-            if job.status == JOB_DONE:
-                job.label = "Có sẵn"
-        self.log_message.emit("INFO", f"CSV VEO3: {len(jobs)} dòng veo3, {done} đã có video.")
+        self.runner.record(
+            "INFO", f"CSV VEO3: {len(jobs)} dòng veo3, {done} đã xong, {len(self._pending_jobs())} chưa tạo."
+        )
         if lost:
-            self.log_message.emit("WARN", f"{lost} video lần trước bị ngắt khi đang tạo; kiểm tra Gallery Flow trước khi tạo lại.")
-        for spin in (self.from_spin, self.to_spin):
-            spin.blockSignals(True)
-            spin.setRange(1, len(jobs))
-            spin.blockSignals(False)
-        self.from_spin.setValue(1)
-        self.to_spin.setValue(len(jobs))
+            names = ", ".join(job.asset_id for job in jobs if job.status == JOB_ERROR)
+            self.runner.record("WARN", f"{lost} video lần trước bị ngắt khi đang tạo ({names}); kiểm tra Gallery Flow trước khi tạo lại.")
         self._populate_table()
         self._rebuild_cards()
+        self.alert.dismiss()
+        self._offer_restore_queue()
         self._sync_controls()
+
+    def _offer_restore_queue(self) -> None:
+        """Hàng đợi còn lưu từ phiên trước (app bị đóng/crash): hỏi người dùng có chạy tiếp không."""
+        if self.csv_path is None or not self.features.queue_persistence:
+            return
+        saved = load_queue(self.csv_path)
+        if not saved:
+            return
+        by_id = {job.asset_id: job for job in self.jobs}
+        restorable = [by_id[a] for a in saved["asset_ids"] if a in by_id and by_id[a].status == JOB_PENDING]
+        if not restorable:
+            clear_queue(self.csv_path)
+            return
+        saved_at = datetime.fromtimestamp(float(saved.get("saved_at") or 0)).strftime("%H:%M %d/%m")
+        waiting = (
+            " Phiên trước đang tạm nghỉ vì Flow từ chối; video đầu tiên sẽ là video thử."
+            if saved.get("cooling_down") else ""
+        )
+        self.runner.record("INFO", f"Có hàng đợi lưu lúc {saved_at}: {len(restorable)} video chưa gửi.{waiting}")
+
+        def restore() -> None:
+            self._restore_queue(saved, restorable)
+
+        def discard() -> None:
+            if self.csv_path is not None:
+                clear_queue(self.csv_path)
+            self.alert.dismiss()
+
+        self.alert.show_message(
+            "restore", "INFO",
+            f"Hàng đợi chưa xong từ phiên trước (lưu lúc {saved_at}): {len(restorable)} video.{waiting}",
+            [("Khôi phục hàng đợi", restore), ("Bỏ", discard)],
+        )
+
+    def _restore_queue(self, saved: dict, jobs: list[VideoJob]) -> None:
+        if self.runner.running:
+            return
+        jobs = [job for job in jobs if job.status == JOB_PENDING]
+        if not jobs:
+            self.alert.dismiss()
+            return
+        self.settings = saved["settings"]
+        self.tool_url = str(saved.get("tool_url") or self.tool_url)
+        self._apply_settings_to_controls()
+        if not self._confirm_credit(len(jobs), "Khôi phục hàng đợi"):
+            return
+        save_generation_settings(self.settings, self.tool_url)
+        self.alert.dismiss()
+        self.runner.enqueue(jobs, self.settings, self.tool_url, probe_first=bool(saved.get("cooling_down")))
 
     # ================= bảng =================
 
@@ -504,9 +706,12 @@ class VideoGenerationPage(QWidget):
         )
         text, fg = STATUS_TEXT.get(job.status, ("", "#6f7c91"))
         if job.status == JOB_GENERATING:
-            text = f"{progress}%"
+            text = f"Thử · {progress}%" if self.runner.is_probe(job) else f"{progress}%"
         elif job.status == JOB_PENDING and self.runner.is_queued(job):
-            text = "Trong hàng đợi"
+            if self.runner.cooling_down:
+                text, fg = "Chờ thử lại", "#facc15"
+            else:
+                text = "Trong hàng đợi"
         status.setText(text)
         status.setStyleSheet(f"background:transparent; color:{fg}; font-size:12px;")
         status.setToolTip(job.error if job.status == JOB_ERROR else "")
@@ -519,17 +724,40 @@ class VideoGenerationPage(QWidget):
         if errors:
             text += f" · {errors} lỗi"
         self.summary_label.setText(text)
+        self._update_progress()
+
+    def _update_progress(self, now: float | None = None) -> None:
+        """Tiến độ chung: số video xong, video đang tạo (% ước tính), số video còn chờ gửi."""
+        total = len(self.jobs)
+        done = sum(1 for job in self.jobs if job.status == JOB_DONE)
+        self.progress_bar.setValue(int(done * 100 / total) if total else 0)
+        self.progress_bar.setVisible(bool(total))
+        if not self.runner.running:
+            self.progress_label.setText("")
+            return
+        now = now or time.time()
+        parts = [f"{done}/{total} xong"]
+        for job in self.jobs:
+            if job.status in {JOB_GENERATING, JOB_DOWNLOADING}:
+                state = "tải về" if job.status == JOB_DOWNLOADING else f"{job.progress(now)}%"
+                parts.append(f"đang tạo {job.asset_id} ({state})")
+        queued = self.runner.queued_count()
+        if queued:
+            parts.append(f"{queued} chờ gửi")
+        if self.runner.cooling_down:
+            parts.append(f"tạm nghỉ, thử lại lúc {self._cooldown_at()}")
+        elif self.runner.stopping:
+            parts.append("đang dừng")
+        self.progress_label.setText(" · ".join(parts))
 
     # ================= card =================
 
     def _rebuild_cards(self) -> None:
+        """Card chỉ hiển thị video tạo trong phiên này; video xong từ trước chỉ đánh dấu trong bảng."""
         for card in self.cards.values():
             card.setParent(None)
             card.deleteLater()
         self.cards.clear()
-        for job in self.jobs:
-            if job.status != JOB_PENDING:
-                self._ensure_card(job)
         self._relayout_cards()
         self._update_selection()
 
@@ -604,6 +832,7 @@ class VideoGenerationPage(QWidget):
         if not self.runner.running:
             return
         now = time.time()
+        self._update_progress(now)
         for job in self.jobs:
             if job.status in {JOB_GENERATING, JOB_DOWNLOADING}:
                 self._refresh_row(job, now)
@@ -611,42 +840,81 @@ class VideoGenerationPage(QWidget):
                 if card is not None:
                     card.refresh(now)
 
+    def _cooldown_at(self) -> str:
+        return datetime.fromtimestamp(self.runner.cooldown_until).strftime("%H:%M") if self.runner.cooldown_until else "--:--"
+
+    def _on_cooldown_changed(self, waiting: bool, reason: str) -> None:
+        if waiting:
+            self.alert.show_message(
+                "cooldown", "WARN",
+                f"Flow báo: {reason}. App tạm nghỉ (lần {self.runner.cooldown_attempt}/{len(COOLDOWN_STEPS_MIN)}), "
+                f"{self._cooldown_at()} tự gửi thử 1 video; thành công thì chạy tiếp. "
+                "Video đang tạo vẫn được chờ và tải về.\n"
+                "Không cần thao tác gì. Bấm \"Thử ngay\" nếu muốn thử sớm.",
+                [("Thử ngay", self._retry_now)],
+            )
+        else:
+            self.alert.hide_kind("cooldown")
+        self._sync_controls()
+        for job in self.jobs:
+            self._refresh_row(job)
+        self._update_progress()
+
+    def _retry_now(self) -> None:
+        self.alert.hide_kind("cooldown")
+        self.runner.retry_now()
+        for job in self.jobs:
+            self._refresh_row(job)
+
     def _on_running_changed(self, running: bool) -> None:
         self._sync_controls()
+        self._update_progress()
         for job in self.jobs:
             self._refresh_row(job)
         if not running:
             done = sum(1 for job in self.jobs if job.status == JOB_DONE)
-            self.log_message.emit("INFO", f"VEO3: {done}/{len(self.jobs)} video đã có.")
+            self.runner.record("INFO", f"VEO3: {done}/{len(self.jobs)} video đã có.")
 
     def _set_bridge_status(self, state: str, message: str) -> None:
         color = {
             BRIDGE_READY: "#4ade80",
             BRIDGE_LOADING: "#facc15",
+            BRIDGE_RECONNECTING: "#fb923c",
+            BRIDGE_UNRESPONSIVE: "#fb923c",
             BRIDGE_ERROR: "#f87171",
             BRIDGE_NOT_LOGGED_IN: "#f87171",
         }.get(state, "#6f7c91")
         self.bridge_dot.setStyleSheet(f"background:transparent; color:{color}; font-size:10px;")
         self.bridge_label.setText(message or "YTS Bridge chưa kết nối")
+        self.bridge_label.setToolTip(message)
+        if state == BRIDGE_NOT_LOGGED_IN:
+            self.alert.show_message(
+                "login", "ERROR", "Chưa đăng nhập Google Flow trong app. Đăng nhập rồi bấm Bắt đầu tạo lại.",
+                [("Mở Flow", self.open_flow_requested.emit)],
+            )
+        elif state == BRIDGE_READY:
+            self.alert.hide_kind("login")
 
     # ================= lệnh =================
 
-    def _pending_in_range(self) -> list[VideoJob]:
-        low, high = sorted((self.from_spin.value(), self.to_spin.value()))
-        return [job for job in self.jobs if low <= job.index <= high and job.status == JOB_PENDING]
+    def _pending_jobs(self) -> list[VideoJob]:
+        """Các dòng chưa tạo theo thứ tự CSV: bấm Bắt đầu sẽ tạo tiếp từ dòng chưa xong đầu tiên."""
+        return [job for job in self.jobs if job.status == JOB_PENDING]
 
     def _update_credit(self) -> None:
-        count = len(self._pending_in_range()) if self.jobs else 0
+        count = len(self._pending_jobs()) if self.jobs else 0
         credits = estimate_credits(count, self.settings)
         self.credit_label.setText(f"{count} video · ước tính {credits} credit" if self.jobs else "")
         self._sync_controls()
 
-    def _confirm_credit(self, count: int, title: str) -> bool:
+    def _confirm_credit(self, count: int, title: str, warning: str = "") -> bool:
         credits = estimate_credits(count, self.settings)
         answer = QMessageBox.question(
             self,
             title,
-            f"Tạo {count} video bằng {self.settings.model} ({self.settings.resolution}, {self.settings.duration}s).\n"
+            (warning + "\n\n" if warning else "")
+            + f"Tạo {count} video bằng {self.settings.model} ({self.settings.resolution}, {self.settings.duration}s, "
+            f"nghỉ {self.settings.delay_min}-{self.settings.delay_max}s giữa các video).\n"
             f"Ước tính {credits} credit. Tiếp tục?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
@@ -654,7 +922,9 @@ class VideoGenerationPage(QWidget):
         return answer == QMessageBox.StandardButton.Yes
 
     def _start_all(self) -> None:
-        jobs = self._pending_in_range()
+        # Ô "nghỉ" vừa gõ mà chưa rời ô thì chưa lưu: đọc lại toàn bộ ô cấu hình trước khi chạy.
+        self._on_config_changed()
+        jobs = self._pending_jobs()
         if not jobs or not self._confirm_credit(len(jobs), "Bắt đầu tạo video"):
             return
         save_generation_settings(self.settings, self.tool_url)
@@ -663,9 +933,15 @@ class VideoGenerationPage(QWidget):
     def _retry_job(self, job: VideoJob) -> None:
         if job.is_active or self.runner.is_queued(job):
             return
-        if not self._confirm_credit(1, f"Tạo lại {job.asset_id}"):
+        warning = ""
+        if job.error in (LOST_JOB_MESSAGE, RESUBMIT_BLOCKED_MESSAGE) or job.error.startswith("Quá thời gian"):
+            warning = (
+                f"{job.asset_id} đã được gửi lên Flow trước đó và app chưa nhận được video. "
+                "Hãy kiểm tra Gallery Flow trước; tạo lại có thể tốn credit hai lần."
+            )
+        if not self._confirm_credit(1, f"Tạo lại {job.asset_id}", warning):
             return
-        self.runner.enqueue([job], self.settings, self.tool_url)
+        self.runner.enqueue([job], self.settings, self.tool_url, allow_resubmit=True)
 
     def _regenerate_selected(self) -> None:
         cards = [card for card in self.cards.values() if card.is_selected()]
@@ -673,7 +949,7 @@ class VideoGenerationPage(QWidget):
             return
         for card in cards:
             card.set_selected(False)
-        self.runner.enqueue([card.job for card in cards], self.settings, self.tool_url)
+        self.runner.enqueue([card.job for card in cards], self.settings, self.tool_url, allow_resubmit=True)
         self._update_selection()
 
     def _stop(self) -> None:
@@ -695,12 +971,17 @@ class VideoGenerationPage(QWidget):
 
     def _sync_controls(self) -> None:
         running = self.runner.running
-        has_pending = bool(self.jobs) and bool(self._pending_in_range())
+        has_pending = bool(self.jobs) and bool(self._pending_jobs())
         self.start_btn.setEnabled(not running and has_pending)
-        self.start_btn.setText("Đang tạo..." if running else "Bắt đầu tạo")
+        if running and self.runner.cooling_down:
+            self.start_btn.setText("Đang tạm nghỉ...")
+        else:
+            self.start_btn.setText("Đang tạo..." if running else "Bắt đầu tạo")
         self.stop_btn.setEnabled(running and not self.runner.stopping)
         self.stop_btn.setText("Đang dừng..." if self.runner.stopping else "Dừng")
-        for widget in (self.csv_btn, self.model_combo, self.aspect_combo, self.resolution_combo,
-                       self.duration_combo, self.concurrency_combo, self.from_spin, self.to_spin, self.tool_btn):
+        for widget in (self.csv_btn, self.model_combo, self.tool_btn):
             widget.setEnabled(not running)
+        spec = model_spec(self.settings.model)
+        for dur, button in self.duration_buttons.items():
+            button.setEnabled(not running and dur in spec.durations)
         self.open_dir_btn.setEnabled(self.csv_path is not None)

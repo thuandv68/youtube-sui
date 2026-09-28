@@ -6,6 +6,7 @@ import csv
 from pathlib import Path
 
 from features.generation.domain.models import JOB_DONE, VideoJob
+from infrastructure.downloads.renamer import sanitize_filename_part
 
 
 class VideoCsvError(ValueError):
@@ -14,10 +15,26 @@ class VideoCsvError(ValueError):
 
 ITEM_TYPE_COLUMNS = ("item_type", "itemType", "itemtype")
 VEO3_ITEM_TYPE = "veo3"
+# Video VEO3 nằm chung thư mục footage cạnh CSV, giống module Tìm footage.
+OUTPUT_DIR_NAME = "footage"
+
+
+def output_dir_for_csv(csv_path: str | Path) -> Path:
+    return Path(csv_path).resolve().parent / OUTPUT_DIR_NAME
+
+
+def video_path_for(csv_path: str | Path, asset_id: str, ext: str = "mp4") -> Path:
+    """File video của một asset: `<thư mục CSV>/footage/<asset_id>.mp4`."""
+    name = sanitize_filename_part(asset_id) or "asset"
+    return output_dir_for_csv(csv_path) / f"{name}.{ext}"
 
 
 def load_veo3_jobs(path: str | Path) -> list[VideoJob]:
-    """Trả danh sách job theo thứ tự CSV; dòng đã có `path` tồn tại trên đĩa được coi là xong."""
+    """Trả danh sách job theo thứ tự CSV.
+
+    Dòng được coi là xong khi cột `path` trỏ tới file có thật, hoặc đã có
+    `footage/<asset_id>.mp4` (phòng khi lần trước tải xong nhưng không ghi được CSV).
+    """
     csv_path = Path(path)
     if not csv_path.is_file():
         raise VideoCsvError(f"Không tìm thấy file CSV: {csv_path}")
@@ -42,8 +59,8 @@ def load_veo3_jobs(path: str | Path) -> list[VideoJob]:
             if not asset_id or not prompt:
                 continue
             job = VideoJob(index=len(jobs) + 1, row_number=row_number, asset_id=asset_id, prompt=prompt)
-            existing = (raw.get("path") or "").strip()
-            if existing and Path(existing).is_file():
+            existing = _existing_video(csv_path, asset_id, (raw.get("path") or "").strip())
+            if existing:
                 job.status = JOB_DONE
                 job.path = existing
             jobs.append(job)
@@ -51,6 +68,13 @@ def load_veo3_jobs(path: str | Path) -> list[VideoJob]:
     if not jobs:
         raise VideoCsvError("CSV không có dòng item_type=veo3 nào có asset_id và visual_query.")
     return jobs
+
+
+def _existing_video(csv_path: Path, asset_id: str, recorded: str) -> str:
+    if recorded and Path(recorded).is_file():
+        return recorded
+    default = video_path_for(csv_path, asset_id)
+    return str(default) if default.is_file() else ""
 
 
 def _item_type(raw: dict[str, str]) -> str:
