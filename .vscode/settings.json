@@ -1,0 +1,21 @@
+{
+    "files.exclude": {
+        "**/__pycache__": true,
+        "**/*.pyc": true,
+        "build": true,
+        "dist": true,
+        "data/footage_finder_ai": true,
+        "output/api_capture": true,
+        "output/detail_metadata_fetch": true,
+        "output/detail_true_fetch": true
+    },
+    "search.exclude": {
+        "**/__pycache__": true,
+        "build": true,
+        "dist": true,
+        "data/footage_finder_ai": true,
+        "output/api_capture": true,
+        "output/detail_metadata_fetch": true,
+        "output/detail_true_fetch": true
+    }
+}

@@ -1,0 +1,706 @@
+"""Trang "Tạo video VEO3": danh sách + cấu hình bên trái, card kết quả bên phải."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QAbstractSpinBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.paths import app_icon_path
+from features.generation.application.video_runner import VideoRunner, mark_lost_jobs, output_dir_for_csv
+from features.generation.domain.models import (
+    ASPECT_RATIOS,
+    JOB_DONE,
+    JOB_DOWNLOADING,
+    JOB_ERROR,
+    JOB_GENERATING,
+    JOB_PENDING,
+    MAX_CONCURRENCY,
+    MODEL_SPECS,
+    VideoJob,
+    VideoSettings,
+    estimate_credits,
+    model_spec,
+)
+from features.generation.project.csv_loader import VideoCsvError, load_veo3_jobs
+from features.generation.project.job_store import load_generation_settings, save_generation_settings
+from features.generation.ui.video_card import FrameGrabber, VideoCard
+from providers.google_flow.bridge_client import BRIDGE_ERROR, BRIDGE_LOADING, BRIDGE_NOT_LOGGED_IN, BRIDGE_READY
+
+PANEL_BG = "#0c1422"
+FIELD_STYLE = "background:#0f1726; border:1px solid #27364d; border-radius:8px; color:#f7f9ff; padding:6px 9px;"
+LABEL_STYLE = "background:transparent; color:#6f7c91; font-size:11px;"
+BUTTON_STYLE = (
+    "QPushButton { background:#1d2a3d; border:1px solid #34445e; border-radius:8px; color:#f7f9ff; padding:7px 13px; font-weight:600; }"
+    "QPushButton:hover { background:#26364e; }"
+    "QPushButton:disabled { background:#172235; color:#6f7c91; border:1px solid #26364d; }"
+)
+STATUS_TEXT = {
+    JOB_PENDING: ("Chờ", "#6f7c91"),
+    JOB_GENERATING: ("", "#a78bfa"),
+    JOB_DOWNLOADING: ("Tải về", "#a78bfa"),
+    JOB_DONE: ("✓ Xong", "#4ade80"),
+    JOB_ERROR: ("Lỗi", "#f87171"),
+}
+BAR_COLOR = {JOB_DONE: "#4ade80", JOB_ERROR: "#f87171", JOB_GENERATING: "#8b5cf6", JOB_DOWNLOADING: "#8b5cf6"}
+
+
+def _icon(name: str) -> QIcon:
+    return QIcon(str(app_icon_path().parent / "tabler" / name))
+
+
+def _icon_url(name: str) -> str:
+    return (app_icon_path().parent / "tabler" / name).as_posix()
+
+
+class VideoGenerationPage(QWidget):
+    """Trang tạo video. Chỉ render state và gửi lệnh cho VideoRunner."""
+
+    log_message = Signal(str, str)
+    logs_toggle_requested = Signal()
+
+    def __init__(self, runner: VideoRunner, bridge, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.runner = runner
+        self.bridge = bridge
+        self.jobs: list[VideoJob] = []
+        self.csv_path: Path | None = None
+        self.cards: dict[str, VideoCard] = {}
+        self._row_widgets: dict[str, tuple[QProgressBar, QLabel, QPushButton]] = {}
+        self._loading_settings = False
+        self.settings, self.tool_url = load_generation_settings()
+        self.grabber = FrameGrabber(self)
+
+        self._build()
+        for spin in (self.from_spin, self.to_spin):
+            spin.valueChanged.connect(self._update_credit)
+        self._apply_settings_to_controls()
+        self._set_bridge_status(bridge.state, bridge.message)
+
+        runner.job_changed.connect(self._on_job_changed)
+        runner.log_message.connect(self.log_message)
+        runner.running_changed.connect(self._on_running_changed)
+        bridge.state_changed.connect(self._set_bridge_status)
+
+        self._tick = QTimer(self)
+        self._tick.setInterval(1000)
+        self._tick.timeout.connect(self._refresh_active)
+        self._tick.start()
+        self._sync_controls()
+
+    # ================= dựng giao diện =================
+
+    def _build(self) -> None:
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(1)
+        splitter.setStyleSheet("QSplitter::handle { background:#1b283b; }")
+        splitter.addWidget(self._build_left())
+        splitter.addWidget(self._build_right())
+        splitter.setSizes([440, 900])
+        layout.addWidget(splitter, 1)
+
+    def _build_left(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("VeoLeft")
+        panel.setStyleSheet(f"QFrame#VeoLeft {{ background:{PANEL_BG}; border:0; }}")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(12)
+
+        file_row = QHBoxLayout()
+        self.csv_edit = QLineEdit()
+        self.csv_edit.setReadOnly(True)
+        self.csv_edit.setPlaceholderText("Chọn file CSV project")
+        self.csv_edit.setMinimumHeight(34)
+        self.csv_edit.setStyleSheet("background:#0b1220; border:1px solid #233047; border-radius:8px; color:#aab5c5; padding:7px 10px;")
+        file_row.addWidget(self.csv_edit, 1)
+        self.csv_btn = QPushButton("Chọn CSV")
+        self.csv_btn.setIcon(_icon("folder-open.svg"))
+        self.csv_btn.setIconSize(QSize(16, 16))
+        self.csv_btn.setMinimumHeight(34)
+        self.csv_btn.setStyleSheet(BUTTON_STYLE)
+        self.csv_btn.clicked.connect(self._choose_csv)
+        file_row.addWidget(self.csv_btn)
+        layout.addLayout(file_row)
+
+        head = QHBoxLayout()
+        title = QLabel("Danh sách VEO3")
+        title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:15px; font-weight:700;")
+        head.addWidget(title)
+        head.addStretch(1)
+        self.summary_label = QLabel("")
+        self.summary_label.setStyleSheet("background:transparent; color:#6f7c91;")
+        head.addWidget(self.summary_label)
+        layout.addLayout(head)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["#", "ASSET", "TIẾN TRÌNH", "TRẠNG THÁI"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.table.setColumnWidth(0, 44)
+        self.table.setColumnWidth(1, 108)
+        self.table.setColumnWidth(3, 96)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setStyleSheet(
+            "QTableWidget { background:#0f1726; border:1px solid #27364d; border-radius:10px; color:#d6deee; }"
+            "QTableWidget::item { border-bottom:1px solid #172338; padding-left:6px; }"
+            "QHeaderView::section { background:#111a2a; color:#6f7c91; border:0; border-bottom:1px solid #27364d;"
+            " padding:7px 6px; font-size:11px; font-weight:700; }"
+        )
+        layout.addWidget(self.table, 1)
+
+        layout.addWidget(self._build_config_box())
+
+        self.credit_label = QLabel("")
+        self.credit_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.credit_label.setStyleSheet("background:transparent; color:#6f7c91;")
+        layout.addWidget(self.credit_label)
+
+        bridge_row = QHBoxLayout()
+        bridge_row.setSpacing(6)
+        self.bridge_dot = QLabel("●")
+        bridge_row.addStretch(1)
+        bridge_row.addWidget(self.bridge_dot)
+        self.bridge_label = QLabel("")
+        self.bridge_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
+        bridge_row.addWidget(self.bridge_label)
+        self.tool_btn = QPushButton("Đổi URL tool")
+        self.tool_btn.setStyleSheet(
+            "QPushButton { background:transparent; border:0; color:#8b9ab3; font-size:11px; text-decoration:underline; }"
+            "QPushButton:hover { color:#c4b5fd; }"
+        )
+        self.tool_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tool_btn.clicked.connect(self._edit_tool_url)
+        bridge_row.addWidget(self.tool_btn)
+        bridge_row.addStretch(1)
+        layout.addLayout(bridge_row)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.start_btn = QPushButton("Bắt đầu tạo")
+        self.start_btn.setIcon(_icon("player-play.svg"))
+        self.start_btn.setIconSize(QSize(16, 16))
+        self.start_btn.setMinimumHeight(42)
+        self.start_btn.setStyleSheet(
+            "QPushButton { background:#16a34a; border:1px solid #16a34a; border-radius:9px; color:#ffffff; font-weight:700; font-size:14px; }"
+            "QPushButton:hover { background:#22c55e; }"
+            "QPushButton:disabled { background:#11331f; border:1px solid #1f6b3a; color:#7fb995; }"
+        )
+        self.start_btn.clicked.connect(self._start_all)
+        actions.addWidget(self.start_btn, 1)
+        self.stop_btn = QPushButton("Dừng")
+        self.stop_btn.setIcon(_icon("square.svg"))
+        self.stop_btn.setIconSize(QSize(14, 14))
+        self.stop_btn.setMinimumHeight(42)
+        self.stop_btn.setStyleSheet(
+            "QPushButton { background:#1d2a3d; border:1px solid #34445e; border-radius:9px; color:#fca5a5; font-weight:700; font-size:14px; }"
+            "QPushButton:hover { background:#3a1620; border:1px solid #7f1d1d; }"
+            "QPushButton:disabled { color:#6f7c91; }"
+        )
+        self.stop_btn.clicked.connect(self._stop)
+        actions.addWidget(self.stop_btn, 1)
+        layout.addLayout(actions)
+        return panel
+
+    def _build_config_box(self) -> QWidget:
+        box = QFrame()
+        box.setObjectName("VeoConfig")
+        box.setStyleSheet(
+            "QFrame#VeoConfig { background:#111a2a; border:1px solid #27364d; border-radius:10px; }"
+            "QComboBox, QSpinBox { " + FIELD_STYLE + " }"
+            "QComboBox::drop-down { border:0; width:22px; }"
+            "QComboBox::down-arrow { image:url(" + _icon_url("chevron-down.svg") + "); width:12px; height:12px; }"
+            "QComboBox:disabled, QSpinBox:disabled { color:#6f7c91; }"
+        )
+        grid = QGridLayout(box)
+        grid.setContentsMargins(12, 12, 12, 12)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(4)
+
+        self.model_combo = QComboBox()
+        for spec in MODEL_SPECS:
+            self.model_combo.addItem(spec.display_name, spec.display_name)
+        self.aspect_combo = QComboBox()
+        for ratio in ASPECT_RATIOS:
+            self.aspect_combo.addItem(ratio, ratio)
+        self.resolution_combo = QComboBox()
+        self.duration_combo = QComboBox()
+        self.from_spin = QSpinBox()
+        self.to_spin = QSpinBox()
+        for spin in (self.from_spin, self.to_spin):
+            spin.setRange(1, 1)
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.concurrency_combo = QComboBox()
+        for value in range(1, MAX_CONCURRENCY + 1):
+            self.concurrency_combo.addItem(str(value), value)
+
+        def add(row: int, col: int, text: str, widget: QWidget, span: int = 1) -> None:
+            label = QLabel(text)
+            label.setStyleSheet(LABEL_STYLE)
+            grid.addWidget(label, row * 2, col, 1, span)
+            grid.addWidget(widget, row * 2 + 1, col, 1, span)
+
+        add(0, 0, "Model", self.model_combo, 3)
+        add(1, 0, "Tỷ lệ", self.aspect_combo)
+        add(1, 1, "Độ phân giải", self.resolution_combo)
+        add(1, 2, "Thời lượng", self.duration_combo)
+        add(2, 0, "Từ dòng", self.from_spin)
+        add(2, 1, "Đến dòng", self.to_spin)
+        add(2, 2, "Chạy song song", self.concurrency_combo)
+        for row in (2, 4):
+            grid.setRowMinimumHeight(row, 14)
+
+        self.model_combo.currentIndexChanged.connect(self._on_model_changed)
+        for combo in (self.aspect_combo, self.resolution_combo, self.duration_combo, self.concurrency_combo):
+            combo.currentIndexChanged.connect(self._on_config_changed)
+        return box
+
+    def _build_right(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("VeoRight")
+        panel.setStyleSheet(f"QFrame#VeoRight {{ background:{PANEL_BG}; border:0; }}")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(12, 10, 8, 8)
+        layout.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        title = QLabel("Kết quả")
+        title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:15px; font-weight:700;")
+        head.addWidget(title)
+        self.selection_label = QLabel("")
+        self.selection_label.setStyleSheet("background:transparent; color:#6f7c91;")
+        head.addWidget(self.selection_label)
+        head.addStretch(1)
+        self.regen_btn = QPushButton("Tạo lại đã chọn")
+        self.regen_btn.setIcon(_icon("refresh.svg"))
+        self.regen_btn.setStyleSheet(BUTTON_STYLE)
+        self.regen_btn.clicked.connect(self._regenerate_selected)
+        self.regen_btn.hide()
+        head.addWidget(self.regen_btn)
+        self.select_all_btn = QPushButton("Chọn tất cả")
+        self.select_all_btn.setStyleSheet(BUTTON_STYLE)
+        self.select_all_btn.clicked.connect(self._toggle_select_all)
+        head.addWidget(self.select_all_btn)
+        self.open_dir_btn = QPushButton("Mở thư mục")
+        self.open_dir_btn.setIcon(_icon("folder-open.svg"))
+        self.open_dir_btn.setStyleSheet(BUTTON_STYLE)
+        self.open_dir_btn.clicked.connect(self._open_output_dir)
+        head.addWidget(self.open_dir_btn)
+        logs_btn = QPushButton("Nhật ký")
+        logs_btn.setIcon(_icon("notes.svg"))
+        logs_btn.setStyleSheet(BUTTON_STYLE)
+        logs_btn.clicked.connect(self.logs_toggle_requested)
+        head.addWidget(logs_btn)
+        layout.addLayout(head)
+
+        self.grid_host = QWidget()
+        self.grid_host.setStyleSheet(f"background:{PANEL_BG};")
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setContentsMargins(4, 4, 4, 4)
+        self.grid.setHorizontalSpacing(14)
+        self.grid.setVerticalSpacing(14)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.empty_label = QLabel("Chọn CSV có các dòng item_type=veo3 rồi bấm Bắt đầu tạo.")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setStyleSheet("background:transparent; color:#6f7c91; padding:60px;")
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setStyleSheet(f"QScrollArea {{ border:0; background:{PANEL_BG}; }}")
+        self.scroll.setWidget(self.grid_host)
+        layout.addWidget(self.scroll, 1)
+        self._relayout_cards()
+        return panel
+
+    # ================= cấu hình =================
+
+    def _apply_settings_to_controls(self) -> None:
+        self._loading_settings = True
+        self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(self.settings.model)))
+        self._fill_model_options()
+        self.aspect_combo.setCurrentIndex(max(0, self.aspect_combo.findData(self.settings.aspect_ratio)))
+        self.concurrency_combo.setCurrentIndex(max(0, self.concurrency_combo.findData(self.settings.concurrency)))
+        self._loading_settings = False
+        self._update_credit()
+
+    def _fill_model_options(self) -> None:
+        spec = model_spec(self.model_combo.currentData())
+        wanted_res = self.settings.resolution
+        wanted_dur = self.settings.duration
+        self.resolution_combo.blockSignals(True)
+        self.duration_combo.blockSignals(True)
+        self.resolution_combo.clear()
+        for res in spec.resolutions:
+            self.resolution_combo.addItem(res, res)
+        self.duration_combo.clear()
+        for dur in spec.durations:
+            self.duration_combo.addItem(f"{dur}s", dur)
+        res_index = self.resolution_combo.findData(wanted_res)
+        dur_index = self.duration_combo.findData(wanted_dur)
+        self.resolution_combo.setCurrentIndex(res_index if res_index >= 0 else self.resolution_combo.count() - 1)
+        self.duration_combo.setCurrentIndex(dur_index if dur_index >= 0 else self.duration_combo.count() - 1)
+        self.resolution_combo.blockSignals(False)
+        self.duration_combo.blockSignals(False)
+
+    def _on_model_changed(self) -> None:
+        self._fill_model_options()
+        self._on_config_changed()
+
+    def _on_config_changed(self) -> None:
+        if self._loading_settings:
+            return
+        self.settings = VideoSettings(
+            model=self.model_combo.currentData(),
+            aspect_ratio=self.aspect_combo.currentData(),
+            resolution=self.resolution_combo.currentData() or "720p",
+            duration=int(self.duration_combo.currentData() or 8),
+            concurrency=int(self.concurrency_combo.currentData() or 1),
+        ).normalized()
+        save_generation_settings(self.settings, self.tool_url)
+        self._update_credit()
+
+    def _edit_tool_url(self) -> None:
+        url, ok = QInputDialog.getText(self, "URL tool YTS Bridge", "URL tool (mode=VIEW):", QLineEdit.EchoMode.Normal, self.tool_url)
+        if not ok or not url.strip():
+            return
+        self.tool_url = url.strip()
+        save_generation_settings(self.settings, self.tool_url)
+        self.log_message.emit("INFO", f"Đã đổi URL tool YTS Bridge: {self.tool_url}")
+
+    # ================= CSV =================
+
+    def _choose_csv(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Chọn file CSV", "", "CSV Files (*.csv)")
+        if path:
+            self.load_csv(path)
+
+    def load_csv(self, path: str) -> None:
+        if self.runner.running:
+            return
+        try:
+            jobs = load_veo3_jobs(path)
+        except VideoCsvError as exc:
+            QMessageBox.warning(self, "CSV không dùng được", str(exc))
+            return
+        self.csv_path = Path(path).resolve()
+        self.csv_edit.setText(str(self.csv_path))
+        lost = mark_lost_jobs(jobs, self.csv_path)
+        self.jobs = jobs
+        self.runner.set_project(self.csv_path)
+        done = sum(1 for job in jobs if job.status == JOB_DONE)
+        for job in jobs:
+            if job.status == JOB_DONE:
+                job.label = "Có sẵn"
+        self.log_message.emit("INFO", f"CSV VEO3: {len(jobs)} dòng veo3, {done} đã có video.")
+        if lost:
+            self.log_message.emit("WARN", f"{lost} video lần trước bị ngắt khi đang tạo; kiểm tra Gallery Flow trước khi tạo lại.")
+        for spin in (self.from_spin, self.to_spin):
+            spin.blockSignals(True)
+            spin.setRange(1, len(jobs))
+            spin.blockSignals(False)
+        self.from_spin.setValue(1)
+        self.to_spin.setValue(len(jobs))
+        self._populate_table()
+        self._rebuild_cards()
+        self._sync_controls()
+
+    # ================= bảng =================
+
+    def _populate_table(self) -> None:
+        self.table.setRowCount(len(self.jobs))
+        self._row_widgets.clear()
+        for row, job in enumerate(self.jobs):
+            index_label = QLabel(str(job.index))
+            index_label.setStyleSheet("background:transparent; color:#6f7c91; padding-left:8px;")
+            self.table.setCellWidget(row, 0, index_label)
+            asset = QLabel(job.asset_id)
+            asset.setStyleSheet("background:transparent; color:#f7f9ff; font-family:Consolas; font-size:12px; padding-left:6px;")
+            asset.setToolTip(job.prompt)
+            self.table.setCellWidget(row, 1, asset)
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(4)
+            bar_wrap = QWidget()
+            bar_layout = QHBoxLayout(bar_wrap)
+            bar_layout.setContentsMargins(6, 0, 8, 0)
+            bar_layout.addWidget(bar)
+            self.table.setCellWidget(row, 2, bar_wrap)
+
+            status_wrap = QWidget()
+            status_layout = QHBoxLayout(status_wrap)
+            status_layout.setContentsMargins(6, 0, 6, 0)
+            status_layout.setSpacing(4)
+            status = QLabel("")
+            status_layout.addWidget(status)
+            status_layout.addStretch(1)
+            retry = QPushButton("↻")
+            retry.setFixedSize(22, 22)
+            retry.setCursor(Qt.CursorShape.PointingHandCursor)
+            retry.setToolTip("Tạo lại")
+            retry.setStyleSheet(
+                "QPushButton { background:transparent; border:1px solid #34445e; border-radius:6px; color:#aab5c5; padding:0; }"
+                "QPushButton:hover { background:#1d2a3d; color:#ffffff; }"
+            )
+            retry.clicked.connect(lambda checked=False, job=job: self._retry_job(job))
+            status_layout.addWidget(retry)
+            self.table.setCellWidget(row, 3, status_wrap)
+            self._row_widgets[job.asset_id + f"#{job.row_number}"] = (bar, status, retry)
+            self._refresh_row(job)
+        self._update_summary()
+
+    def _row_key(self, job: VideoJob) -> str:
+        return job.asset_id + f"#{job.row_number}"
+
+    def _refresh_row(self, job: VideoJob, now: float | None = None) -> None:
+        widgets = self._row_widgets.get(self._row_key(job))
+        if widgets is None:
+            return
+        bar, status, retry = widgets
+        now = now or time.time()
+        progress = job.progress(now) if job.status != JOB_ERROR else 100
+        bar.setValue(progress)
+        color = BAR_COLOR.get(job.status, "#1f2b40")
+        bar.setStyleSheet(
+            f"QProgressBar {{ background:#1f2b40; border:0; border-radius:2px; }} QProgressBar::chunk {{ background:{color}; border-radius:2px; }}"
+        )
+        text, fg = STATUS_TEXT.get(job.status, ("", "#6f7c91"))
+        if job.status == JOB_GENERATING:
+            text = f"{progress}%"
+        elif job.status == JOB_PENDING and self.runner.is_queued(job):
+            text = "Trong hàng đợi"
+        status.setText(text)
+        status.setStyleSheet(f"background:transparent; color:{fg}; font-size:12px;")
+        status.setToolTip(job.error if job.status == JOB_ERROR else "")
+        retry.setVisible(job.status == JOB_ERROR)
+
+    def _update_summary(self) -> None:
+        done = sum(1 for job in self.jobs if job.status == JOB_DONE)
+        errors = sum(1 for job in self.jobs if job.status == JOB_ERROR)
+        text = f"{done} / {len(self.jobs)} xong" if self.jobs else ""
+        if errors:
+            text += f" · {errors} lỗi"
+        self.summary_label.setText(text)
+
+    # ================= card =================
+
+    def _rebuild_cards(self) -> None:
+        for card in self.cards.values():
+            card.setParent(None)
+            card.deleteLater()
+        self.cards.clear()
+        for job in self.jobs:
+            if job.status != JOB_PENDING:
+                self._ensure_card(job)
+        self._relayout_cards()
+        self._update_selection()
+
+    def _ensure_card(self, job: VideoJob) -> VideoCard:
+        key = self._row_key(job)
+        card = self.cards.get(key)
+        if card is None:
+            card = VideoCard(job, self.grabber)
+            card.retry_requested.connect(self._retry_job)
+            card.selection_changed.connect(lambda *_: self._update_selection())
+            card.open_requested.connect(self._open_video)
+            self.cards[key] = card
+        return card
+
+    def _relayout_cards(self) -> None:
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None and widget is not self.empty_label:
+                widget.setParent(self.grid_host)
+        visible = [self.cards[self._row_key(job)] for job in self.jobs if self._row_key(job) in self.cards]
+        if not visible:
+            self.grid.addWidget(self.empty_label, 0, 0)
+            self.empty_label.show()
+            return
+        self.empty_label.hide()
+        # Trừ sẵn lề lưới và thanh cuộn dọc để cột cuối không bị che khi danh sách dài ra.
+        scrollbar = self.scroll.verticalScrollBar().sizeHint().width()
+        available = max(260, self.scroll.width() - scrollbar - 16)
+        columns = max(1, min(4, (available + 14) // (260 + 14)))
+        width = int((available - (columns - 1) * 14) / columns)
+        for position, card in enumerate(visible):
+            card.set_width(width)
+            self.grid.addWidget(card, position // columns, position % columns)
+            card.show()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._relayout_cards)
+
+    def _update_selection(self) -> None:
+        selected = [card for card in self.cards.values() if card.is_selected()]
+        selectable = [card for card in self.cards.values() if card.is_selectable()]
+        self.selection_label.setText(f"{len(selected)} đã chọn" if selected else "")
+        self.regen_btn.setVisible(bool(selected))
+        self.regen_btn.setText(f"Tạo lại {len(selected)} video")
+        self.select_all_btn.setText("Bỏ chọn" if selectable and len(selected) == len(selectable) else "Chọn tất cả")
+        self.select_all_btn.setEnabled(bool(selectable))
+
+    def _toggle_select_all(self) -> None:
+        selectable = [card for card in self.cards.values() if card.is_selectable()]
+        target = not (selectable and all(card.is_selected() for card in selectable))
+        for card in selectable:
+            card.set_selected(target)
+        self._update_selection()
+
+    # ================= trạng thái từ runner =================
+
+    def _on_job_changed(self, job: VideoJob) -> None:
+        self._refresh_row(job)
+        key = self._row_key(job)
+        if job.status != JOB_PENDING or key in self.cards:
+            new_card = key not in self.cards
+            self._ensure_card(job).refresh()
+            if new_card:
+                self._relayout_cards()
+        self._update_summary()
+        self._update_selection()
+        self._update_credit()
+
+    def _refresh_active(self) -> None:
+        if not self.runner.running:
+            return
+        now = time.time()
+        for job in self.jobs:
+            if job.status in {JOB_GENERATING, JOB_DOWNLOADING}:
+                self._refresh_row(job, now)
+                card = self.cards.get(self._row_key(job))
+                if card is not None:
+                    card.refresh(now)
+
+    def _on_running_changed(self, running: bool) -> None:
+        self._sync_controls()
+        for job in self.jobs:
+            self._refresh_row(job)
+        if not running:
+            done = sum(1 for job in self.jobs if job.status == JOB_DONE)
+            self.log_message.emit("INFO", f"VEO3: {done}/{len(self.jobs)} video đã có.")
+
+    def _set_bridge_status(self, state: str, message: str) -> None:
+        color = {
+            BRIDGE_READY: "#4ade80",
+            BRIDGE_LOADING: "#facc15",
+            BRIDGE_ERROR: "#f87171",
+            BRIDGE_NOT_LOGGED_IN: "#f87171",
+        }.get(state, "#6f7c91")
+        self.bridge_dot.setStyleSheet(f"background:transparent; color:{color}; font-size:10px;")
+        self.bridge_label.setText(message or "YTS Bridge chưa kết nối")
+
+    # ================= lệnh =================
+
+    def _pending_in_range(self) -> list[VideoJob]:
+        low, high = sorted((self.from_spin.value(), self.to_spin.value()))
+        return [job for job in self.jobs if low <= job.index <= high and job.status == JOB_PENDING]
+
+    def _update_credit(self) -> None:
+        count = len(self._pending_in_range()) if self.jobs else 0
+        credits = estimate_credits(count, self.settings)
+        self.credit_label.setText(f"{count} video · ước tính {credits} credit" if self.jobs else "")
+        self._sync_controls()
+
+    def _confirm_credit(self, count: int, title: str) -> bool:
+        credits = estimate_credits(count, self.settings)
+        answer = QMessageBox.question(
+            self,
+            title,
+            f"Tạo {count} video bằng {self.settings.model} ({self.settings.resolution}, {self.settings.duration}s).\n"
+            f"Ước tính {credits} credit. Tiếp tục?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _start_all(self) -> None:
+        jobs = self._pending_in_range()
+        if not jobs or not self._confirm_credit(len(jobs), "Bắt đầu tạo video"):
+            return
+        save_generation_settings(self.settings, self.tool_url)
+        self.runner.enqueue(jobs, self.settings, self.tool_url)
+
+    def _retry_job(self, job: VideoJob) -> None:
+        if job.is_active or self.runner.is_queued(job):
+            return
+        if not self._confirm_credit(1, f"Tạo lại {job.asset_id}"):
+            return
+        self.runner.enqueue([job], self.settings, self.tool_url)
+
+    def _regenerate_selected(self) -> None:
+        cards = [card for card in self.cards.values() if card.is_selected()]
+        if not cards or not self._confirm_credit(len(cards), "Tạo lại video đã chọn"):
+            return
+        for card in cards:
+            card.set_selected(False)
+        self.runner.enqueue([card.job for card in cards], self.settings, self.tool_url)
+        self._update_selection()
+
+    def _stop(self) -> None:
+        self.runner.stop()
+        self._sync_controls()
+        for job in self.jobs:
+            self._refresh_row(job)
+
+    def _open_output_dir(self) -> None:
+        if self.csv_path is None:
+            return
+        folder = output_dir_for_csv(self.csv_path)
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _open_video(self, job: VideoJob) -> None:
+        if job.path and Path(job.path).is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(job.path))
+
+    def _sync_controls(self) -> None:
+        running = self.runner.running
+        has_pending = bool(self.jobs) and bool(self._pending_in_range())
+        self.start_btn.setEnabled(not running and has_pending)
+        self.start_btn.setText("Đang tạo..." if running else "Bắt đầu tạo")
+        self.stop_btn.setEnabled(running and not self.runner.stopping)
+        self.stop_btn.setText("Đang dừng..." if self.runner.stopping else "Dừng")
+        for widget in (self.csv_btn, self.model_combo, self.aspect_combo, self.resolution_combo,
+                       self.duration_combo, self.concurrency_combo, self.from_spin, self.to_spin, self.tool_btn):
+            widget.setEnabled(not running)
+        self.open_dir_btn.setEnabled(self.csv_path is not None)

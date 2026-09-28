@@ -1,0 +1,6 @@
+asset_id,item_type,visual_query,min_media_length,max_media_length,avoid,provider,path
+H01_A01,footage,empty wallet close up,15,60,"cartoon, vertical, comedy, smiling office stock",,
+H02_A01,footage,stressed office worker at laptop,15,60,"bright happy corporate, generic smiling business meeting",,
+H03_A01,image,medieval stone castle above misty hills,,,"modern city, cartoon, people smiling",,
+H04_A01,image,business documents signing on desk,,,"handshake cliche, stock smiles, unrelated paperwork",,
+H05_A01,veo3,ancient market scene,,,,,
