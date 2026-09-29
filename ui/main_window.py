@@ -533,9 +533,16 @@ class MainWindow(QMainWindow):
         file_row.addWidget(choose_btn)
         layout.addLayout(file_row)
 
-        title = QLabel("Request Queue")
+        head = QHBoxLayout()
+        title = QLabel("Danh sách footage")
         title.setStyleSheet("background:transparent; color:#9f7cff; font-size:15px; font-weight:800;")
-        layout.addWidget(title)
+        head.addWidget(title)
+        head.addStretch(1)
+        # Giống trang VEO3: "<xong> / <tổng> xong", xong = dòng đã có file footage (cột path).
+        self.queue_done_label = QLabel("")
+        self.queue_done_label.setStyleSheet("background:transparent; color:#6f7c91;")
+        head.addWidget(self.queue_done_label)
+        layout.addLayout(head)
 
         self.queue.table.setStyleSheet("""
             QTableWidget {
@@ -1007,6 +1014,7 @@ class MainWindow(QMainWindow):
             self.queue.scroll_to_row(row.row_id)
         if row.status in {ROW_SEARCHING, ROW_SCORING}:
             self.current_label.setText(f"Current: {row.beat_id} - {row.visual_query}")
+        self._update_queue_done_label()
         if not self.downloader.running:
             self._sync_search_progress_from_rows()
 
@@ -1053,6 +1061,7 @@ class MainWindow(QMainWindow):
         )
         if self.queue.download_status_text(candidate.download_status):
             self.queue.scroll_to_row(candidate.source_row_id)
+        self._update_queue_done_label()
         if not self.downloader.running:
             self._sync_search_progress_from_rows()
         self._save_recovery_state()
@@ -1798,6 +1807,19 @@ class MainWindow(QMainWindow):
         ])
         return processed, total, selected
 
+    def _update_queue_done_label(self) -> None:
+        if not hasattr(self, "queue_done_label"):
+            return
+        if not self.rows:
+            self.queue_done_label.setText("")
+            return
+        done = sum(1 for row in self.rows if str(row.path or "").strip())
+        errors = sum(1 for row in self.rows if row.status in {ROW_ERROR, ROW_AI_ERROR})
+        text = f"{done} / {len(self.rows)} xong"
+        if errors:
+            text += f" · {errors} lỗi"
+        self.queue_done_label.setText(text)
+
     def _set_progress(self, processed: int, total: int, label: str) -> None:
         processed = max(0, min(int(processed or 0), int(total or 0))) if total else 0
         total = max(0, int(total or 0))
@@ -1805,6 +1827,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(value)
         self.progress_percent_label.setText(f"{value}%")
         self.progress_label.setText(label)
+        self._update_queue_done_label()
 
     def _check_envato_login(self) -> None:
         self._set_login_state(LOGIN_CHECKING)
