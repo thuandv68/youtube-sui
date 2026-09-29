@@ -64,9 +64,7 @@ from features.footage.project.recovery_service import clear_recovery, load_recov
 from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, normalize_source_provider
 from features.footage.application.download_runner import DownloadRunner
 from infrastructure.browser.controller import BrowserController
-from infrastructure.browser.extensions import ExtensionService
 from infrastructure.browser.identity import apply_chrome_identity
-from infrastructure.browser.site_data import SiteDataCleaner
 from providers.stock.envato.constants import ENVATO_HOME_URL
 from providers.stock.envato.login_check_script import CHECK_LOGIN_SCRIPT
 from infrastructure.proxy.proxy_service import proxy_signature, proxy_summary
@@ -74,12 +72,10 @@ from ui.pages.settings_page import SettingsPage
 from features.footage.ui.queue_table import QueueTableController
 from ui.theme import APP_STYLE_SHEET, SECTION_TITLE_STYLE
 from ui.widgets.csv_dialog import choose_csv_file
-from ui.widgets.extensions_dialog import ExtensionsDialog
 from features.footage.ui.footage_card import FootageCard
 from features.generation.application.video_runner import VideoRunner
 from features.generation.ui.video_page import VideoGenerationPage
 from providers.google_flow.bridge_client import FlowBridgeClient
-from providers.google_flow.site_data import FLOW_SITE_DOMAINS, FLOW_SITE_ORIGINS
 
 
 LOGIN_NOT_CHECKED = "not_checked"
@@ -208,14 +204,6 @@ class MainWindow(QMainWindow):
         )
         # reCAPTCHA của Flow chấm browser có dấu vết QtWebEngine là "hoạt động bất thường".
         apply_chrome_identity(self.google_flow_browser.profile)
-        # Tạo trước khi tải trang nào: còn đọc được file Cookies để biết cookie nào của Flow.
-        self.google_flow_data_cleaner = SiteDataCleaner(
-            self.google_flow_browser.profile, FLOW_SITE_DOMAINS, FLOW_SITE_ORIGINS, self
-        )
-        # Tạo ngay sau profile để bắt được lúc Qt nạp lại extension đã cài và bật lại chúng.
-        self.google_flow_extensions = ExtensionService(self.google_flow_browser.profile, google_flow_profile_dir(), self)
-        self.google_flow_extensions.message.connect(self._append_log)
-        self._extensions_dialog: ExtensionsDialog | None = None
         # Tool YTS Bridge dùng chung profile đăng nhập Google Flow (không tạo profile thứ hai cùng thư mục).
         self.flow_bridge = FlowBridgeClient(self.google_flow_browser.profile, self)
         self.video_runner = VideoRunner(self.flow_bridge, self)
@@ -264,7 +252,6 @@ class MainWindow(QMainWindow):
         self.video_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
         # Chưa đăng nhập Flow: người dùng đăng nhập trong browser của app (cùng profile với tool).
         self.video_page.open_flow_requested.connect(lambda: self._show_google_flow_page(True, True))
-        self.video_page.clear_flow_data_requested.connect(lambda: self._clear_google_flow_data(retry_after=True))
         self.page_stack.addWidget(self.video_page)
         content_layout.addWidget(self.page_stack, 1)
         content_layout.addWidget(self._build_log_drawer())
@@ -654,16 +641,6 @@ class MainWindow(QMainWindow):
         check_btn = QPushButton("Check Login")
         check_btn.clicked.connect(self._check_google_flow_login)
         header.addWidget(check_btn)
-
-        clear_btn = QPushButton("Xóa dữ liệu Flow")
-        clear_btn.setToolTip("Xóa cookie, cache và bộ nhớ trang của Google Flow; giữ đăng nhập tài khoản Google")
-        clear_btn.clicked.connect(lambda: self._clear_google_flow_data(retry_after=False))
-        header.addWidget(clear_btn)
-
-        extensions_btn = QPushButton("Extensions")
-        extensions_btn.setToolTip("Cài và quản lý Chrome extension cho browser Google Flow")
-        extensions_btn.clicked.connect(self._open_google_flow_extensions)
-        header.addWidget(extensions_btn)
         layout.addLayout(header)
 
         self.google_flow_browser_view.setMinimumHeight(360)
@@ -1900,45 +1877,6 @@ class MainWindow(QMainWindow):
         self._pending_google_flow_login_check_after_load = True
         self._set_google_flow_login_state(LOGIN_CHECKING)
         self.google_flow_browser.load_url(GOOGLE_FLOW_HOME_URL)
-
-    def _clear_google_flow_data(self, retry_after: bool) -> None:
-        """Người dùng bấm: xóa dữ liệu trang của Flow (giữ đăng nhập Google), mở lại tool."""
-        cleaner = self.google_flow_data_cleaner
-        if cleaner.running:
-            return
-        if self.video_runner.active_count():
-            QMessageBox.information(
-                self, "Đang tạo video",
-                "Đang có video tạo dở trong tool YTS Bridge. Xóa dữ liệu Flow sẽ tải lại tool và mất video đó; "
-                "hãy chờ video xong rồi thử lại.",
-            )
-            return
-        answer = QMessageBox.question(
-            self, "Xóa dữ liệu Flow",
-            "Xóa cookie, cache và bộ nhớ trang của Google Flow (flow.google.com, labs.google)?\n"
-            "Đăng nhập tài khoản Google được giữ; Flow tự cấp lại phiên khi mở lại.",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self._append_log("INFO", "Đang xóa dữ liệu Google Flow (giữ đăng nhập Google)...")
-
-        def on_done(summary: str) -> None:
-            self._append_log("SUCCESS", f"Đã xóa dữ liệu Google Flow: {summary}.")
-            if self.flow_bridge.is_connected:
-                self.flow_bridge.reconnect("Đã xóa dữ liệu Flow, mở lại tool khi gửi video kế tiếp")
-            if "flow.google.com" in self.google_flow_browser.current_url():
-                self.google_flow_browser.view.reload()
-            if retry_after:
-                self.video_page.retry_after_clear()
-
-        cleaner.clear(on_done)
-
-    def _open_google_flow_extensions(self) -> None:
-        if self._extensions_dialog is None:
-            self._extensions_dialog = ExtensionsDialog(self.google_flow_extensions, self)
-        self._extensions_dialog.show()
-        self._extensions_dialog.raise_()
-        self._extensions_dialog.activateWindow()
 
     def _check_google_flow_login(self) -> None:
         self._set_google_flow_login_state(LOGIN_CHECKING)

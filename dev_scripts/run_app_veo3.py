@@ -7,8 +7,6 @@ Log trên Nhật ký của app được in ra stdout để theo dõi. Đóng c�
 Đóng app youtube-suite đang mở trước khi chạy (dùng chung profile).
 
     python dev_scripts/run_app_veo3.py --csv "D:/.../script.csv" --from-row 50
-    # xóa dữ liệu Flow (giữ đăng nhập) như nút "Xóa dữ liệu Flow" rồi mới bắt đầu:
-    python dev_scripts/run_app_veo3.py --csv "D:/.../script.csv" --from-row 100 --clear-flow-data
 """
 
 from __future__ import annotations
@@ -40,7 +38,6 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", required=True)
     parser.add_argument("--from-row", type=int, default=1, help="dòng veo3 thứ mấy (tính từ 1)")
-    parser.add_argument("--clear-flow-data", action="store_true", help="xóa dữ liệu Flow (giữ đăng nhập) trước khi chạy")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -75,13 +72,7 @@ def main() -> int:
         if jobs:
             runner.enqueue(jobs, page.settings, page.tool_url)
 
-    def clear_then_start() -> None:
-        # Như bấm nút "Xóa dữ liệu Flow" (bỏ hộp xác nhận vì người chạy script đã chọn cờ này).
-        out("INFO", "xóa dữ liệu Flow (giữ đăng nhập Google)...")
-        window.google_flow_data_cleaner.clear(lambda summary: (out("CLEAR", summary), start()))
-
-    # Chờ extension đi kèm nạp xong và kết nối để lời gọi đầu tiên đã có thể đi qua extension.
-    QTimer.singleShot(4000, clear_then_start if args.clear_flow_data else start)
+    QTimer.singleShot(1000, start)
     return app.exec()
 
 

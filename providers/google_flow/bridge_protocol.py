@@ -1,8 +1,7 @@
 """Giao thức app ↔ tool YTS Bridge: ghép cặp phiên, kiểm tra thông điệp, backoff kết nối lại.
 
-Thuần Python (không Qt) để kiểm thử được. Rút từ nghiên cứu `docs/research/local-bridge-study.md`,
-chỉ lấy phần áp dụng được cho kênh hiện có (app chạy JavaScript vào frame tool qua QtWebEngine,
-không mở cổng mạng nào):
+Thuần Python (không Qt) để kiểm thử được. Áp dụng cho kênh app chạy JavaScript vào frame tool
+qua QtWebEngine (không mở cổng mạng nào):
 
 - Ghép cặp phiên: khi thấy bridge, app ghi một mã phiên ngẫu nhiên (không ghi đè được) vào frame
   tool; mọi lời gọi sau đó kiểm tra mã này trước khi chạy. Frame bị tải lại/thay thế → mã mất →

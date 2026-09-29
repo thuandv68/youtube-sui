@@ -191,14 +191,13 @@ Sau spike: cập nhật tài liệu này thành thiết kế chính thức (CSV,
 - Khác prompt gốc: `version` là `"1.1"`; `ping()` trả `{ ok, code:"OK", message:"pong", data:{ version, jobs } }`; UI hiện "YTS Bridge Console v1.1" thay cho "Bridge ready v1".
 - `window.ytsBridge`, `data-yts-bridge="ready"`, `document.title` được gán ở module scope của `App.tsx`.
 - Cây frame ở `mode=VIEW` (quan sát từ Chrome): iframe hiển thị tool có origin `*.scf.usercontent.goog` với `sandbox="allow-same-origin allow-scripts allow-forms allow-popups"`, khác mô tả "origin opaque, chỉ allow-scripts" ở mục 4. Code tool có thể nằm trong frame này hoặc frame lồng bên trong; S1 phải xác nhận.
-- Không thử được `ping()` từ Chrome vì extension chỉ chạy JS ở main frame, frame tool là cross-origin. Bước thử nhanh trên Chrome bỏ qua; kiểm chứng ở S1 bằng QtWebEngine.
 
 ## 7. Việc cần làm tiếp
 
-1. ~~Người dùng cài extension Claude in Chrome, đăng nhập Google Flow.~~ Xong. Lưu ý: máy có 2 Chrome kết nối extension, phải chọn đúng Chrome đang đăng nhập tài khoản Pro.
+1. ~~Người dùng đăng nhập Google Flow trên Chrome (tài khoản Pro).~~ Xong.
 2. ~~Claude kiểm tra kết nối Chrome.~~ Xong, `flow.google.com` không bị chặn.
 3. ~~S0 qua Chrome.~~ Xong, xem "Kết quả S0".
-4. ~~Thử nhanh trên Chrome.~~ Bỏ qua: extension không chạy JS được trong frame cross-origin của tool.
+4. ~~Thử nhanh trên Chrome.~~ Bỏ qua, kiểm chứng ở S1 bằng QtWebEngine.
 5. **Dev script spike S1–S2**: `dev_scripts/spike_veo3_bridge.py`. Đóng app rồi chạy `python dev_scripts/spike_veo3_bridge.py`; script dùng profile `google_flow_profile` và proxy theo settings của app, tự chạy S1–S2 sau khi tool load, ghi `data/logs/spike/veo3_bridge_*.log` (DIAG) và `.json`.
    **Kết quả 2026-09-28 (`veo3_bridge_20260928_011339.log`): S1 PASS, S2 PASS 13/13.**
    - Bridge nằm ở frame con cấp 1 của trang tool (`main/4`), URL `blob:https://<hash>-h985969333.scf.usercontent.goog/...`, title "YTS Bridge", `data-yts-bridge="ready"`. Iframe có `sandbox="allow-same-origin allow-scripts allow-forms allow-popups"`. Hash subdomain đổi mỗi lần load → app phải dò frame theo `typeof window.ytsBridge`, không theo URL/origin.
@@ -266,7 +265,7 @@ Người dùng duyệt giao diện tối giản 2 khối ngày 2026-09-28. Chỉ
 - Khi tắt "Tự nghỉ rồi thử lại" (Tùy chọn): runner tự phục hồi: xóa HTTP cache (giữ cookie), mở lại tool, nghỉ 120s, tạo lại tối đa 2 lần/video; video lỗi đủ số lần thì bỏ qua; quá 3 lỗi liên tiếp thì dừng hàng đợi.
 - Mặc định (2026-09-28, bật "Tự nghỉ rồi thử lại"): xem mục "Bridge an toàn, hàng đợi và tự nghỉ" bên dưới. Luồng này **không gỡ được** lỗi chặn của Flow; nó chỉ ngừng gửi yêu cầu lặp lại và chờ Flow tự mở lại.
 
-### Bridge an toàn, hàng đợi và tự nghỉ (tích hợp từ `docs/research/local-bridge-study.md`)
+### Bridge an toàn, hàng đợi và tự nghỉ
 
 Chỉ áp dụng giữa các thành phần do dự án kiểm soát: app ↔ tool YTS Bridge (kênh `runJavaScript` của QtWebEngine, không mở cổng mạng). Phần gọi Flow SDK giữ nguyên cách cũ.
 

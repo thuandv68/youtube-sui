@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QUrl, Signal
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineProfileBuilder
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from app.constants import DEFAULT_BROWSER_ZOOM
@@ -26,13 +26,10 @@ class BrowserController(QObject):
         self.zoom_factor = DEFAULT_BROWSER_ZOOM
         self.proxy_username = ""
         self.proxy_password = ""
-        # Đặt storage path qua builder ngay khi tạo profile: đổi path sau khi tạo làm các service
-        # extension của Chromium giữ con trỏ prefs cũ và crash khi bật extension.
-        builder = QWebEngineProfileBuilder()
-        builder.setPersistentStoragePath(str(profile_dir))
-        builder.setCachePath(str(profile_dir / "cache"))
-        builder.setPersistentCookiesPolicy(QWebEngineProfile.ForcePersistentCookies)
-        self.profile = builder.createProfile(profile_name, view)
+        self.profile = QWebEngineProfile(profile_name, view)
+        self.profile.setPersistentStoragePath(str(profile_dir))
+        self.profile.setCachePath(str(profile_dir / "cache"))
+        self.profile.setPersistentCookiesPolicy(QWebEngineProfile.ForcePersistentCookies)
 
         self.page = QWebEnginePage(self.profile, view)
         self.view.setPage(self.page)
