@@ -174,6 +174,8 @@ class VideoGenerationPage(QWidget):
     logs_toggle_requested = Signal()
     # Người dùng muốn mở Flow trong trình duyệt của app (cùng profile) để đăng nhập.
     open_flow_requested = Signal()
+    # Người dùng bấm "Xóa dữ liệu Flow rồi thử" trên banner tạm nghỉ; main window xóa rồi gọi retry_after_clear.
+    clear_flow_data_requested = Signal()
 
     def __init__(self, runner: VideoRunner, bridge, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -850,8 +852,9 @@ class VideoGenerationPage(QWidget):
                 f"Flow báo: {reason}. App tạm nghỉ (lần {self.runner.cooldown_attempt}/{len(COOLDOWN_STEPS_MIN)}), "
                 f"{self._cooldown_at()} tự gửi thử 1 video; thành công thì chạy tiếp. "
                 "Video đang tạo vẫn được chờ và tải về.\n"
-                "Không cần thao tác gì. Bấm \"Thử ngay\" nếu muốn thử sớm.",
-                [("Thử ngay", self._retry_now)],
+                "Không cần thao tác gì. Bấm \"Thử ngay\" nếu muốn thử sớm, hoặc \"Xóa dữ liệu Flow rồi thử\" "
+                "(xóa cookie/cache của Flow, giữ đăng nhập Google).",
+                [("Thử ngay", self._retry_now), ("Xóa dữ liệu Flow rồi thử", self.clear_flow_data_requested.emit)],
             )
         else:
             self.alert.hide_kind("cooldown")
@@ -859,6 +862,11 @@ class VideoGenerationPage(QWidget):
         for job in self.jobs:
             self._refresh_row(job)
         self._update_progress()
+
+    def retry_after_clear(self) -> None:
+        """Gọi sau khi main window xóa xong dữ liệu Flow: nếu đang tạm nghỉ thì thử ngay."""
+        if self.runner.cooldown_until:
+            self._retry_now()
 
     def _retry_now(self) -> None:
         self.alert.hide_kind("cooldown")

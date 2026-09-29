@@ -158,7 +158,12 @@ def acquire_run_lock(csv_path: str | Path, owner: str, now: float | None = None)
     """Giữ khóa CSV cho `owner`. Trả (False, thông tin khóa) nếu phiên khác đang giữ và còn sống."""
     now = time.time() if now is None else now
     current = _read_lock(csv_path)
-    if current and current.get("owner") != owner and now - float(current.get("heartbeat") or 0) < LOCK_STALE_SEC:
+    if (
+        current
+        and current.get("owner") != owner
+        and now - float(current.get("heartbeat") or 0) < LOCK_STALE_SEC
+        and _pid_alive(current.get("pid"))
+    ):
         return False, current
     info = {"owner": owner, "pid": os.getpid(), "acquired_at": now, "heartbeat": now}
     _write_json_atomic(lock_path(csv_path), info)
@@ -179,6 +184,46 @@ def release_run_lock(csv_path: str | Path, owner: str) -> None:
     current = _read_lock(csv_path)
     if current and current.get("owner") == owner:
         _unlink(lock_path(csv_path))
+
+
+def _pid_alive(pid: object) -> bool:
+    """Process giữ khóa còn chạy không; không xác định được thì coi như còn (giữ nguyên hành vi cũ).
+
+    App crash/bị tắt không kịp gỡ khóa: không cần chờ hết LOCK_STALE_SEC mới mở lại được CSV.
+    """
+    try:
+        pid = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_invalid_parameter = 87
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            # Không mở được: process không tồn tại (ERROR_INVALID_PARAMETER) hay chỉ bị từ chối quyền.
+            return ctypes.get_last_error() != error_invalid_parameter
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _read_lock(csv_path: str | Path) -> dict | None:
