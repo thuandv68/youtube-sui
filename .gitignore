@@ -15,7 +15,5 @@ dist/
 providers/stock/envato/page_samples/*.html
 providers/google_flow/flow_tool_samples/*.html
 
-# Nghiên cứu độc lập, không thuộc app
-research/
 # Extension tải về để phân tích tĩnh
 captcha-extension.zip
