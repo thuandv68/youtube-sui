@@ -76,6 +76,7 @@ from features.footage.ui.footage_card import FootageCard
 from features.generation.application.video_runner import VideoRunner
 from features.generation.ui.video_page import VideoGenerationPage
 from providers.google_flow.bridge_client import FlowBridgeClient
+from providers.google_flow.switchable_bridge import SwitchableFlowBridge
 
 
 LOGIN_NOT_CHECKED = "not_checked"
@@ -205,7 +206,8 @@ class MainWindow(QMainWindow):
         # reCAPTCHA của Flow chấm browser có dấu vết QtWebEngine là "hoạt động bất thường".
         apply_chrome_identity(self.google_flow_browser.profile)
         # Tool YTS Bridge dùng chung profile đăng nhập Google Flow (không tạo profile thứ hai cùng thư mục).
-        self.flow_bridge = FlowBridgeClient(self.google_flow_browser.profile, self)
+        # Công tắc "Chế độ test" trên trang VEO3 đổi sang bridge giả lập, không gọi Flow.
+        self.flow_bridge = SwitchableFlowBridge(FlowBridgeClient(self.google_flow_browser.profile, self), self)
         self.video_runner = VideoRunner(self.flow_bridge, self)
         self.flow_bridge.page_reset.connect(self.video_runner.on_bridge_reset)
         self.runner = JobRunner(self.browser)

@@ -156,6 +156,8 @@ class GenerationFeatures:
     # Flow từ chối ("bất thường"/không trả video/giới hạn tốc độ): tự nghỉ tăng dần rồi thử 1 video,
     # thay vì tự xóa cache/tạo lại.
     auto_cooldown: bool = True
+    # Chế độ test: dùng bridge giả lập (MockFlowApiBridgeClient), không gọi Flow, video là file mp4 giả.
+    mock_bridge: bool = False
 
     @classmethod
     def from_dict(cls, data: object) -> "GenerationFeatures":

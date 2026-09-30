@@ -104,6 +104,11 @@ FEATURE_LABELS = (
     ("queue_persistence", "Lưu và khôi phục hàng đợi"),
     ("auto_cooldown", "Tự nghỉ rồi thử lại khi Flow từ chối"),
 )
+MOCK_LABEL = "Chế độ test (bridge giả lập, không gọi Flow)"
+MOCK_WARNING = (
+    "Chế độ test: video là file mp4 giả, không gọi Flow và không tốn credit. "
+    "File vẫn được ghi vào thư mục output của CSV và dòng CSV được đánh dấu xong, nên hãy dùng CSV test riêng."
+)
 
 
 def _icon(name: str) -> QIcon:
@@ -187,11 +192,15 @@ class VideoGenerationPage(QWidget):
         self.settings, self.tool_url = load_generation_settings()
         self.features = load_generation_features()
         runner.set_options(self.features)
+        if hasattr(bridge, "set_mock"):
+            bridge.set_mock(self.features.mock_bridge)
         self.grabber = FrameGrabber(self)
 
         self._build()
         self._apply_settings_to_controls()
         self._set_bridge_status(bridge.state, bridge.message)
+        if self._is_mock():
+            self.alert.show_message("mock", "WARN", MOCK_WARNING)
 
         runner.job_changed.connect(self._on_job_changed)
         runner.log_message.connect(self.log_message)
@@ -335,6 +344,13 @@ class VideoGenerationPage(QWidget):
             action.setChecked(bool(getattr(self.features, name)))
             action.toggled.connect(lambda checked, name=name: self._on_feature_toggled(name, checked))
             self.feature_actions[name] = action
+        self.mock_action = None
+        if hasattr(self.bridge, "set_mock"):
+            options_menu.addSeparator()
+            self.mock_action = options_menu.addAction(MOCK_LABEL)
+            self.mock_action.setCheckable(True)
+            self.mock_action.setChecked(self._is_mock())
+            self.mock_action.toggled.connect(self._on_mock_toggled)
         self.options_btn.setMenu(options_menu)
         bridge_row.addWidget(self.options_btn)
         bridge_row.addStretch(1)
@@ -560,6 +576,41 @@ class VideoGenerationPage(QWidget):
         self.runner.set_options(self.features)
         label = dict(FEATURE_LABELS)[name]
         self.runner.record("INFO", f"{'Bật' if checked else 'Tắt'}: {label}.")
+
+    def _is_mock(self) -> bool:
+        return bool(getattr(self.bridge, "is_mock", False))
+
+    def _on_mock_toggled(self, checked: bool) -> None:
+        if checked == self._is_mock():
+            return
+        if self.runner.running:
+            QMessageBox.information(self, MOCK_LABEL, "Đang tạo video. Dừng hàng đợi rồi mới đổi chế độ test.")
+            self._set_mock_checked(self._is_mock())
+            return
+        if checked:
+            answer = QMessageBox.question(
+                self, MOCK_LABEL, MOCK_WARNING + "\n\nBật chế độ test?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._set_mock_checked(False)
+                return
+        self.bridge.set_mock(checked)
+        self.features = GenerationFeatures(**{**vars(self.features), "mock_bridge": checked})
+        save_generation_features(self.features)
+        self.runner.set_options(self.features)
+        self.runner.record("WARN" if checked else "INFO", f"{'Bật' if checked else 'Tắt'}: {MOCK_LABEL}.")
+        if checked:
+            self.alert.show_message("mock", "WARN", MOCK_WARNING)
+        else:
+            self.alert.hide_kind("mock")
+
+    def _set_mock_checked(self, checked: bool) -> None:
+        if self.mock_action is not None:
+            self.mock_action.blockSignals(True)
+            self.mock_action.setChecked(checked)
+            self.mock_action.blockSignals(False)
 
     # ================= CSV =================
 
@@ -884,6 +935,9 @@ class VideoGenerationPage(QWidget):
             BRIDGE_ERROR: "#f87171",
             BRIDGE_NOT_LOGGED_IN: "#f87171",
         }.get(state, "#6f7c91")
+        if self._is_mock():
+            color = "#f59e0b"
+            message = f"CHẾ ĐỘ TEST · {message}"
         self.bridge_dot.setStyleSheet(f"background:transparent; color:{color}; font-size:10px;")
         self.bridge_label.setText(message or "YTS Bridge chưa kết nối")
         self.bridge_label.setToolTip(message)
@@ -908,6 +962,13 @@ class VideoGenerationPage(QWidget):
         self._sync_controls()
 
     def _confirm_credit(self, count: int, title: str, warning: str = "") -> bool:
+        if self._is_mock():
+            answer = QMessageBox.question(
+                self, f"{title} (chế độ test)", f"Tạo {count} video giả.\n\n{MOCK_WARNING}\n\nTiếp tục?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            return answer == QMessageBox.StandardButton.Yes
         credits = estimate_credits(count, self.settings)
         answer = QMessageBox.question(
             self,
