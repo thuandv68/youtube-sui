@@ -1,0 +1,207 @@
+"""JavaScript điều khiển trang chat muse.ai qua DOM.
+
+Selector lấy từ khảo sát trang thật (2026-09-30), không dùng class Tailwind sinh động:
+- ô nhập: textarea trong [data-hatch-composer-input-row] (aria-label "Nhắn tin")
+- nút gửi: button[data-pel-click="chat_send_message"] (aria-label "Gửi", chỉ hiện khi có chữ)
+- tin chat: [data-message-item="true"] với data-message-role = user | assistant
+- video kết quả: [data-hatch-video-wrapper] > video, src là blob: mp4 (1280×720),
+  aria-label chứa tên file "media-generation-<tên>-<uuid>.mp4"
+Nút "Tải video xuống" chỉ hiện khi hover nên không dùng; đọc thẳng blob của thẻ video.
+
+Mọi script trả JSON string { ok, code, message, data } (runJavaScript không chờ Promise:
+việc async như đọc blob ghi kết quả vào window.__ytsMuse rồi Python đọc dần).
+"""
+
+from __future__ import annotations
+
+import json
+
+_COMMON = r"""
+const clean = (v) => String(v || "").replace(/\s+/g, " ").trim();
+const norm = (v) => String(v || "").normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+const composer = () =>
+  document.querySelector("[data-hatch-composer-input-row] textarea") ||
+  document.querySelector("textarea[data-hatch-composer-prehydration-input]");
+const sendButton = () => document.querySelector('button[data-pel-click="chat_send_message"]');
+const messages = () => [...document.querySelectorAll('[data-message-item="true"]')];
+const bodyText = (m) => {
+  const s = m.querySelector("[data-message-accessibility-surrogate]");
+  return clean((s || m).textContent);
+};
+const userMatches = (key) => messages().filter((m) => m.dataset.messageRole === "user" && norm(bodyText(m)).includes(key));
+// Các tin sau tin người dùng `anchor` cho tới tin người dùng kế tiếp (lượt trả lời của Muse).
+const replyOf = (anchor) => {
+  const all = messages();
+  const out = [];
+  for (let i = all.indexOf(anchor) + 1; i < all.length; i++) {
+    if (all[i].dataset.messageRole === "user") break;
+    out.push(all[i]);
+  }
+  return out;
+};
+const reply = (ok, code, message, data) => JSON.stringify({ ok, code, message, data: data ?? null });
+const store = () => (window.__ytsMuse = window.__ytsMuse || {});
+"""
+
+
+def _wrap(body: str) -> str:
+    return "(() => {\n" + _COMMON + "\ntry {\n" + body + "\n} catch (e) { return reply(false, 'exception', String(e && e.stack || e)); }\n})()"
+
+
+STATE_JS = _wrap(r"""
+const host = location.hostname;
+const onMuse = /(^|\.)muse\.ai$/i.test(host);
+const text = clean(document.body ? document.body.innerText : "").toLowerCase().slice(0, 4000);
+// Trang chưa đăng nhập vẫn có textarea "Nhắn tin" render sẵn (ẩn, rộng 0, chưa hydrate):
+// chỉ tin ô nhập đang hiển thị và đã được React gắn (có __reactProps).
+const box = composer();
+const composerReady = Boolean(
+  box && box.getBoundingClientRect().width > 0 && Object.keys(box).some((k) => k.startsWith("__reactProps"))
+);
+// Form đăng nhập Muse (Meta): ô "Số di động hoặc email" → mã xác minh.
+// Không tính ô "Tìm kiếm" của panel đoạn chat phụ (cũng là input text).
+const loginInput = [...document.querySelectorAll("input")].some((i) => {
+  if (!i.offsetParent || i.closest("[data-hatch-composer-input-row], nav, [data-testid='hatch-chat-search-field']")) return false;
+  const hint = [i.type, i.name, i.autocomplete, i.placeholder, i.getAttribute("aria-label")].join(" ").toLowerCase();
+  return /email|tel|phone|di động|điện thoại|one-time-code|mã|code|username/.test(hint);
+});
+const loginSignals = ["đăng nhập hoặc tạo tài khoản", "số di động hoặc email", "log in or create", "mobile number or email", "mã xác minh", "verification code", "confirmation code"];
+const loginText = loginSignals.some((s) => text.includes(s));
+const loginUrl = /login|signin|sign-in|auth|onboard/i.test(location.pathname);
+const loginForm = loginInput || loginText || loginUrl;
+return reply(true, "state", "", {
+  url: location.href,
+  ready_state: document.readyState,
+  visibility: document.visibilityState,
+  on_muse: onMuse,
+  composer_ready: composerReady,
+  logged_in: onMuse && composerReady && !loginForm,
+  not_logged_in: loginForm && !composerReady,
+  messages: messages().length,
+});
+""")
+
+
+def fill_js(message: str) -> str:
+    """Gõ tin vào ô nhập (setter gốc + sự kiện input để React nhận giá trị)."""
+    return _wrap(f"const message = {json.dumps(message)};\n" + r"""
+const box = composer();
+if (!box) return reply(false, "no_composer", "Không thấy ô nhập tin của Muse");
+box.focus();
+const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+setter.call(box, message);
+box.dispatchEvent(new Event("input", { bubbles: true }));
+return reply(true, "filled", "", { length: box.value.length });
+""")
+
+
+def submit_js(message: str) -> str:
+    """Bấm Gửi khi ô nhập đúng là tin cần gửi (tránh gửi nhầm nội dung khác)."""
+    return _wrap(f"const message = {json.dumps(message)};\n" + r"""
+const box = composer();
+if (!box) return reply(false, "no_composer", "Không thấy ô nhập tin của Muse");
+if (box.value !== message) return reply(false, "value_changed", "Nội dung ô nhập đã bị thay đổi, không gửi");
+const button = sendButton();
+if (!button) return reply(false, "no_send_button", "Không thấy nút Gửi của Muse");
+if (button.disabled) return reply(false, "send_disabled", "Nút Gửi đang bị khóa (Muse có thể đang bận)");
+button.click();
+return reply(true, "submitted", "");
+""")
+
+
+def count_js(key: str) -> str:
+    """Số tin người dùng khớp khóa: tăng lên sau khi gửi = Muse đã nhận tin."""
+    return _wrap(f"const key = {json.dumps(key)};\n" + r"""
+const box = composer();
+return reply(true, "count", "", { count: userMatches(key).length, composer_value: box ? box.value.length : -1 });
+""")
+
+
+def poll_js(key: str) -> str:
+    """Trạng thái lượt trả lời của tin người dùng mới nhất khớp khóa: video, chữ, đang bận."""
+    return _wrap(f"const key = {json.dumps(key)};\n" + r"""
+const matches = userMatches(key);
+if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
+const anchor = matches[matches.length - 1];
+const items = replyOf(anchor);
+const videos = [];
+const texts = [];
+let busy = false;
+for (const m of items) {
+  if (m.querySelector('[aria-busy="true"]') || m.getAttribute("aria-busy") === "true") busy = true;
+  const wrappers = m.querySelectorAll("[data-hatch-video-wrapper]");
+  for (const w of wrappers) {
+    const v = w.querySelector("video");
+    videos.push({
+      label: clean(w.getAttribute("aria-label")).slice(0, 200),
+      has_src: Boolean(v && (v.currentSrc || v.src)),
+      ready_state: v ? v.readyState : -1,
+    });
+  }
+  if (!wrappers.length) {
+    const t = bodyText(m).replace(/^Tin nhắn của Assistant:\s*/i, "");
+    if (t) texts.push(t.slice(0, 400));
+  }
+}
+const slot = document.querySelector("[data-hatch-composer-action-slot]");
+const actions = slot ? [...slot.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") || clean(b.textContent)) : [];
+return reply(true, "poll", "", { videos, texts, busy, reply_count: items.length, composer_actions: actions });
+""")
+
+
+def start_download_js(key: str, index: int, token: str) -> str:
+    """Đọc blob của video thứ `index` trong lượt trả lời → base64 vào window.__ytsMuse[token]."""
+    return _wrap(
+        f"const key = {json.dumps(key)}; const index = {int(index)}; const token = {json.dumps(token)};\n" + r"""
+const matches = userMatches(key);
+if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
+const wrappers = replyOf(matches[matches.length - 1]).flatMap((m) => [...m.querySelectorAll("[data-hatch-video-wrapper]")]);
+const wrapper = wrappers[index];
+if (!wrapper) return reply(false, "no_video", "Không thấy video trong câu trả lời của Muse");
+wrapper.scrollIntoView({ block: "center" });
+const video = wrapper.querySelector("video");
+const src = video ? (video.currentSrc || video.src || (video.querySelector("source") || {}).src || "") : "";
+if (!src) return reply(false, "no_src", "Video chưa có dữ liệu");
+const slot = { state: "loading", started_at: Date.now(), label: clean(wrapper.getAttribute("aria-label")) };
+store()[token] = slot;
+fetch(src)
+  .then((r) => {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.blob();
+  })
+  .then((blob) => new Promise((resolve, reject) => {
+    slot.mime = blob.type || "video/mp4";
+    slot.size = blob.size;
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("FileReader lỗi"));
+    reader.readAsDataURL(blob);
+  }))
+  .then((url) => {
+    slot.b64 = url.slice(url.indexOf(",") + 1);
+    slot.state = "done";
+  })
+  .catch((e) => {
+    slot.state = "error";
+    slot.error = String(e && e.message || e);
+  });
+return reply(true, "started", "", { label: slot.label, src_scheme: src.split(":")[0] });
+""")
+
+
+def read_chunk_js(token: str, offset: int, length: int) -> str:
+    return _wrap(
+        f"const token = {json.dumps(token)}; const offset = {int(offset)}; const length = {int(length)};\n" + r"""
+const slot = store()[token];
+if (!slot) return reply(false, "no_download", "Mất dữ liệu tải (trang Muse đã tải lại?)");
+if (slot.state === "error") return reply(false, "download_error", slot.error || "Không đọc được video");
+if (slot.state !== "done") return reply(true, "loading", "", { state: slot.state, size: slot.size || 0 });
+return reply(true, "chunk", "", {
+  state: "done", mime: slot.mime, size: slot.size, label: slot.label,
+  total: slot.b64.length, chunk: slot.b64.slice(offset, offset + length),
+});
+""")
+
+
+def release_js(token: str) -> str:
+    return _wrap(f"const token = {json.dumps(token)};\ndelete store()[token];\nreturn reply(true, 'released', '');")

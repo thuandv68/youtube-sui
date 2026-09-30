@@ -34,6 +34,7 @@ from app.paths import (
     browser_profile_dir,
     google_flow_profile_dir,
     globe_icon_path,
+    muse_profile_dir,
 )
 from app.run_logger import RunLogger
 from app.settings_service import AppSettings, load_settings, save_settings
@@ -77,6 +78,10 @@ from features.generation.application.video_runner import VideoRunner
 from features.generation.ui.video_page import VideoGenerationPage
 from providers.google_flow.bridge_client import FlowBridgeClient
 from providers.google_flow.switchable_bridge import SwitchableFlowBridge
+from features.generation.application.muse_runner import MuseRunner
+from features.generation.ui.muse_page import MuseVideoPage
+from providers.muse import dom_scripts as muse_dom_scripts
+from providers.muse.muse_client import MUSE_HOME_URL, MuseClient
 
 
 LOGIN_NOT_CHECKED = "not_checked"
@@ -177,6 +182,7 @@ class MainWindow(QMainWindow):
         self.run_logger = RunLogger()
         self.login_state = LOGIN_NOT_CHECKED
         self.google_flow_login_state = LOGIN_NOT_CHECKED
+        self.muse_login_state = LOGIN_NOT_CHECKED
         self._pending_login_check_after_load = False
         self._pending_google_flow_login_check_after_load = False
         self._auto_download_waiting_candidate_id = ""
@@ -210,6 +216,14 @@ class MainWindow(QMainWindow):
         self.flow_bridge = SwitchableFlowBridge(FlowBridgeClient(self.google_flow_browser.profile, self), self)
         self.video_runner = VideoRunner(self.flow_bridge, self)
         self.flow_bridge.page_reset.connect(self.video_runner.on_bridge_reset)
+        # Muse: tab đăng nhập là browser nhúng; tạo video chạy trên trang ẩn cùng profile, điều khiển qua DOM.
+        self.muse_browser_view = QWebEngineView()
+        self.muse_browser = BrowserController(self.muse_browser_view, muse_profile_dir(), profile_name="FootageFinderMuseProfile")
+        apply_chrome_identity(self.muse_browser.profile)
+        self.muse_client = MuseClient(self.muse_browser.profile, self)
+        self.muse_runner = MuseRunner(self.muse_client, self)
+        self.muse_browser.load_finished.connect(self._maybe_check_muse_login_after_load)
+        self._pending_muse_login_check_after_load = False
         self.runner = JobRunner(self.browser)
         self.downloader = DownloadRunner(self.browser)
         self._apply_settings(self.settings, announce=False)
@@ -255,6 +269,13 @@ class MainWindow(QMainWindow):
         # Chưa đăng nhập Flow: người dùng đăng nhập trong browser của app (cùng profile với tool).
         self.video_page.open_flow_requested.connect(lambda: self._show_google_flow_page(True, True))
         self.page_stack.addWidget(self.video_page)
+        self.muse_page = MuseVideoPage(self.muse_runner, self.muse_client)
+        self.muse_page.log_message.connect(self._append_log)
+        self.muse_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
+        self.muse_page.open_login_requested.connect(lambda: self._show_muse_login_page(True, True))
+        self.page_stack.addWidget(self.muse_page)
+        self.muse_login_page = self._build_muse_login_page()
+        self.page_stack.addWidget(self.muse_login_page)
         content_layout.addWidget(self.page_stack, 1)
         content_layout.addWidget(self._build_log_drawer())
         root_layout.addWidget(content, 1)
@@ -272,6 +293,18 @@ class MainWindow(QMainWindow):
         if hasattr(self, "page_stack"):
             self.page_stack.setCurrentWidget(self.video_page)
         self._sync_sidebar_selection("video")
+
+    def _show_muse_page(self, checked: bool = False) -> None:
+        if hasattr(self, "page_stack"):
+            self.page_stack.setCurrentWidget(self.muse_page)
+        self._sync_sidebar_selection("muse")
+
+    def _show_muse_login_page(self, checked: bool = False, load_home: bool = True) -> None:
+        if hasattr(self, "page_stack"):
+            self.page_stack.setCurrentWidget(self.muse_login_page)
+        self._sync_sidebar_selection("muse_login")
+        if load_home and "muse.ai" not in self.muse_browser.current_url():
+            self._open_muse_home()
 
     def _show_envato_page(self, checked: bool = False, load_home: bool = True) -> None:
         if hasattr(self, "page_stack"):
@@ -307,6 +340,8 @@ class MainWindow(QMainWindow):
         buttons = {
             "search": getattr(self, "search_page_btn", None),
             "video": getattr(self, "video_page_btn", None),
+            "muse": getattr(self, "muse_page_btn", None),
+            "muse_login": getattr(self, "muse_login_page_btn", None),
             "envato": getattr(self, "envato_page_btn", None),
             "google_flow": getattr(self, "google_flow_page_btn", None),
             "settings": getattr(self, "settings_page_btn", None),
@@ -386,6 +421,10 @@ class MainWindow(QMainWindow):
         self.video_page_btn.clicked.connect(self._show_video_page)
         layout.addWidget(self.video_page_btn)
 
+        self.muse_page_btn = self._sidebar_button("Tạo video Muse", self._tabler_icon_path("player-play.svg"))
+        self.muse_page_btn.clicked.connect(self._show_muse_page)
+        layout.addWidget(self.muse_page_btn)
+
         envato_wrap = QFrame()
         envato_wrap.setStyleSheet("background:transparent; border:0;")
         envato_layout = QGridLayout(envato_wrap)
@@ -413,6 +452,21 @@ class MainWindow(QMainWindow):
         self.google_flow_status_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         google_flow_layout.addWidget(self.google_flow_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(google_flow_wrap)
+
+        muse_wrap = QFrame()
+        muse_wrap.setStyleSheet("background:transparent; border:0;")
+        muse_layout = QGridLayout(muse_wrap)
+        muse_layout.setContentsMargins(0, 0, 0, 0)
+        muse_layout.setSpacing(0)
+        self.muse_login_page_btn = self._sidebar_button("Đăng nhập Muse", self._tabler_icon_path("login-2.svg"))
+        self.muse_login_page_btn.clicked.connect(lambda checked=False: self._show_muse_login_page(checked, True))
+        muse_layout.addWidget(self.muse_login_page_btn, 0, 0)
+        self.muse_status_dot = QLabel()
+        self.muse_status_dot.setFixedSize(9, 9)
+        self.muse_status_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.muse_status_dot.setStyleSheet("background:#6f7c91; border-radius:4px;")
+        muse_layout.addWidget(self.muse_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(muse_wrap)
 
         manage_label = QLabel("QUẢN LÝ")
         manage_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:10px; font-weight:900; margin-top:8px;")
@@ -649,6 +703,81 @@ class MainWindow(QMainWindow):
         self.google_flow_browser_view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
         layout.addWidget(self.google_flow_browser_view, 1)
         return wrapper
+
+    def _build_muse_login_page(self) -> QWidget:
+        wrapper = QFrame()
+        wrapper.setStyleSheet("background:#0e1624;")
+        layout = QVBoxLayout(wrapper)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        header.addStretch(1)
+        open_btn = QPushButton("Mở Muse")
+        open_btn.clicked.connect(self._open_muse_home)
+        header.addWidget(open_btn)
+        check_btn = QPushButton("Kiểm tra đăng nhập")
+        check_btn.clicked.connect(self._check_muse_login)
+        header.addWidget(check_btn)
+        layout.addLayout(header)
+
+        self.muse_browser_view.setMinimumHeight(360)
+        self.muse_browser_view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
+        layout.addWidget(self.muse_browser_view, 1)
+        return wrapper
+
+    def _open_muse_home(self) -> None:
+        self._pending_muse_login_check_after_load = True
+        self._set_muse_login_state(LOGIN_CHECKING)
+        self.muse_browser.load_url(MUSE_HOME_URL)
+
+    def _check_muse_login(self) -> None:
+        self._set_muse_login_state(LOGIN_CHECKING)
+        if "muse.ai" not in self.muse_browser.current_url():
+            self._open_muse_home()
+            return
+        self._muse_login_check_attempts = 0
+        self.muse_browser.run_javascript(muse_dom_scripts.STATE_JS, self._handle_muse_login_check_result)
+
+    def _maybe_check_muse_login_after_load(self, ok: bool) -> None:
+        if not self._pending_muse_login_check_after_load:
+            return
+        self._pending_muse_login_check_after_load = False
+        if not ok:
+            self._set_muse_login_state(LOGIN_NOT_LOGGED_IN)
+            self._append_log("WARN", "Không load được Muse để kiểm tra đăng nhập.")
+            return
+        # Chat Muse render sau khi load xong (hydrate + đánh thức VM): kiểm tra lại vài lần.
+        self._muse_login_check_attempts = 0
+        QTimer.singleShot(2000, lambda: self.muse_browser.run_javascript(muse_dom_scripts.STATE_JS, self._handle_muse_login_check_result))
+
+    def _handle_muse_login_check_result(self, raw_result: object) -> None:
+        try:
+            result = json.loads(raw_result) if isinstance(raw_result, str) else {}
+        except json.JSONDecodeError:
+            result = {}
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        attempts = getattr(self, "_muse_login_check_attempts", 0)
+        if not data.get("logged_in") and not data.get("not_logged_in") and attempts < 10:
+            self._muse_login_check_attempts = attempts + 1
+            QTimer.singleShot(2000, lambda: self.muse_browser.run_javascript(muse_dom_scripts.STATE_JS, self._handle_muse_login_check_result))
+            return
+        if data.get("logged_in"):
+            self._set_muse_login_state(LOGIN_LOGGED_IN)
+            self._append_log("SUCCESS", "Muse session: đã đăng nhập.")
+        elif data.get("not_logged_in"):
+            self._set_muse_login_state(LOGIN_NOT_LOGGED_IN)
+            self._append_log("WARN", "Muse session: chưa đăng nhập.")
+        else:
+            self._set_muse_login_state(LOGIN_NOT_CHECKED)
+            self._append_log("WARN", f"Chưa xác nhận được đăng nhập Muse (trang chưa tải xong?). debug={data or result}")
+
+    def _set_muse_login_state(self, state: str) -> None:
+        self.muse_login_state = state
+        color = {LOGIN_LOGGED_IN: "#22c55e", LOGIN_NOT_LOGGED_IN: "#ef4444", LOGIN_CHECKING: "#facc15"}.get(state, "#6f7c91")
+        if hasattr(self, "muse_status_dot"):
+            self.muse_status_dot.setStyleSheet(f"background:{color}; border-radius:4px;")
 
     def _build_settings_page(self) -> QWidget:
         wrapper = QFrame()
@@ -2060,6 +2189,10 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
+        if self.muse_runner.running and not self._confirm_close_while_muse_generating():
+            event.ignore()
+            return
+
         if not self._workflow_busy():
             super().closeEvent(event)
             return
@@ -2109,6 +2242,25 @@ class MainWindow(QMainWindow):
         self._append_log("WARN", f"Đóng app khi còn {active} video VEO3 đang tạo, {queued} video chờ.")
         # Giữ file hàng đợi để lần mở CSV sau được hỏi khôi phục.
         self.video_runner.shutdown()
+        return True
+
+    def _confirm_close_while_muse_generating(self) -> bool:
+        active = self.muse_runner.active_count()
+        queued = self.muse_runner.queued_count()
+        text = (
+            ("Muse đang tạo 1 video; đóng app thì video đó không được tải về (vẫn nằm trong chat Muse).\n" if active else "")
+            + (f"Còn {queued} video chưa gửi, lần sau mở lại CSV để tạo tiếp." if queued else "")
+        ).strip() or "Phiên tạo video Muse đang chạy."
+        box = QMessageBox(QMessageBox.Icon.Warning, "Đang tạo video Muse", text, parent=self)
+        close_btn = box.addButton("Vẫn đóng app", QMessageBox.ButtonRole.DestructiveRole)
+        stay_btn = box.addButton("Ở lại", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(stay_btn)
+        box.setEscapeButton(stay_btn)
+        box.exec()
+        if box.clickedButton() is not close_btn:
+            return False
+        self._append_log("WARN", f"Đóng app khi Muse còn {active} video đang tạo, {queued} video chờ.")
+        self.muse_runner.shutdown()
         return True
 
     def _workflow_busy(self) -> bool:
@@ -2168,17 +2320,3 @@ class MainWindow(QMainWindow):
             f"QPushButton:hover {{ background:{bg}; }}"
             "QPushButton:disabled { color:#c4b5fd; }"
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-

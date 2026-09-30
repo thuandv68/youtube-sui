@@ -38,6 +38,13 @@ def google_flow_profile_dir() -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
 
+
+def muse_profile_dir() -> Path:
+    """Thư mục lưu cookie/session của browser Muse nhúng."""
+    path = user_data_dir() / "muse_profile"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
 def recovery_dir() -> Path:
     """Thư mục lưu recovery state của từng CSV project."""
     path = user_data_dir() / "recovery"
