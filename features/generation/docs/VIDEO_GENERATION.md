@@ -1,6 +1,6 @@
 # Tạo video VEO3
 
-Trạng thái (2026-10-01): **đã nối API nội bộ do người dùng tự phát triển và sở hữu** cùng extension WebSocket vào trang tạo video. Đây không phải API nội bộ hay endpoint tạo video của Google Flow; `GoogleFlowVideoWorkflow` gửi request tới base URL do người dùng cấu hình (mặc định `http://localhost:8080/`). UI hiện chỉ cho chọn Veo 3.1 Lite (720p, 8 giây); cần extension kết nối và đang mở project để bật Start. Kiểm thử tích hợp hiện dùng WebSocket/API/CDN stub, chưa gửi request tạo video thật.
+Trạng thái (2026-10-01): **đã nối API nội bộ do người dùng tự phát triển và sở hữu** cùng extension WebSocket vào trang tạo video. Đây không phải API nội bộ hay endpoint tạo video của Google Flow; `GoogleFlowVideoWorkflow` gửi request tới link API cấu hình trong `data/google_flow_api.json` (mặc định `http://localhost:8080/`, xem mục "Cấu hình link API"). UI hiện chỉ cho chọn Veo 3.1 Lite (720p, 8 giây); cần extension kết nối và đang mở project để bật Start. Kiểm thử tích hợp hiện dùng WebSocket/API/CDN stub, chưa gửi request tạo video thật.
 
 ## 1. Mục tiêu
 
@@ -19,6 +19,27 @@ VideoGenerationPage ──lệnh──▶ VideoRunner ──VideoBackend──�
 - Khi bấm Start, `create_video_from_extension()` gửi `captcha_request` qua WebSocket tới extension do người dùng sở hữu; response `captcha_response` được ghép theo ID. Token nhận về được đưa vào payload gửi tới API nội bộ do người dùng sở hữu, chạy trong worker thread. Luồng này không gọi API tạo video của Google Flow.
 - Chỉ bước create cần token CAPTCHA; poll, lấy preview và download dùng session/API contract của backend, không yêu cầu token mới.
 - `UnavailableBackend` vẫn là fallback cho trường hợp chưa cấu hình backend; không còn là primary.
+- Job được ghi nhận ở backend ngay khi gửi: trong lúc chờ token/API, `list_jobs` vẫn báo `running`, runner không báo mất job dù bước tạo chậm.
+- Sau khi có mediaId, poll/tải đi qua HTTP tới API; extension mất kết nối WebSocket không làm mất job đã gửi (chỉ job đang chờ token bị lỗi "Không gửi được").
+- Trạng thái media đọc ở `row[5][8][0]` của response `jwpduf`: `2`/`6` đang xử lý, `3` xong, mã khác → job lỗi "API báo tạo video thất bại (mã trạng thái N)". Hai tập mã nằm ở `PROCESSING_STATUS_CODES`/`COMPLETED_STATUS_CODES` trong `providers/google_flow/video_workflow.py`.
+- Mỗi lúc chỉ có một lượt poll/tải; lượt poll đến khi lượt trước chưa xong chỉ nhận trạng thái đang có. Video xong nhưng tải lỗi 3 lần liên tiếp → job lỗi, không làm hỏng lượt poll của job khác. Job ở nhiều project được poll theo từng project.
+- Runner nhả (`release`) job ở backend khi job lỗi/mất (trừ job quá thời gian còn chờ xong muộn); `reconnect` xóa mọi job ở backend. Backend không giữ job "ma" bị poll mãi.
+
+### Cấu hình link API
+
+File `data/google_flow_api.json` (cạnh `.exe` khi đóng gói; `providers/google_flow/api_config.py` tự tạo với giá trị mặc định nếu chưa có). Sửa file rồi mở lại app:
+
+```json
+{
+  "base_url": "http://localhost:8080/",
+  "batchexecute_path": "/_/AiSandboxAngularFrontend/data/batchexecute",
+  "asset_allowed_hosts": ["flow-content.google"]
+}
+```
+
+- `base_url`: gốc API của người dùng; request gửi tới `base_url + batchexecute_path`.
+- `asset_allowed_hosts`: host HTTPS được phép cho URL preview/download video do API trả về.
+- Biến môi trường `FLOW_API_BASE_URL`, `FLOW_BATCHEXECUTE_PATH`, `FLOW_ASSET_ALLOWED_HOSTS` (phân tách bằng dấu phẩy) ghi đè giá trị trong file.
 
 ### Cổng `VideoBackend`
 
@@ -78,6 +99,8 @@ Mọi callback kết quả có dạng `(result, error)`: `result` là `{ ok, cod
 ## 6. Log chẩn đoán
 
 - Mỗi lần chọn CSV tạo `data/logs/veo3/veo3_<tên CSV>_<thời gian>.log` (giữ 30 file mới nhất); đường dẫn in ở dòng đầu khung Nhật ký.
+- Backend Google Flow ghi dòng `backend: …`: cấu hình API lúc khởi động, kết nối/mất kết nối extension, đổi project, trạng thái backend; mỗi job: chờ/nhận token (thời gian, độ dài), gửi `YhhmEf` (project, model, độ dài prompt), HTTP status + thời gian từng RPC, mediaId/taskId và số credit còn lại; mỗi lần mã trạng thái đổi; tải video (host, thời gian, số byte, lỗi); release/reconnect. Lỗi HTTP ghi kèm 300 ký tự đầu của body. Không ghi token, cookie, XSRF hay chữ ký URL.
+- Khung Nhật ký hiện thêm "API đã nhận <asset> · mediaId … · còn N credit" khi API nhận job.
 - Ghi mọi dòng Nhật ký và dòng `DIAG` chỉ có trong file: môi trường, cấu hình mỗi lần chạy, dòng `backend: …` do backend phát, options mỗi job, kết quả `list_jobs` khi trạng thái đổi, từng `read_chunk`, thông tin MP4, file và dòng CSV đã ghi, nghỉ, lỗi, dừng; traceback đầy đủ khi callback lỗi bất ngờ ("Lỗi nội bộ VEO3"). base64 dài bị cắt khi ghi.
 
 ## 7. Cấu trúc code

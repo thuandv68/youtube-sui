@@ -61,10 +61,26 @@ def make_progress_payload(media_ids: tuple[str, ...]) -> list[object]:
 
 
 def parse_response(response_text: str) -> object:
+    """Parse response batchexecute: JSON thường, hoặc dạng chunk của `rt=c` ("<độ dài>\n<JSON>" lặp lại)."""
     cleaned = response_text.lstrip()
     if cleaned.startswith(")]}'"):
-        cleaned = cleaned[4:].lstrip("\r\n")
-    return json.loads(cleaned)
+        cleaned = cleaned[4:]
+    cleaned = cleaned.strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    chunks: list[object] = []
+    index = 0
+    while index < len(cleaned):
+        if cleaned[index].isspace():
+            index += 1
+            continue
+        value, index = decoder.raw_decode(cleaned, index)
+        if type(value) is not int:  # dòng độ dài chunk
+            chunks.append(value)
+    return chunks
 
 
 def find_rpc_result(value: object, rpc_id: str) -> str | None:

@@ -421,13 +421,15 @@ class VideoRunner(QObject):
             self._probe_pending = False
             self._probe_job = job
             self._log("INFO", f"Gửi video thử {job.asset_id}; các video khác chờ kết quả.")
+        if job in self._overdue:
+            # Tạo lại job đang theo dõi xong muộn: bỏ job cũ ở backend để không bị poll mãi.
+            self._overdue.remove(job)
+            self._release_backend(job.backend_job_id, "tạo lại")
         job.status = JOB_GENERATING
         job.error = ""
         job.started_at = now
         job.finished_at = 0.0
         job.backend_job_id = f"{job.asset_id}_{int(now * 1000)}"
-        if job in self._overdue:
-            self._overdue.remove(job)
         job.expected_seconds = model_spec(self.settings.model).expected_seconds
         job.label = self.settings.label()
         self._active.append(job)
@@ -448,6 +450,16 @@ class VideoRunner(QObject):
             # Backend chưa nhận job nên không tốn credit, không cần giữ inflight.
             self._fail(job, f"Không gửi được: {message}", keep_inflight=False)
             self._fill()
+            return
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        credits = data.get("creditsLeft")
+        self._log(
+            "INFO",
+            f"API đã nhận {job.asset_id}"
+            + (f" · mediaId {data.get('mediaId')}" if data.get("mediaId") else "")
+            + (f" · còn {credits} credit" if credits is not None else "")
+            + ".",
+        )
 
     @_guarded
     def _poll(self) -> None:
@@ -489,6 +501,7 @@ class VideoRunner(QObject):
                         job,
                         f"Quá thời gian ({minutes} phút). Flow vẫn có thể đang tạo; nếu xong trong lúc app còn chạy sẽ tự tải về.",
                         keep_inflight=True,
+                        release=False,
                     )
                     self._overdue.append(job)
                 continue
@@ -631,6 +644,8 @@ class VideoRunner(QObject):
             # Người dùng đã bấm tạo lại (job đổi trạng thái/jobId) → bỏ kết quả muộn.
             if job.status != JOB_ERROR or item is None or item.get("status") == "error":
                 self._overdue.remove(job)
+                if job.status == JOB_ERROR:
+                    self._release_backend(job.backend_job_id, "bỏ theo dõi job quá thời gian")
                 continue
             if item.get("status") == "done":
                 self._overdue.remove(job)
@@ -759,7 +774,8 @@ class VideoRunner(QObject):
 
     # ---------- trạng thái ----------
 
-    def _fail(self, job: VideoJob, message: str, *, keep_inflight: bool) -> None:
+    def _fail(self, job: VideoJob, message: str, *, keep_inflight: bool, release: bool = True) -> None:
+        """Đánh lỗi job. release=False chỉ dùng khi còn theo dõi job ở backend (quá thời gian, chờ xong muộn)."""
         job.status = JOB_ERROR
         job.error = message
         job.finished_at = time.time()
@@ -776,8 +792,18 @@ class VideoRunner(QObject):
             self._probe_pending = not self.stopping
         if not keep_inflight:
             self._forget_inflight(job)
+        if release and job.backend_job_id:
+            self._release_backend(job.backend_job_id, "job lỗi")
         self.job_changed.emit(job)
         self._log("ERROR", f"Lỗi {job.asset_id}: {message}")
+
+    def _release_backend(self, backend_job_id: str, why: str) -> None:
+        """Báo backend bỏ job runner không còn theo dõi (giải phóng dữ liệu, ngừng poll)."""
+        self._diag(f"release {backend_job_id} ({why})")
+        self.backend.release(
+            backend_job_id,
+            lambda result, error, job_id=backend_job_id: self._diag(f"release {job_id} → error={error!r} result={compact(result)}"),
+        )
 
     def _schedule_rest(self) -> None:
         """Sau mỗi video (xong hoặc lỗi) nghỉ ngẫu nhiên delay_min..delay_max giây rồi mới gửi video kế."""

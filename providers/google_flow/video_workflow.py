@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 
+from providers.google_flow.api_config import GoogleFlowApiConfig, load_api_config
 from providers.google_flow.rpc_client import make_request, send_request
 from providers.google_flow.rpc_protocol import (
     RPC_ID_CREATE_VIDEO,
@@ -28,8 +30,10 @@ from providers.google_flow.rpc_protocol import (
     parse_response,
 )
 
-DEFAULT_API_BASE_URL = "http://localhost:8080/"
-
+# Mã trạng thái media trong response jwpduf/as29s (vị trí row[5][8][0]).
+# Theo research/duong.txt: [2] đang xử lý, [6] lúc vừa tạo, [3] hoàn tất. Mã khác coi là thất bại.
+PROCESSING_STATUS_CODES = frozenset({2, 6})
+COMPLETED_STATUS_CODES = frozenset({3})
 
 @dataclass(frozen=True)
 class VideoGenerationRequest:
@@ -44,13 +48,17 @@ class VideoGenerationRequest:
 class VideoGenerationResult:
     task_ids: tuple[str, ...]
     media_ids: tuple[str, ...]
+    # Số dư credit sau khi trừ (response YhhmEf [1]); None nếu API không trả.
+    credits_left: int | None = None
 
 
 @dataclass(frozen=True)
 class VideoProgress:
     media_id: str
+    # processing / completed / failed / unknown
     status: str
     raw: object = None
+    status_code: int | None = None
 
 
 @dataclass(frozen=True)
@@ -97,20 +105,54 @@ class GoogleFlowVideoWorkflow:
         cookie: str | None = None,
         timeout: float = 20.0,
         asset_allowed_hosts: tuple[str, ...] | None = None,
+        api_config: GoogleFlowApiConfig | None = None,
     ) -> None:
-        self.base_url = (
-            base_url or os.environ.get("FLOW_API_BASE_URL", DEFAULT_API_BASE_URL)
-        ).rstrip("/")
+        # Link API lấy từ data/google_flow_api.json (xem api_config.py); tham số truyền vào ghi đè.
+        config = api_config or load_api_config()
+        self.base_url = (base_url or config.base_url).rstrip("/")
+        self.batchexecute_path = config.batchexecute_path
         self.session_id = session_id or os.environ.get("FLOW_SESSION_ID", "")
         self.xsrf_token = xsrf_token or os.environ.get("FLOW_XSRF_TOKEN", "")
         self.cookie = cookie or os.environ.get("FLOW_COOKIE", "")
         self.timeout = timeout
-        configured_hosts = asset_allowed_hosts or tuple(
-            host.strip().lower()
-            for host in os.environ.get("FLOW_ASSET_ALLOWED_HOSTS", "flow-content.google").split(",")
-            if host.strip()
+        self.asset_allowed_hosts = frozenset(asset_allowed_hosts or config.asset_allowed_hosts)
+        # Nhận dòng log kỹ thuật (có thể gọi từ worker thread). Không bao giờ ghi token/cookie/chữ ký URL.
+        self.on_event: Callable[[str], None] = lambda _message: None
+
+    def _event(self, message: str) -> None:
+        try:
+            self.on_event(message)
+        except Exception:  # noqa: BLE001 - log hỏng không được làm hỏng request
+            pass
+
+    def _call_rpc(self, rpc_id: str, project_id: str, payload: object) -> str:
+        """Gửi một RPC tới API của người dùng, trả chuỗi JSON kết quả của rpc_id."""
+        http_request = make_request(
+            base_url=self.base_url,
+            project_id=project_id,
+            session_id=self.session_id,
+            xsrf_token=self.xsrf_token,
+            rpc_id=rpc_id,
+            payload=payload,
+            cookie=self.cookie,
+            path=self.batchexecute_path,
         )
-        self.asset_allowed_hosts = frozenset(configured_hosts)
+        started = time.monotonic()
+        try:
+            response_text = send_request(http_request, timeout=self.timeout)
+        except HTTPError as error:
+            body = _read_error_body(error)
+            self._event(f"{rpc_id}: HTTP {error.code} sau {_ms(started)}ms · {body}")
+            raise RuntimeError(f"API trả HTTP {error.code} cho {rpc_id}: {body}") from error
+        except (URLError, TimeoutError, OSError) as error:
+            self._event(f"{rpc_id}: lỗi kết nối sau {_ms(started)}ms · {error!r}")
+            raise
+        self._event(f"{rpc_id}: HTTP 200 sau {_ms(started)}ms · {len(response_text)} ký tự")
+        rpc_result = find_rpc_result(parse_response(response_text), rpc_id)
+        if rpc_result is None:
+            self._event(f"{rpc_id}: response không có kết quả · {_snippet(response_text)}")
+            raise ValueError(f"Response API không có kết quả {rpc_id}")
+        return rpc_result
 
     def create_video(
         self,
@@ -132,18 +174,25 @@ class GoogleFlowVideoWorkflow:
         - ``count``: số video cần tạo (mặc định 1).
 
         ``recaptcha_token`` là chuỗi token hoặc ``Future[str]`` do
-        ``FlowExtensionWebSocketService.request_captcha_token()`` trả về. Base URL
-        của API, session ID, XSRF token và cookie lấy từ constructor của client này
-        hoặc lần lượt từ ``FLOW_API_BASE_URL``, ``FLOW_SESSION_ID``,
-        ``FLOW_XSRF_TOKEN`` và ``FLOW_COOKIE``. Khi truyền Future, hãy gọi method
-        blocking này từ worker thread, không gọi trên thread UI Qt.
+        ``FlowExtensionWebSocketService.request_captcha_token()`` trả về. Base URL,
+        path endpoint và host asset được phép lấy từ ``data/google_flow_api.json``
+        (``api_config.py``); session ID, XSRF token và cookie lấy từ constructor
+        hoặc lần lượt từ ``FLOW_SESSION_ID``, ``FLOW_XSRF_TOKEN`` và ``FLOW_COOKIE``.
+        Khi truyền Future, hãy gọi method blocking này từ worker thread, không gọi
+        trên thread UI Qt.
 
         Dạng response, mapping model và path URL asset đã ký được ghi trong
-        ``research/duong.txt``. ``FLOW_ASSET_ALLOWED_HOSTS`` cấu hình chính xác các
-        host HTTPS được chấp nhận cho URL preview/download.
+        ``research/duong.txt``.
         """
         if isinstance(recaptcha_token, Future):
-            recaptcha_token = recaptcha_token.result(timeout=self.timeout + 35.0)
+            self._event("chờ token reCAPTCHA từ extension")
+            started = time.monotonic()
+            try:
+                recaptcha_token = recaptcha_token.result(timeout=self.timeout + 35.0)
+            except Exception as error:
+                self._event(f"không lấy được token sau {_ms(started)}ms: {error!r}")
+                raise
+            self._event(f"nhận token sau {_ms(started)}ms ({len(recaptcha_token)} ký tự)")
         if not recaptcha_token.strip():
             raise ValueError("recaptcha_token không được rỗng")
 
@@ -155,21 +204,11 @@ class GoogleFlowVideoWorkflow:
             aspect_ratio=request.aspect_ratio,
             count=request.count,
         )
-        http_request = make_request(
-            base_url=self.base_url,
-            project_id=request.project_id,
-            session_id=self.session_id,
-            xsrf_token=self.xsrf_token,
-            rpc_id=RPC_ID_CREATE_VIDEO,
-            payload=payload,
-            cookie=self.cookie,
+        self._event(
+            f"gửi {RPC_ID_CREATE_VIDEO}: project={request.project_id} model={request.model_key} "
+            f"aspect={request.aspect_ratio} count={request.count} prompt={len(request.prompt)} ký tự"
         )
-        response_text = send_request(http_request, timeout=self.timeout)
-        response = parse_response(response_text)
-        rpc_result = find_rpc_result(response, RPC_ID_CREATE_VIDEO)
-        if rpc_result is None:
-            raise ValueError("Response API không có kết quả YhhmEf")
-
+        rpc_result = self._call_rpc(RPC_ID_CREATE_VIDEO, request.project_id, payload)
         result = json.loads(rpc_result)
         if not isinstance(result, list) or len(result) < 4 or not isinstance(result[3], list):
             raise ValueError("Kết quả YhhmEf có dạng không như mong đợi")
@@ -185,7 +224,9 @@ class GoogleFlowVideoWorkflow:
                 task_ids.append(task_id)
         if not media_ids:
             raise ValueError("Kết quả YhhmEf không có media ID nào")
-        return VideoGenerationResult(tuple(task_ids), tuple(media_ids))
+        credits_left = result[1] if type(result[1]) is int else None
+        self._event(f"{RPC_ID_CREATE_VIDEO}: mediaId={list(media_ids)} taskId={list(task_ids)} còn {credits_left} credit")
+        return VideoGenerationResult(tuple(task_ids), tuple(media_ids), credits_left)
 
     def create_video_from_extension(
         self,
@@ -221,28 +262,32 @@ class GoogleFlowVideoWorkflow:
         if not project_id.strip():
             raise ValueError("project_id không được rỗng")
         payload = make_progress_payload(media_ids)
-        http_request = make_request(
-            base_url=self.base_url,
-            project_id=project_id,
-            session_id=self.session_id,
-            xsrf_token=self.xsrf_token,
-            rpc_id=RPC_ID_MEDIA_STATUS,
-            payload=payload,
-            cookie=self.cookie,
-        )
-        response_text = send_request(http_request, timeout=self.timeout)
-        response = parse_response(response_text)
-        rpc_result = find_rpc_result(response, RPC_ID_MEDIA_STATUS)
-        if rpc_result is None:
-            raise ValueError("Response API không có kết quả jwpduf")
-        result = json.loads(rpc_result)
+        result = json.loads(self._call_rpc(RPC_ID_MEDIA_STATUS, project_id, payload))
         progress: list[VideoProgress] = []
         for media_id in media_ids:
             row = self._find_media_row(result, media_id)
-            status_code = self._find_unambiguous_status_code(row)
-            status = {2: "processing", 3: "completed"}.get(status_code, "unknown")
-            progress.append(VideoProgress(media_id=media_id, status=status, raw=row))
+            status_code = self._status_code(row)
+            if status_code is None:
+                status = "unknown"
+            elif status_code in COMPLETED_STATUS_CODES:
+                status = "completed"
+            elif status_code in PROCESSING_STATUS_CODES:
+                status = "processing"
+            else:
+                status = "failed"
+            progress.append(VideoProgress(media_id=media_id, status=status, raw=row, status_code=status_code))
         return tuple(progress)
+
+    @classmethod
+    def _status_code(cls, row: object) -> int | None:
+        """Mã trạng thái ở row[5][8][0]; không đúng vị trí thì dò mã 2/3 duy nhất trong row."""
+        try:
+            value = row[5][8][0]  # type: ignore[index]
+        except (TypeError, IndexError, KeyError):
+            value = None
+        if type(value) is int:
+            return value
+        return cls._find_unambiguous_status_code(row)
 
     @classmethod
     def _find_media_row(cls, value: object, media_id: str) -> object | None:
@@ -272,21 +317,7 @@ class GoogleFlowVideoWorkflow:
         """Đọc URL preview/download từ response media-details của API người dùng."""
         if not project_id.strip() or not media_id.strip():
             raise ValueError("project_id và media_id không được rỗng")
-        http_request = make_request(
-            base_url=self.base_url,
-            project_id=project_id,
-            session_id=self.session_id,
-            xsrf_token=self.xsrf_token,
-            rpc_id=RPC_ID_MEDIA_DETAILS,
-            payload=[media_id],
-            cookie=self.cookie,
-        )
-        response_text = send_request(http_request, timeout=self.timeout)
-        response = parse_response(response_text)
-        rpc_result = find_rpc_result(response, RPC_ID_MEDIA_DETAILS)
-        if rpc_result is None:
-            raise ValueError("Response API không có kết quả as29s")
-        details = json.loads(rpc_result)
+        details = json.loads(self._call_rpc(RPC_ID_MEDIA_DETAILS, project_id, [media_id]))
         if (
             not isinstance(details, list)
             or len(details) < 8
@@ -308,6 +339,9 @@ class GoogleFlowVideoWorkflow:
         if not preview.download_url:
             raise ValueError("Kết quả as29s không có URL tải video")
         url = self._validate_asset_url(preview.download_url)
+        parts = urlsplit(url)
+        self._event(f"tải {media_id} từ {parts.hostname}{parts.path}")
+        started = time.monotonic()
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial_path = destination.with_name(destination.name + ".part")
@@ -321,9 +355,11 @@ class GoogleFlowVideoWorkflow:
                 while chunk := response.read(1024 * 1024):
                     output.write(chunk)
             partial_path.replace(destination)
-        except (HTTPError, URLError, TimeoutError, OSError):
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
             partial_path.unlink(missing_ok=True)
+            self._event(f"tải {media_id} lỗi sau {_ms(started)}ms: {error!r}")
             raise
+        self._event(f"tải {media_id} xong sau {_ms(started)}ms · {destination.stat().st_size} byte")
         return destination
 
     @staticmethod
@@ -352,3 +388,19 @@ class GoogleFlowVideoWorkflow:
     def handle_extension_message(self, message: object) -> None:
         """Điểm vào cho các mẫu message của extension; định nghĩa routing sau khi đã rà soát schema message."""
         raise NotImplementedError("Chưa triển khai routing message của extension.")
+
+
+def _ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+def _snippet(text: str, limit: int = 300) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _read_error_body(error: HTTPError) -> str:
+    try:
+        return _snippet(error.read().decode("utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001
+        return ""
