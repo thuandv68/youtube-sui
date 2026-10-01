@@ -5,6 +5,7 @@ from __future__ import annotations
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from providers.google_flow.api_config import DEFAULT_BATCHEXECUTE_PATH
 from providers.google_flow.rpc_protocol import FRONTEND_VERSION, encode_batchexecute
 
 
@@ -16,6 +17,7 @@ def make_request(
     rpc_id: str,
     payload: object,
     cookie: str,
+    path: str = DEFAULT_BATCHEXECUTE_PATH,
 ) -> Request:
     query = urlencode(
         {
@@ -31,7 +33,7 @@ def make_request(
     body = urlencode(
         {"f.req": encode_batchexecute(rpc_id, payload), "at": xsrf_token}
     ).encode("utf-8")
-    url = f"{base_url.rstrip('/')}/_/AiSandboxAngularFrontend/data/batchexecute?{query}"
+    url = f"{base_url.rstrip('/')}/{path.lstrip('/')}?{query}"
     return Request(
         url,
         data=body,

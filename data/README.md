@@ -7,6 +7,7 @@ Khi đóng gói portable, thư mục này nằm cạnh file `.exe`.
 |---|---|
 | `asset_library.sqlite3` | Kho asset đã tải (xem chi tiết bên dưới) |
 | `settings.json` | Settings người dùng, **có chứa API key** — không commit, không chia sẻ |
+| `google_flow_api.json` | Link API tạo video (provider `google_flow`): `base_url`, `batchexecute_path`, `asset_allowed_hosts`. Tự tạo với giá trị mặc định ở lần chạy đầu; sửa khi deploy API rồi mở lại app |
 | `browser_profile/` | Cookie/session của browser Envato nhúng |
 | `recovery/` | Trạng thái card/pool đã chọn theo từng CSV project; khóa theo đường dẫn CSV và merge với recovery cũ khi CSV được tool cập nhật |
 | `logs/run/` | Log tổng thể từng lượt chạy (search, scoring, workflow) |

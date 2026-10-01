@@ -8,6 +8,7 @@ WebSocket service nhận message từ extension và hỗ trợ ping/token reques
 
 - `extension_websocket.py`: server asyncio loopback, nhận message, ping/pong và ghép `captcha_request`/`captcha_response` theo request ID.
 - `extension_websocket_service.py`: quản lý event loop trên QThread; `request_captcha_token()` trả `Future[str]`.
+- `api_config.py`: đọc link API từ `data/google_flow_api.json` (`base_url`, `batchexecute_path`, `asset_allowed_hosts`).
 - `rpc_protocol.py`: dựng payload RPC và parse response.
 - `rpc_client.py`: dựng và gửi HTTP request batchexecute.
 
