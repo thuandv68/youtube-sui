@@ -4,8 +4,6 @@ Boundary tích hợp Google Flow.
 
 Browser Google Flow dùng profile riêng (`app/paths.py::google_flow_profile_dir`) và khai dấu vết trình duyệt giống Chrome (`infrastructure/browser/identity.py`). Trang `Đăng nhập Google Flow` và script kiểm tra login (`GOOGLE_FLOW_CHECK_LOGIN_SCRIPT`) vẫn nằm trong `ui/main_window.py`, chưa tách vào provider này.
 
-Cơ chế tạo video qua tool "YTS Bridge" đã gỡ ngày 2026-10-01; tóm tắt nằm ở mục "Lịch sử" của [VIDEO_GENERATION.md](../../features/generation/docs/VIDEO_GENERATION.md).
-
 WebSocket service nhận message từ extension và hỗ trợ ping/token request-response. Phần RPC vẫn được kiểm tra riêng qua `research/demo_flow_rpc.py`:
 
 - `extension_websocket.py`: server asyncio loopback, nhận message, ping/pong và ghép `captcha_request`/`captcha_response` theo request ID.

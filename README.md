@@ -9,7 +9,7 @@ App có menu riêng cho Tìm footage, Tạo video VEO3, Tạo video Muse, Đăng
 ## Chức Năng Chính
 
 - Import CSV request theo beat.
-- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset). Từ 2026-10-01 trang này chưa có cơ chế tạo video (YTS Bridge đã gỡ, cơ chế mới đang nghiên cứu); chỉ "Chế độ test" chạy được. Trang "Tạo video Muse" cũng đọc các row `item_type=veo3` nhưng tạo video qua chat muse.ai, ghi `provider=muse`; row nào đã có file `footage/<asset_id>.mp4` thì bỏ qua, nên hai trang không tạo trùng.
+- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset). Trang "Tạo video Muse" cũng đọc các row `item_type=veo3` nhưng tạo video qua chat muse.ai, ghi `provider=muse`; row nào đã có file `footage/<asset_id>.mp4` thì bỏ qua, nên hai trang không tạo trùng.
 - Search theo `visual_query` qua Envato, Pexels hoặc Pixabay tùy `provider`/settings.
 - Với video, app tự áp `min_media_length` và `max_media_length` theo từng row CSV.
 - Gom top candidate theo setting; OpenAI API scoring mặc định dùng text metadata, chỉ gửi thumbnail `detail=low` khi bật tùy chọn chấm thumbnail.
@@ -128,7 +128,7 @@ App tổ chức thành các module Python chính:
 | `features/generation/` | Tạo video AI từ các row `veo3`: trang "Tạo video VEO3" (khung hàng đợi/recovery, chưa có cơ chế tạo, có chế độ test) và "Tạo video Muse" (muse.ai); tạo ảnh chưa làm |
 | `features/video_builder/` | Boundary dành cho feature dựng video sẽ tích hợp sau |
 | `providers/stock/` | Adapter nguồn stock: Envato, Pexels, Pixabay và helper dùng chung |
-| `providers/google_flow/` | Google Flow: hiện chỉ có đăng nhập (vẫn nối trong `ui/main_window.py`); YTS Bridge đã gỡ |
+| `providers/google_flow/` | Google Flow: đăng nhập (vẫn nối trong `ui/main_window.py`), WebSocket extension và RPC tạo video |
 | `providers/muse/` | muse.ai: điều khiển chat qua DOM (gửi prompt, chờ video, đọc blob) trên cửa sổ ẩn dùng chung profile Muse |
 | `infrastructure/` | Browser nhúng, transfer/download và proxy có thể dùng chung giữa các feature |
 | `app/` | Bootstrap, settings, path, constant và run logging cấp ứng dụng |

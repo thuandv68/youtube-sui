@@ -4,7 +4,7 @@ Muse chỉ hydrate khi trang đang hiển thị (document.visibilityState = visi
 hoặc view bị ẩn thì ô chat không bao giờ hoạt động — kiểm chứng 2026-09-30). Vì vậy trang điều khiển
 nằm trong một cửa sổ Tool không viền, luôn "hiển thị" nhưng đặt ngoài màn hình, không lên taskbar.
 
-Muse không có SDK/bridge như Flow: gõ tin → bấm Gửi → chờ thẻ video xuất hiện trong câu trả lời
+Muse không có SDK: gõ tin → bấm Gửi → chờ thẻ video xuất hiện trong câu trả lời
 → đọc blob của video. Client chỉ biết DOM; hàng đợi/CSV nằm ở MuseRunner.
 """
 

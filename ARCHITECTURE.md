@@ -58,7 +58,7 @@ features/footage/ sở hữu SearchInputRow, StockCandidate, search/download wor
 
 features/generation/ sở hữu VideoJob/VideoSettings, đọc dòng veo3 từ CSV, VideoRunner (hàng đợi 1 luồng, nghỉ ngẫu nhiên, tải về, ghi CSV, recovery inflight, tự nghỉ) và trang "Tạo video VEO3". Ghi provider/path dùng lại features/footage/project/beat_csv_writer.py (contract CSV chung). Thiết kế: features/generation/docs/VIDEO_GENERATION.md.
 
-Runner gọi cơ chế tạo video qua cổng VideoBackend (`application/video_backend.py`). YTS Bridge đã gỡ ngày 2026-10-01; `ui/main_window.py` hiện nối `SwitchableVideoBackend(GoogleFlowVideoBackend, mock_factory=MockVideoBackend)`. Backend Google Flow dùng model Veo 3.1 Lite; cần extension WebSocket có kết nối và đang mở project. Backend giả lập vẫn nằm trong `features/generation/testing/` và được bật qua chế độ test.
+Runner gọi cơ chế tạo video qua cổng VideoBackend (`application/video_backend.py`). `ui/main_window.py` nối `SwitchableVideoBackend(GoogleFlowVideoBackend, mock_factory=MockVideoBackend)`. Backend Google Flow dùng model Veo 3.1 Lite; cần extension WebSocket có kết nối và đang mở project. Backend giả lập vẫn nằm trong `features/generation/testing/` và được bật qua chế độ test.
 
 `features/generation/application/google_flow_video_backend.py` chuyển contract của `VideoRunner` sang provider workflow: tạo job, poll, tải media, trả chunk và release. Provider lấy project ID từ status URL của extension; API/CDN được cấu hình trong `providers/google_flow/`. Profile browser riêng và script kiểm tra login vẫn nằm trong `ui/main_window.py`. Kiểm thử tích hợp dùng extension/API/CDN giả lập; chưa gửi request tạo video thật.
 
@@ -86,7 +86,7 @@ Code nghiệp vụ mới không được thêm vào ui/main_window.py. File này
 
 - providers/stock/ tích hợp nguồn stock.
 - providers/google_flow/ tích hợp session, giao thức RPC và kết nối extension của Google Flow; orchestration generation vẫn thuộc feature generation.
-- providers/muse/ điều khiển chat muse.ai qua DOM. Muse không có SDK/bridge, nên client chỉ biết DOM; hàng đợi/CSV thuộc feature generation.
+- providers/muse/ điều khiển chat muse.ai qua DOM. Muse không có SDK, nên client chỉ biết DOM; hàng đợi/CSV thuộc feature generation.
 - Provider trả result có cấu trúc; JavaScript DOM trả ok, code, message, data và debug.
 - Page samples là test fixtures, không tham gia runtime.
 - Không dùng class Angular sinh động làm selector chính.

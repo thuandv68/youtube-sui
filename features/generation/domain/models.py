@@ -20,18 +20,17 @@ OUTPUT_PROVIDER = "google_flow"
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Thông số một model video của Flow (gói Pro, kiểm chứng qua Flow SDK 2026-09-28)."""
+    """Thông số một model video của Flow."""
 
     display_name: str
     short_name: str
     durations: tuple[int, ...]
     resolutions: tuple[str, ...]
-    # Credit theo (resolution, duration). Theo AI Flow; dùng để ước tính, không phải số trừ thật.
+    # Credit theo (resolution, duration); dùng để ước tính, không phải số trừ thật.
     credits: dict[tuple[str, int], int]
     # Thời gian tạo trung bình (giây) để ước tính % tiến trình: Flow không trả % thật.
     expected_seconds: int
     # Quá thời gian này thì báo lỗi "Quá thời gian" nhưng vẫn nghe kết quả trả muộn.
-    # Flow SDK không tự timeout (AI Flow 2026-09-28: Omni 1–2 phút, Lite/Fast 2–4 phút, Quality 5–10 phút).
     timeout_seconds: int
 
 
@@ -77,7 +76,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
 )
 
-# Cố định theo yêu cầu dùng thực tế: 16:9, 720p (mức cao nhất SDK tải được), 1 luồng.
+# Cố định theo yêu cầu dùng thực tế: 16:9, 720p, 1 luồng.
 ASPECT_RATIO = "16:9"
 RESOLUTION = "720p"
 CONCURRENCY = 1
@@ -145,14 +144,11 @@ class VideoSettings:
 
 @dataclass
 class GenerationFeatures:
-    """Công tắc chức năng của trang VEO3 (lưu trong generation_settings.json, khóa `features`).
-
-    Khóa cũ của YTS Bridge (`bridge_pairing`, `auto_reconnect`) bị bỏ qua khi đọc.
-    """
+    """Công tắc chức năng của trang VEO3 (lưu trong generation_settings.json, khóa `features`)."""
 
     # Lưu hàng đợi ra file để khôi phục sau khi app bị đóng/crash.
     queue_persistence: bool = True
-    # Flow từ chối ("bất thường"/không trả video/giới hạn tốc độ): tự nghỉ tăng dần rồi thử 1 video,
+    # Flow giới hạn tốc độ: tự nghỉ tăng dần rồi thử 1 video,
     # thay vì dừng hàng đợi.
     auto_cooldown: bool = True
     # Chế độ test: dùng backend giả lập (features/generation/testing), không gọi Flow, video là file mp4 giả.
@@ -161,9 +157,6 @@ class GenerationFeatures:
     @classmethod
     def from_dict(cls, data: object) -> "GenerationFeatures":
         values = dict(data) if isinstance(data, dict) else {}
-        # Trước 2026-10-01 khóa này tên là `mock_bridge`.
-        if "mock_backend" not in values and "mock_bridge" in values:
-            values["mock_backend"] = values["mock_bridge"]
         return cls(**{name: bool(values[name]) for name in cls.__dataclass_fields__ if name in values})
 
 
@@ -206,20 +199,10 @@ def estimate_credits(job_count: int, settings: VideoSettings) -> int:
 
 
 def classify_error(message: str) -> str:
-    """Rút gọn lỗi SDK thành lý do dễ hiểu; message gốc vẫn được lưu nguyên văn.
-
-    Theo AI Flow: SafetyError "Content violates safety policies", "Insufficient credits…",
-    "Unusual activity detected", ServerError "Internal server error"/"Service unavailable".
-    Message thật có thể là mã rút gọn (vd. mk`Flow.generate.video()`1080p) nên so theo từ khóa.
-    """
+    """Rút gọn lỗi backend thành lý do dễ hiểu (so theo từ khóa); message gốc vẫn được lưu nguyên văn."""
     text = str(message or "").lower()
     if "credit" in text:
         return "Không đủ credit"
-    # Gặp thật 2026-09-28 (Ultra, Veo Lite): Flow từ chối ~1s sau khi gửi, không có video.
-    if "expected object response with media" in text:
-        return "Flow không trả video"
-    if "unusual" in text or "suspicious" in text or "bất thường" in text or "captcha" in text:
-        return "Flow phát hiện bất thường"
     if re.search(r"\bquota\b|\brate[ _-]?limit|\b429\b|too many", text):
         return "Flow đang giới hạn tốc độ"
     if "policy" in text or "safety" in text or "blocked" in text or "violat" in text:
@@ -233,8 +216,8 @@ def classify_error(message: str) -> str:
     return "Flow báo lỗi"
 
 
-# Flow từ chối vì tạo quá nhanh/bất thường: tự nghỉ tăng dần rồi thử lại (nếu bật auto_cooldown).
-RECOVERABLE_ERRORS = {"Flow phát hiện bất thường", "Flow đang giới hạn tốc độ", "Flow không trả video"}
+# Flow từ chối vì tạo quá nhanh: tự nghỉ tăng dần rồi thử lại (nếu bật auto_cooldown).
+RECOVERABLE_ERRORS = {"Flow đang giới hạn tốc độ"}
 # Lỗi mà gửi tiếp chỉ lặp lại lỗi → dừng cả hàng đợi (lỗi phục hồi được mà lặp quá nhiều cũng dừng).
 HALTING_ERRORS = {"Không đủ credit"} | RECOVERABLE_ERRORS
 

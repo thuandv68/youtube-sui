@@ -30,4 +30,4 @@ Toàn bộ queue/recovery thuộc feature này; adapter của dịch vụ ngoài
 
 ## Tài liệu
 
-- [docs/VIDEO_GENERATION.md](docs/VIDEO_GENERATION.md): thiết kế VEO3 hiện tại (cổng `VideoBackend`, runner, recovery, chế độ test) và lịch sử YTS Bridge.
+- [docs/VIDEO_GENERATION.md](docs/VIDEO_GENERATION.md): thiết kế VEO3 hiện tại (cổng `VideoBackend`, runner, recovery, chế độ test).

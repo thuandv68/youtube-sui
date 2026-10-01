@@ -39,8 +39,6 @@ def load_generation_settings() -> VideoSettings:
 
 def save_generation_settings(settings: VideoSettings) -> None:
     payload = _read_settings_file()
-    # Khóa `tool_url` (URL tool YTS Bridge, đã gỡ 2026-10-01) không còn dùng.
-    payload.pop("tool_url", None)
     payload["video"] = asdict(settings.normalized())
     _write_json_atomic(settings_path(), payload)
 

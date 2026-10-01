@@ -9,7 +9,7 @@ Cách chạy (đóng app youtube-suite trước vì dùng chung profile):
     python dev_scripts/flow_ask_ai.py --ask-file question.txt
     python dev_scripts/flow_ask_ai.py --url <link shared/tool> --click "Dùng thử trong một dự án" --inspect
 
---url mặc định là tool_url trong data/generation_settings.json. --inspect chỉ mở trang, in URL cuối
+--inspect chỉ mở trang, in URL cuối
 cùng, các nút/ô nhập nhìn thấy và nội dung trang rồi thoát. --ask gõ câu hỏi vào ô chat của trình
 tạo công cụ (tự bấm tab "Chỉnh sửa" nếu có), bấm gửi, chờ câu trả lời ổn định rồi in phần mới.
 Kết quả lưu ở data/logs/flow_ai/flow_ai_<thời gian>.txt.
@@ -267,11 +267,6 @@ def main() -> int:
     args = parser.parse_args()
 
     url = args.url
-    if not url:
-        try:
-            url = json.loads((user_data_dir() / "generation_settings.json").read_text(encoding="utf-8")).get("tool_url", "")
-        except (OSError, ValueError):
-            url = ""
     if not url:
         print("Thiếu --url")
         return 2

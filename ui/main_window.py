@@ -223,7 +223,6 @@ class MainWindow(QMainWindow):
             google_flow_profile_dir(),
             profile_name="FootageFinderGoogleFlowProfile",
         )
-        # Google Flow đánh giá dấu vết trình duyệt do QtWebEngine tạo ra là "hoạt động bất thường".
         apply_chrome_identity(self.google_flow_browser.profile)
         self.google_flow_extension_ws = FlowExtensionWebSocketService(self)
         self.google_flow_video_backend = GoogleFlowVideoBackend(

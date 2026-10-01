@@ -1,9 +1,7 @@
 """Cho browser nhúng khai báo giống Chrome thật với website.
 
 QtWebEngine mặc định gửi User-Agent có "QtWebEngine/x.y", Client Hints chỉ có thương hiệu
-"Chromium", 0 plugin và ngôn ngữ "en". reCAPTCHA của Google Flow chấm các dấu hiệu này là bất
-thường ("Chúng tôi nhận thấy có hoạt động bất thường…"), trong khi Chrome/Cốc Cốc cùng tài khoản
-vẫn tạo video được (kiểm chứng 2026-09-28).
+"Chromium", 0 plugin và ngôn ngữ "en".
 """
 
 from __future__ import annotations

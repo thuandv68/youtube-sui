@@ -13,7 +13,7 @@ Tài liệu được quản lý theo ownership, không gom thiết kế của m�
 - features/footage/README.md: phạm vi feature footage.
 - features/footage/docs/ARCHITECTURE.md: luồng và thiết kế chi tiết footage.
 - features/generation/README.md: phạm vi feature generation.
-- features/generation/docs/VIDEO_GENERATION.md: thiết kế VEO3 hiện tại (cổng VideoBackend, runner, recovery, chế độ test) và lịch sử YTS Bridge.
+- features/generation/docs/VIDEO_GENERATION.md: thiết kế VEO3 hiện tại (cổng VideoBackend, runner, recovery, chế độ test).
 - features/video_builder/README.md: phạm vi video-builder tương lai.
 - providers/google_flow/README.md: trách nhiệm provider Google Flow.
 - providers/muse/: chưa có README; mô tả tạm nằm trong docstring của muse_client.py và dom_scripts.py, cùng mục Generation của ARCHITECTURE.md.
