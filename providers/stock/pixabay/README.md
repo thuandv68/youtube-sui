@@ -1,11 +1,11 @@
-# Pixabay Provider
+# Provider Pixabay
 
 Module này chứa logic tìm và tải asset từ Pixabay API.
 
 ## Vai trò
 
 - Search ảnh/video theo `visual_query`.
-- Dùng `Top candidate/query` chung với provider khác.
+- Dùng `Số candidate/query` chung với provider khác.
 - Video: server lọc `min_width=1920`/`min_height=1080`; API không có param orientation cho
   video nên app tự lọc landscape (16:9) ở `candidate_mapper.py`, giống cách lọc duration.
 - Photo: server lọc landscape + `min_width=1920`/`min_height=1080`.

@@ -1,4 +1,4 @@
-"""Pexels provider integration."""
+"""Tích hợp provider Pexels."""
 
 from providers.stock.pexels.candidate_mapper import map_pexels_candidates
 from providers.stock.pexels.client import search_pexels_photos, search_pexels_videos

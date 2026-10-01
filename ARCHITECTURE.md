@@ -1,34 +1,34 @@
-# Project Architecture
+# Kiến trúc dự án
 
-## Product scope
+## Phạm vi sản phẩm
 
-Ứng dụng là desktop media workflow tổng hợp với bốn feature độc lập: tìm footage, tạo video AI, tạo ảnh AI và dựng video.
+Ứng dụng là desktop app tổng hợp workflow media với bốn feature độc lập: tìm footage, tạo video AI, tạo ảnh AI và dựng video.
 
-## Directory map
+## Sơ đồ thư mục
 
-    app/                         bootstrap, config, paths, logging, lifecycle
+    app/                         khởi động, cấu hình, đường dẫn, logging, vòng đời
     ui/                          app shell và UI dùng chung
       pages/                     page cấp ứng dụng, hiện có Settings
     features/
       footage/
         domain/                  model và rule thuần
-        application/             search/download orchestration
+        application/             điều phối tìm kiếm/tải về
         project/                 CSV, recovery và progress
-        storage/                 asset library, thumbnail persistence
+        storage/                 asset library, lưu thumbnail
         ai/                      AI scoring dành riêng cho footage
         ui/                      queue controller, footage card
       generation/                tạo video VEO3 (chưa có cơ chế, có chế độ test) và qua Muse
       video_builder/             feature dựng video trong tương lai
     providers/
       stock/                     Envato, Pexels, Pixabay
-      google_flow/               đăng nhập Google Flow (YTS Bridge đã gỡ)
+      google_flow/               session/login, RPC và WebSocket extension Google Flow
       muse/                      điều khiển chat muse.ai qua DOM
     infrastructure/
       browser/                   browser controller dùng chung
-      downloads/                 transfer, archive, rename, download log
+      downloads/                 truyền tải, giải nén, đổi tên, log tải về
       proxy/                     network/proxy dùng chung
 
-## Dependency direction
+## Chiều phụ thuộc
 
     ui/app -> feature application -> feature domain
                   |                    ^
@@ -48,7 +48,7 @@ Quy tắc:
 - Feature không import UI/application của feature khác.
 - app/ và ui/main_window.py là composition root, chỉ khởi tạo và nối dependency.
 
-## Feature boundaries
+## Ranh giới feature
 
 ### Footage
 
@@ -58,9 +58,9 @@ features/footage/ sở hữu SearchInputRow, StockCandidate, search/download wor
 
 features/generation/ sở hữu VideoJob/VideoSettings, đọc dòng veo3 từ CSV, VideoRunner (hàng đợi 1 luồng, nghỉ ngẫu nhiên, tải về, ghi CSV, recovery inflight, tự nghỉ) và trang "Tạo video VEO3". Ghi provider/path dùng lại features/footage/project/beat_csv_writer.py (contract CSV chung). Thiết kế: features/generation/docs/VIDEO_GENERATION.md.
 
-Runner gọi cơ chế tạo video qua cổng VideoBackend (application/video_backend.py). Cơ chế YTS Bridge đã gỡ ngày 2026-10-01; hiện ui/main_window.py nối `SwitchableVideoBackend(UnavailableBackend, mock_factory=MockVideoBackend)`, nên nút tạo bị khóa và chỉ "Chế độ test" chạy được. Backend giả lập nằm ở features/generation/testing/ và không được luồng chính import trực tiếp. Cơ chế mới sẽ là một adapter trong providers/ thực hiện VideoBackend, thay cho UnavailableBackend.
+Runner gọi cơ chế tạo video qua cổng VideoBackend (`application/video_backend.py`). YTS Bridge đã gỡ ngày 2026-10-01; `ui/main_window.py` hiện nối `SwitchableVideoBackend(GoogleFlowVideoBackend, mock_factory=MockVideoBackend)`. Backend Google Flow dùng model Veo 3.1 Lite; cần extension WebSocket có kết nối và đang mở project. Backend giả lập vẫn nằm trong `features/generation/testing/` và được bật qua chế độ test.
 
-providers/google_flow/ hiện chỉ còn phần đăng nhập Google Flow; profile browser riêng và script kiểm tra login vẫn nằm trong ui/main_window.py.
+`features/generation/application/google_flow_video_backend.py` chuyển contract của `VideoRunner` sang provider workflow: tạo job, poll, tải media, trả chunk và release. Provider lấy project ID từ status URL của extension; API/CDN được cấu hình trong `providers/google_flow/`. Profile browser riêng và script kiểm tra login vẫn nằm trong `ui/main_window.py`. Kiểm thử tích hợp dùng extension/API/CDN giả lập; chưa gửi request tạo video thật.
 
 Feature này còn có MuseRunner (application/muse_runner.py) và trang "Tạo video Muse" (ui/muse_page.py). Hai thành phần này cũng đọc các dòng veo3 của CSV nhưng tạo video bằng cách điều khiển chat muse.ai qua providers/muse/ (muse_client.py, dom_scripts.py). Rule thuần (tiền tố "Tạo video 16:9", quy tắc của đoạn chat, timeout) nằm ở domain/muse.py. Muse chỉ hydrate khi trang đang hiển thị, nên trang điều khiển chạy trong một cửa sổ tool không viền đặt ngoài màn hình. Cứ 12 video thì mở đoạn chat mới. Video ghi ra footage/<asset_id>.mp4 với provider=muse. Dòng nào đã có file thì bỏ qua, nên VEO3 và Muse không tạo trùng.
 
@@ -68,7 +68,7 @@ Feature này còn có MuseRunner (application/muse_runner.py) và trang "Tạo v
 
 features/video_builder/ nhận asset từ CSV hoặc media manifest, sở hữu timeline/render workflow và adapter engine dựng. Nó không đọc state card nội bộ của footage/generation.
 
-## Shared contracts
+## Contract dùng chung
 
 - CSV project là boundary trao đổi hiện tại giữa các feature.
 - asset_id là identity ổn định; provider và path là output contract.
@@ -76,22 +76,22 @@ features/video_builder/ nhận asset từ CSV hoặc media manifest, sở hữu 
 - Runtime data tiếp tục nằm trong data/; refactor source không đổi settings, log, recovery hoặc database.
 - Download engine dùng chung nhận request/result thuần, không nhận StockCandidate hay GenerationJob.
 
-## UI composition
+## Ghép nối UI
 
 Sidebar thuộc app shell. Mỗi feature cung cấp page/widget/controller riêng. Main window chỉ khởi tạo dependency, đăng ký page, nối signal cấp ứng dụng và quản lý shutdown.
 
 Code nghiệp vụ mới không được thêm vào ui/main_window.py. File này còn logic footage cũ, phần đăng nhập Google Flow và phần đăng nhập Muse (browser, trang "Đăng nhập Muse", kiểm tra login). Các phần này sẽ được tách dần theo behavior test, không rewrite big-bang.
 
-## Provider rules
+## Quy tắc provider
 
 - providers/stock/ tích hợp nguồn stock.
-- providers/google_flow/ tích hợp session (và sau này cơ chế tạo media) của Google Flow.
+- providers/google_flow/ tích hợp session, giao thức RPC và kết nối extension của Google Flow; orchestration generation vẫn thuộc feature generation.
 - providers/muse/ điều khiển chat muse.ai qua DOM. Muse không có SDK/bridge, nên client chỉ biết DOM; hàng đợi/CSV thuộc feature generation.
 - Provider trả result có cấu trúc; JavaScript DOM trả ok, code, message, data và debug.
 - Page samples là test fixtures, không tham gia runtime.
 - Không dùng class Angular sinh động làm selector chính.
 
-## Current technical debt
+## Nợ kỹ thuật hiện tại
 
 Cấu trúc thư mục đã đúng hướng nhưng dependency chưa hoàn toàn đạt trạng thái đích:
 
@@ -103,7 +103,7 @@ Cấu trúc thư mục đã đúng hướng nhưng dependency chưa hoàn toàn 
 
 Đây là roadmap refactor theo boundary, không phải lý do để rewrite toàn bộ cùng lúc. Mọi bước phải giữ behavior và dữ liệu runtime tương thích. Repo hiện không có test tự động (tests/ đã xóa 2026-09-28), nên mỗi bước cần kiểm tra bằng smoke test hoặc chạy thật.
 
-## Change strategy
+## Chiến lược thay đổi
 
 Mỗi lần tách module phải giữ behavior và runtime data, di chuyển một boundary nhỏ, cập nhật import/test/build, chạy compile và toàn bộ test, rồi mới xóa path cũ.
 

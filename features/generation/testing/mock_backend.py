@@ -129,13 +129,13 @@ class MockVideoBackend(QObject):
         QTimer.singleShot(0, lambda: callback(True, self.message))
 
     def reconnect(self, reason: str) -> None:
-        self.diag.emit(f"mock reconnect requested: {reason}")
-        self.jobs_lost.emit(f"mock reconnect: {reason}")
+        self.diag.emit(f"mock yêu cầu kết nối lại: {reason}")
+        self.jobs_lost.emit(f"mock kết nối lại: {reason}")
 
     def start_video(self, job_id: str, options: dict[str, Any], callback: ResultCallback) -> None:
         def run() -> None:
             if job_id in self._jobs:
-                callback({"ok": True, "code": "ALREADY_EXISTS", "message": "already exists", "data": self._jobs[job_id].item()}, "")
+                callback({"ok": True, "code": "ALREADY_EXISTS", "message": "đã tồn tại", "data": self._jobs[job_id].item()}, "")
                 return
             job = _MockJob(job_id=job_id, options=dict(options), media_id=f"mock-{job_id}")
             self._jobs[job_id] = job
@@ -144,22 +144,22 @@ class MockVideoBackend(QObject):
                 f"job_id={job_id} model={options.get('modelDisplayName')} "
                 f"duration={options.get('durationSeconds')} prompt_len={len(str(options.get('prompt') or ''))}"
             )
-            callback({"ok": True, "code": "OK", "message": "mock job accepted", "data": job.item()}, "")
+            callback({"ok": True, "code": "OK", "message": "mock đã nhận job", "data": job.item()}, "")
             QTimer.singleShot(self._generation_ms, lambda job_id=job_id: self._finish(job_id))
 
         QTimer.singleShot(0, run)
 
     def list_jobs(self, callback: ResultCallback) -> None:
-        QTimer.singleShot(0, lambda: callback({"ok": True, "code": "OK", "message": "mock jobs", "data": [j.item() for j in self._jobs.values()]}, ""))
+        QTimer.singleShot(0, lambda: callback({"ok": True, "code": "OK", "message": "danh sách job mock", "data": [j.item() for j in self._jobs.values()]}, ""))
 
     def read_chunk(self, job_id: str, offset: int, length: int, callback: ResultCallback) -> None:
         def run() -> None:
             job = self._jobs.get(job_id)
             if job is None or not job.b64:
-                callback({"ok": False, "code": "NOT_FOUND", "message": "mock data not found"}, "")
+                callback({"ok": False, "code": "NOT_FOUND", "message": "không tìm thấy dữ liệu mock"}, "")
                 return
             chunk = job.b64[int(offset): int(offset) + int(length)]
-            callback({"ok": True, "code": "OK", "message": "mock chunk", "data": {"chunk": chunk, "offset": int(offset), "total": len(job.b64)}}, "")
+            callback({"ok": True, "code": "OK", "message": "chunk mock", "data": {"chunk": chunk, "offset": int(offset), "total": len(job.b64)}}, "")
 
         QTimer.singleShot(0, run)
 
@@ -167,7 +167,7 @@ class MockVideoBackend(QObject):
         def run() -> None:
             # Đã đọc xong: bỏ hẳn job khỏi bộ nhớ.
             self._jobs.pop(job_id, None)
-            callback({"ok": True, "code": "OK", "message": "mock released"}, "")
+            callback({"ok": True, "code": "OK", "message": "mock đã giải phóng"}, "")
 
         QTimer.singleShot(0, run)
 
@@ -179,4 +179,4 @@ class MockVideoBackend(QObject):
         job.b64 = base64.b64encode(payload).decode("ascii")
         job.status = "done"
         job.finished_at = int(time.time() * 1000)
-        self.diag.emit(f"mock job done job_id={job_id} bytes={len(payload)} base64={len(job.b64)}")
+        self.diag.emit(f"mock xong job job_id={job_id} bytes={len(payload)} base64={len(job.b64)}")

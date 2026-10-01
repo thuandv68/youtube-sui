@@ -1,1 +1,1 @@
-"""Package boundary."""
+"""Ranh giới package."""

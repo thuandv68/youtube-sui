@@ -52,8 +52,8 @@ API_SEARCH_PROVIDERS = (PROVIDER_PEXELS, PROVIDER_PIXABAY)
 # Row mang 1 trong 2 trạng thái này đã có sẵn asset -> bỏ qua khi chạy queue.
 ROW_ASSET_READY_STATUSES = (ROW_ASSET_PREFILLED, ROW_ASSET_DOWNLOADED, ROW_ASSET_REUSED)
 
-# Candidate lay tu recovery da tai xong roi -> nhan row phai phan anh dung dieu do,
-# khong duoc ha ve ROW_FOUND ("Selected") lam lech trang thai truoc khi tat tool.
+# Candidate lấy từ recovery đã tải xong rồi -> nhãn row phải phản ánh đúng điều đó,
+# không được hạ về ROW_FOUND ("Đã chọn") làm lệch trạng thái trước khi tắt tool.
 DOWNLOADED_TO_ROW_STATUS = {
     CANDIDATE_DOWNLOADED: ROW_ASSET_DOWNLOADED,
     CANDIDATE_REUSED: ROW_ASSET_REUSED,
@@ -61,7 +61,7 @@ DOWNLOADED_TO_ROW_STATUS = {
 
 
 class ProviderSearchWorker(QThread):
-    """Run API-backed provider search without blocking the UI thread."""
+    """Chạy tìm kiếm qua API của provider mà không chặn thread UI."""
 
     search_succeeded = Signal(object)
     search_failed = Signal(str)
@@ -377,7 +377,7 @@ class JobRunner(QObject):
         url = self._build_search_url_for_row(row, self._current_query)
         self.log_message.emit(
             "INFO",
-            f"{row.beat_id}: search {provider} query "
+            f"{row.beat_id}: tìm trên {provider}, query "
             f"{self._current_query_index + 1}/{len(self._current_queries)} - {self._current_query}",
         )
         if provider in API_SEARCH_PROVIDERS:
@@ -523,7 +523,7 @@ class JobRunner(QObject):
             f"{self._extract_attempt}/{self.max_extract_attempts} thấy {raw_count} raw result{debug_text}.",
         )
         if error:
-            self.log_message.emit("WARN", f"{row.beat_id}: extractor error: {error[:220]}")
+            self.log_message.emit("WARN", f"{row.beat_id}: lỗi extractor: {error[:220]}")
 
         remaining = max(0, self._current_target_per_query - len(self._current_query_candidates))
         candidates = parse_candidates(raw_results, row, limit=remaining, searched_query=self._current_query)
@@ -580,7 +580,7 @@ class JobRunner(QObject):
                 result = json.loads(raw_result)
                 self.log_message.emit(
                     "INFO",
-                    f"Scroll: moved={result.get('moved', 0)}, target={result.get('target_tag', '-')}, "
+                    f"Cuộn trang: moved={result.get('moved', 0)}, target={result.get('target_tag', '-')}, "
                     f"scrollables={result.get('scrollable_count', 0)}.",
                 )
             except json.JSONDecodeError:
@@ -774,7 +774,7 @@ class JobRunner(QObject):
         row = self.rows[self.current_index]
         row.status = ROW_AI_ERROR
         row.error = error
-        self.log_message.emit("ERROR", f"{row.beat_id}: AI Error - {error}")
+        self.log_message.emit("ERROR", f"{row.beat_id}: Lỗi AI - {error}")
         self.row_updated.emit(row)
         self.progress_changed.emit(self.current_index + 1, len(self.rows), len(self.selected_candidates))
         self.running = False
@@ -870,7 +870,7 @@ class JobRunner(QObject):
         usage_text = self._ai_usage.track(selection.usage, self.ai_engine, self.openai_model)
         row = self._row_by_id(selection.candidate.source_row_id)
         if row:
-            self._log_ai_mapping_debug(row, selection, prefix="AI reselect")
+            self._log_ai_mapping_debug(row, selection, prefix="AI chọn lại")
         self.log_message.emit(
             "SUCCESS",
             f"{selection.candidate.beat_id}: AI đã chọn lại - {selection.candidate.title}{usage_text}",
@@ -956,7 +956,7 @@ class JobRunner(QObject):
             return f"bằng Codex CLI model {self.codex_model} (reasoning={self.codex_reasoning_effort})"
         return f"bằng model {self.openai_model}"
 
-    def _log_ai_mapping_debug(self, row: SearchInputRow, selection: SelectionResult, prefix: str = "AI scoring") -> None:
+    def _log_ai_mapping_debug(self, row: SearchInputRow, selection: SelectionResult, prefix: str = "Chấm điểm AI") -> None:
         """Ghi log ngắn để debug trường hợp AI trả id lệch hoặc app map sai candidate."""
         if selection.method != "AI":
             return
@@ -965,7 +965,7 @@ class JobRunner(QObject):
         repair_text = "yes" if debug.get("repair_used") else "no"
         raw_output = str(debug.get("raw_output_preview") or "").strip()
         parts = [
-            f"{row.beat_id}: {prefix} map",
+            f"{row.beat_id}: {prefix} ánh xạ",
             f"selected_id={selected_id}",
             f"mapped_candidate={selection.candidate.candidate_id}",
             f"candidate_count={debug.get('candidate_count', '-')}",

@@ -1,0 +1,239 @@
+PHÂN TÍCH API TRONG QUÁ TRÌNH TẠO VIDEO
+Số liệu từ 2 lần thử nghiệm ngày 01/10/2026:
+  Lần 1: Omni 1.1 Flash | 16:9 | 4 giây | x1 | 360p | 4 tín dụng  | ~45 giây
+  Lần 2: Omni 1.1 Flash | 9:16 | 6 giây | x2 | 360p | 10 tín dụng | ~50 giây
+  Số dư tín dụng: 50 -> 46 -> 36
+Path: "https://test.com/"
+======================================================================
+1. KIẾN TRÚC CHUNG VÀ CÁCH TRUYỀN DỮ LIỆU
+======================================================================
+- Gọi qua endpoint RPC nội bộ:
+	
+  POST Path + "/_/AiSandboxAngularFrontend/data/batchexecute
+       ?rpcids=<mã RPC>
+       &source-path=/project/{projectId}
+       &bl=boq_labs-ai-sandbox-frontend_20260929.10_p0   (phiên bản frontend)
+       &f.sid=<mã phiên>&hl=vi&_reqid=<số tăng dần>&rt=c
+  Content-Type: application/x-www-form-urlencoded;charset=UTF-8
+  Cookie: <cookie đăng nhập tài khoản>
+
+  Body (2 trường):
+    f.req = <JSON, URL-encode>     -> dữ liệu nghiệp vụ
+    at    = <token XSRF>           -> chống giả mạo request
+
+- f.req được mã hóa 2 lớp:
+    Lớp ngoài: [[["<mã RPC>", "<chuỗi JSON lớp trong>", null, "generic"]]]
+    Lớp trong: protobuf chuyển thành mảng JSON. Các trường KHÔNG có tên,
+               chỉ phân biệt bằng vị trí (chỉ số) trong mảng.
+
+- Response: bắt đầu bằng )]}' (chống XSSI), dữ liệu nằm trong
+  ["wrb.fr", "<mã RPC>", "<chuỗi JSON kết quả>", ...].
+
+======================================================================
+2. CÁC RPC NGHIỆP VỤ
+======================================================================
+STT | Mã RPC | Chức năng                                       | Lần 1 | Lần 2
+----+--------+-------------------------------------------------+-------+------
+1   | YhhmEf | Gửi lệnh tạo video (xem chi tiết mục 2.1)       |   1   |   1
+2   | jwpduf | Hỏi trạng thái theo danh sách mediaId (polling) |   5   |   6
+3   | ngNC2  | Lấy thông tin dự án, danh sách model khả dụng   |   4   |   6
+4   | nzlxg  | Lấy số dư tín dụng (request [] -> [36,...])     |   -   |   3
+5   | DTaVef | Kiểm tra cấu hình tài khoản (request [1])       |   1   |   1
+6   | WuwhI  | Ghi log sự kiện MEDIA_GENERATION (mục 2.3)      |   1   |   1
+7   | as29s  | Lấy chi tiết từng media khi tạo xong            |   1   |   2
+                                              (gọi 1 lần cho mỗi video)
+
+----------------------------------------------------------------------
+2.1. REQUEST TẠO VIDEO – YhhmEf (lần 2: x2, token đã che)
+----------------------------------------------------------------------
+[
+  [                                                // [0] DANH SÁCH VIDEO CẦN TẠO
+    [                                              //     video thứ 1
+      [null,null,[[["<PROMPT>"]]]],                // [0][i][0] Prompt
+      "abra_t2v_6s_360p",                          // [0][i][1] Mã cấu hình model
+      1,                                           // [0][i][2] Tỷ lệ khung hình
+      null,
+      [null,null,null,null,
+       "DDBFE00B-...",                             // [0][i][4][4] UUID do client sinh
+       "5C8FD416-..."],                            // [0][i][4][5] UUID do client sinh
+      null, null,
+      [4]                                          // [0][i][7] Hằng số, chưa rõ nghĩa
+    ],
+    [ ...video thứ 2, cấu trúc giống hệt, UUID khác... ]
+  ],
+  [null, 22, null,null,null,                       // [1][1] = 22: hằng số (mã client)
+   "fdea37f8-8689-48b9-b9cf-6920e16fffe7",         // [1][5] ID dự án
+   null,null,null,null,
+   ["<TOKEN reCAPTCHA ~2.500 ký tự>", 1]],         // [1][10] Token chống bot
+  ["25597E61-57B5-4A20-B77F-FEE3F5FED68A", 2]      // [2] ID lô (batch) do client sinh
+]
+
+----------------------------------------------------------------------
+2.2. BẢNG ÁNH XẠ THAM SỐ GIAO DIỆN -> PAYLOAD
+----------------------------------------------------------------------
+Tham số         | Lần 1        | Lần 2        | Cách truyền                  | Xác nhận
+----------------+--------------+--------------+------------------------------+---------
+Prompt          | văn bản      | văn bản      | [0][i][0], mảng lồng 3 cấp   | Chắc chắn
+Model           | Omni 1.1 Fl. | Omni 1.1 Fl. | "abra" trong mã cấu hình     | Chắc chắn
+Chế độ          | Văn bản→Video| Văn bản→Video| "t2v" trong mã cấu hình      | Chắc chắn
+Thời lượng      | 4 giây       | 6 giây       | "4s"/"6s" trong mã cấu hình  | Chắc chắn
+Chất lượng      | 360p         | 360p         | "360p" trong mã cấu hình     | Chắc chắn
+Tỷ lệ khung hình| 16:9 -> 2    | 9:16 -> 1    | Số nguyên [0][i][2]          | Chắc chắn
+Số lượng (xN)   | x1 -> 1 phần | x2 -> 2 phần | Số phần tử của mảng [0]      | Chắc chắn
+                |   tử         |   tử         | (mỗi video 1 phần tử riêng)  |
+Dự án           | projectId    | projectId    | [1][5]                       | Chắc chắn
+Chống bot       | token        | token        | [1][10][0]                   | Chắc chắn
+Chi phí         | 4 tín dụng   | 10 tín dụng  | KHÔNG gửi; server tự tính,   | Chắc chắn
+                |              |              | trả số dư ở response [1]     |
+Seed            | 838431       | 254850,      | KHÔNG gửi; server tự sinh,   | Chắc chắn
+                |              | 967122       | mỗi video một seed           |
+
+* Mã cấu hình model ghép 4 thông số thành 1 chuỗi:
+    {model}_{chế độ}_{thời lượng}_{độ phân giải}  ->  abra_t2v_6s_360p
+* Trường [0][i][7] = [4] và [2][1] = 2 chưa xác định được ý nghĩa
+  (không đổi theo các tham số đã thử).
+
+----------------------------------------------------------------------
+2.3. LOG WuwhI – XÁC NHẬN TÊN TRƯỜNG GỐC
+----------------------------------------------------------------------
+Log sự kiện gửi kèm cấu hình dạng JSON CÓ TÊN TRƯỜNG, xác nhận ánh xạ trên:
+  MEDIA_GENERATION_SETTINGS = {
+    "videoModelKey": "abra_t2v_6s_360p",
+    "aspectRatio": 1,                    // 1 = 9:16 dọc, 2 = 16:9 ngang
+    "count": 2,                          // số video (x2)
+    "structuredPrompt": {"parts": [{"text": "<PROMPT>"}]}
+  }
+Các trường log khác: TOOL_NAME = "PINHOLE" (tên mã nội bộ của Flow),
+  MEDIA_GENERATION_TYPE = "video", PROJECT_ID,
+  MEDIA_GENERATION_PAYGATE_TIER = "PAYGATE_TIER_NOT_PAID",
+  IS_DESKTOP, IS_ANGULAR, USER_AGENT.
+
+----------------------------------------------------------------------
+2.4. RESPONSE
+----------------------------------------------------------------------
+YhhmEf trả về:
+  [null, 36,                               // số dư tín dụng sau khi trừ
+   [[taskId, ..., [tiêu đề tự đặt, thời điểm, ..., mediaId, batchId, ...],
+     projectId], ...],                     // 1 bản ghi cho mỗi video
+   [[mediaId, projectId, taskId, "CAE", ...]]]
+
+jwpduf – request: [null, null, [[mediaId_1], [mediaId_2]]]
+jwpduf – response (mỗi video):
+  [mediaId, projectId, taskId, "CAE", null,
+   [[thời điểm], prompt, ...,
+    [null, [["abra_t2v_6s_360p", 1, null, null, 1, 4]], ...],
+    null, [3],                    // TRẠNG THÁI: [2] đang xử lý -> [3] hoàn tất
+    1, null, null, null, 2570298], // khả năng là dung lượng file (byte)
+   null,
+   [[null, 254850, ..., prompt, ..., "abra_t2v_6s_360p", "", null, false, 1],
+                                  // seed ... tỷ lệ khung hình
+    [null, null, [6]],            // THỜI LƯỢNG (giây): [4] lần 1, [6] lần 2
+    [mediaId]]]
+
+======================================================================
+3. DỊCH VỤ PHỤ TRỢ
+======================================================================
+- reCAPTCHA Enterprise
+  POST https://www.google.com/recaptcha/enterprise/clr?k=<site key>
+  -> Sinh token ngay trước khi gửi YhhmEf; token đi kèm request
+     tạo video ở vị trí [1][10].
+- CDN nội dung
+  GET https://flow-content.google/image/{mediaId}
+      ?Expires=<unix time>&KeyName=labs-flow-prod-cdn-key&Signature=<chữ ký>
+  -> Tải ảnh xem trước/video; link có chữ ký và thời hạn (~6 giờ).
+- Google Analytics 4
+  POST https://www.google-analytics.com/g/collect
+  -> 4 sự kiện: media_generation, media_generation_video,
+     media_generation_per_session, pinhole_core_action
+     (tham số paygate_tier_not_paid: tài khoản gói miễn phí).
+
+======================================================================
+4. QUY TRÌNH TỔNG HỢP
+======================================================================
+[Người dùng chọn cấu hình + nhập prompt, bấm Tạo]
+   |
+   v
+[reCAPTCHA Enterprise]
+   |
+   v
+[YhhmEf] -- gửi: prompt, videoModelKey, aspectRatio, N phần tử (= count),
+   |        projectId, token reCAPTCHA, các UUID do client sinh
+   |     <- nhận: taskId, mediaId cho từng video, số dư tín dụng mới
+   v
+[jwpduf + ngNC2 + nzlxg] -- gọi lặp mỗi 5–10 giây
+   |        jwpduf: trạng thái [2] đang xử lý -> [3] hoàn tất
+   v
+[as29s] -- lấy chi tiết từng video (1 lần/video)
+   |
+   v
+[CDN flow-content.google] -- tải ảnh xem trước/video bằng URL có chữ ký
+
+Song song: WuwhI (log nội bộ) + GA4 (thống kê sử dụng).
+
+
+
+
+5. DOWNLOAD
+
+Không có một "link download" tường minh trong response. Cơ chế là: khi jwpduf báo trạng thái [3] (hoàn tất), frontend lấy mediaId rồi tự dựng URL tới CDN:
+
+text
+https://flow-content.google/video/{mediaId}?Expires=...&KeyName=labs-flow-prod-cdn-key&Signature=...
+
+Link tôi thấy lúc trước (flow-content.google/image/...) là ảnh thumbnail. File video thật nằm trên cùng CDN đó, cũng là URL có chữ ký và thời hạn (~6 giờ). Nghĩa là:
+
+URL này ký riêng cho phiên đăng nhập, hết hạn nhanh.
+Vẫn phải có cookie/phiên hợp lệ. Dùng lại URL ngoài phiên cũng vướng đúng ranh giới chống bot như phần trước — nên tôi không khai thác tiếp hướng này.
+
+
+
+
+6. MAPPING MODEL UI -> model_key (Google Flow)
+===========================================
+
+| Model trên UI      | model_key                      | Độ phân giải | Thời lượng           | Tín dụng (x1)     |
+|--------------------|--------------------------------|--------------|----------------------|-------------------|
+| Omni 1.1 Flash     | chưa lấy được                  | 360p / 720p  | 4 / 6 / 8 / 10 giây  | 7 (720p, 4s)      |
+| Veo 3.1 - Lite     | veo_3_1_t2v_lite  (đã bắt)     | chỉ 720p     | chỉ 8 giây           | 10                |
+| Veo 3.1 - Fast     | chưa lấy được                  | chỉ 720p     | chỉ 8 giây           | 20                |
+| Veo 3.1 - Quality  | chưa lấy được                  | chỉ 720p     | chỉ 8 giây           | 100               |
+
+Ghi chú:
+- Payload tạo video không có trường thời lượng / độ phân giải riêng; do model quyết định.
+- "t2v" = text-to-video. Số 2 sau key có lẽ là tỉ lệ 16:9 (chưa kiểm chứng).
+- Request tạo video: rpcid YhhmEf qua /_/AiSandboxAngularFrontend/data/batchexecute
+  (có kèm token reCAPTCHA).
+
+
+PAYLOAD REQUEST as29s (FlowService.GetMedia)
+============================================
+f.req = [[["as29s","[\"<media_id>\"]",null,"generic"]]]
+
+Tham số URL: rpcids, source-path, bl, f.sid, hl, _reqid, rt
+
+
+RESPONSE MẪU (đã ẩn chữ ký)
+===========================
+)]}'
+[["wrb.fr","as29s","[\"b7c9af15-…\",\"57dd4001-…(project_id)\",\"9208ff31-…\",\"CAE\",null,
+ [[1790850573,434142000],\"A calm ocean wave…\",null,null,null,null,
+  [null,[[\"veo_3_1_t2v_lite\",1,null,null,2,1]],[[null,null,[[[\"<prompt>\"]]]]],null,1],
+  null,[3],1,\"https://flow-content.google/image/<media_id>?<SIGNED_QUERY>\",[],null,4962713],
+ null,[[null,700340,null,null,null,null,null,\"<root>…prompt…</root>\",
+  \"https://flow-content.google/video/<media_id>?<SIGNED_QUERY>\",null,null,null,\"veo_3_1_t2v_lite\",\"\",null,false,2]], …]"]]
+
+
+VỊ TRÍ CÁC TRƯỜNG  (d = JSON.parse(resp[0][2]))
+===============================================
+Media ID              : d[0]
+Project ID            : d[1]
+Preview URL (thumb)   : d[5][10]
+Video download URL    : d[7][0][8]
+model_key             : d[5][6][1][0][0]  và  d[7][0][12]
+Trạng thái (có lẽ)    : d[5][8]   -> [6] lúc tạo, [3] khi xong
+Dung lượng (có lẽ)    : d[5][13]  -> 4962713 (~4,9 MB, chưa xác minh)
+
+Host hợp lệ           : flow-content.google
+Đường dẫn             : /image/<media_id>   và   /video/<media_id>
+Query ký URL          : Expires, KeyName=labs-flow-prod-cdn-key, Signature
+Thời hạn URL          : khoảng 6 giờ

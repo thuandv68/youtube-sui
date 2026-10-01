@@ -109,7 +109,7 @@ def select_candidate_with_openai(
                     content=build_ai_scoring_multimodal_content(row, candidates, thumbnails),
                 )
             except AIEngineError:
-                # Some configured models/accounts may not accept image input. Keep retries text-only.
+                # Một số model/tài khoản đã cấu hình có thể không nhận input ảnh. Lần thử lại chỉ gửi text.
                 multimodal_disabled = True
                 return client.create_text_response(model=model, messages=build_ai_scoring_messages(row, candidates))
         return client.create_text_response(model=model, messages=build_ai_scoring_messages(row, candidates))
@@ -173,7 +173,7 @@ def _select_candidate_via_ai(
     valid_ids = {candidate.candidate_id for candidate in candidates}
     candidate_by_id = {candidate.candidate_id: candidate for candidate in candidates}
 
-    result = _call_ai_with_retry(score_call, context=f"{row.beat_id}: AI scoring", retry_attempts=retry_attempts)
+    result = _call_ai_with_retry(score_call, context=f"{row.beat_id}: chấm điểm AI", retry_attempts=retry_attempts)
 
     repaired = False
     raw_output = str(result.text or "").strip()
@@ -240,7 +240,7 @@ def _repair_invalid_ai_output(
     for _ in range(AI_REPAIR_RETRY_COUNT):
         result = _call_ai_with_retry(
             lambda: repair_call(raw_output, valid_ids),
-            context="AI repair",
+            context="AI sửa kết quả",
             retry_attempts=retry_attempts,
         )
         try:

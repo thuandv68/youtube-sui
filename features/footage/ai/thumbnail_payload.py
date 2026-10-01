@@ -1,4 +1,4 @@
-"""Prepare search-result thumbnail URLs for multimodal AI scoring."""
+"""Chuẩn bị URL thumbnail của kết quả tìm kiếm cho chấm điểm AI đa phương thức."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from features.footage.domain.models import StockCandidate
 
 @dataclass(frozen=True)
 class CandidateThumbnailInput:
-    """One thumbnail reference from the provider search result."""
+    """Một tham chiếu thumbnail từ kết quả tìm kiếm của provider."""
 
     candidate_id: str
     title: str
@@ -22,11 +22,11 @@ def prepare_candidate_thumbnail_inputs(
     candidates: list[StockCandidate],
     max_images: int | None = None,
 ) -> list[CandidateThumbnailInput]:
-    """Attach only thumbnail URLs already returned in the search results.
+    """Chỉ đính kèm URL thumbnail đã có sẵn trong kết quả tìm kiếm.
 
-    This intentionally does not download, transform, probe, or generate alternate
-    thumbnail URLs. The app should not spend time fetching thumbnails during AI
-    scoring; it passes the provider's original thumbnail URL to the AI request.
+    Hàm này cố ý không tải, biến đổi, kiểm tra hay sinh URL thumbnail thay thế.
+    App không nên tốn thời gian tải thumbnail khi chấm điểm AI; nó truyền nguyên
+    URL thumbnail gốc của provider vào request AI.
     """
     limit = len(candidates) if max_images is None else max(0, min(int(max_images), len(candidates)))
     results: list[CandidateThumbnailInput] = []

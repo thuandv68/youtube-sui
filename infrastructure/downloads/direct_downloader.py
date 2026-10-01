@@ -1,4 +1,4 @@
-"""Direct URL downloader for API-backed providers such as Pexels."""
+"""Bộ tải URL trực tiếp cho các provider dùng API như Pexels."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from infrastructure.downloads.download_logger import DownloadLogger
 
 
 class DirectDownloader(QThread):
-    """Stream a direct asset URL to disk without using the embedded browser."""
+    """Stream URL asset trực tiếp xuống đĩa mà không dùng browser nhúng."""
 
     progress = Signal(str)
     progress_detail = Signal(object)
@@ -68,7 +68,7 @@ class DirectDownloader(QThread):
                         downloaded += len(chunk)
                         self._emit_progress(downloaded, total, started_at)
         except Exception as exc:
-            message = f"{self.request.beat}: direct download error: {exc}"
+            message = f"{self.request.beat}: lỗi tải trực tiếp: {exc}"
             self._write_log("ERROR", message)
             self.download_finished.emit(AcceleratedDownloadResult(False, message))
             return
@@ -76,14 +76,14 @@ class DirectDownloader(QThread):
         elapsed = max(0.001, time.monotonic() - started_at)
         size = output_path.stat().st_size if output_path.is_file() else 0
         if size <= 0:
-            message = f"{self.request.beat}: direct download error: empty file"
+            message = f"{self.request.beat}: lỗi tải trực tiếp: file rỗng"
             self._write_log("ERROR", message)
             self.download_finished.emit(AcceleratedDownloadResult(False, message, elapsed_seconds=elapsed))
             return
 
         average_speed = size / elapsed
         message = (
-            f"{self.request.beat}: download completed | engine=direct | "
+            f"{self.request.beat}: tải xong | engine=direct | "
             f"avg={format_speed(average_speed)} | size={format_bytes(size)} | time={elapsed:.1f}s"
         )
         self._write_log("SUCCESS", message)
@@ -118,7 +118,7 @@ class DirectDownloader(QThread):
         self.progress_detail.emit(detail)
         if percent and percent >= self._last_logged_percent + 10:
             self._last_logged_percent = percent
-            self.progress.emit(f"{self.request.beat}: downloading | engine=direct | {percent}%")
+            self.progress.emit(f"{self.request.beat}: đang tải | engine=direct | {percent}%")
 
     def _write_log(self, level: str, message: str) -> None:
         if self.logger:

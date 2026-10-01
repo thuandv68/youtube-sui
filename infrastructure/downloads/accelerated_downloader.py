@@ -178,7 +178,7 @@ class AcceleratedDownloader(QObject):
         if not self.request:
             return
         message = self.process.errorString() if self.process else "aria2c_process_error"
-        self._write_log("ERROR", f"{self.request.beat}: aria2c process error: {message}")
+        self._write_log("ERROR", f"{self.request.beat}: lỗi process aria2c: {message}")
 
     def _handle_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
         request = self.request
@@ -192,7 +192,7 @@ class AcceleratedDownloader(QObject):
 
         if exit_code == 0 and size > 0:
             message = (
-                f"{request.beat}: download completed | engine=aria2c | "
+                f"{request.beat}: tải xong | engine=aria2c | "
                 f"avg={format_speed(average_speed)} | size={format_bytes(size)} | time={elapsed:.1f}s"
             )
             self._write_log("SUCCESS", message)
@@ -255,7 +255,7 @@ class AcceleratedDownloader(QObject):
             self.last_progress_log_at = now
             self.last_progress_percent = max(self.last_progress_percent, percent)
             message = (
-                f"{request.beat}: downloading | speed={speed} | {percent}%"
+                f"{request.beat}: đang tải | speed={speed} | {percent}%"
                 f"{f' | {downloaded}/{total}' if downloaded and total else ''}"
             )
             self._write_log("PROGRESS", message)
@@ -264,7 +264,7 @@ class AcceleratedDownloader(QObject):
     def _start_log_message(self, request: AcceleratedDownloadRequest, args: list[str]) -> str:
         safe_args = [arg if not arg.startswith("http") else "<download_url>" for arg in args]
         return (
-            f"{request.beat}: accelerated download | engine=aria2c | conn={ARIA2_CONNECTIONS} | "
+            f"{request.beat}: tải tăng tốc | engine=aria2c | conn={ARIA2_CONNECTIONS} | "
             f"proxy={'on' if request.proxy_url else 'off'} | file={request.filename} | "
             f"detail_url={request.detail_url} | download_url={summarize_url(request.url)} | "
             f"aria2c={self.aria2_path} | args={' '.join(safe_args)}"

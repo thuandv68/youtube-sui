@@ -1,4 +1,4 @@
-"""SQLite asset library used to avoid downloading duplicate assets."""
+"""Asset library SQLite dùng để tránh tải trùng asset."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class AssetRecord:
 
 
 class AssetLibrary:
-    """Small DB facade for the asset library."""
+    """Facade DB nhỏ cho asset library."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path else asset_library_db_path()

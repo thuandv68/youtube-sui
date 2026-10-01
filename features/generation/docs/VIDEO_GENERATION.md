@@ -1,25 +1,28 @@
-# VEO3 Video Generation
+# Tạo video VEO3
 
-Trạng thái (2026-10-01): **chưa có cơ chế tạo video.** Cơ chế YTS Bridge đã gỡ khỏi code; cơ chế mới đang được nghiên cứu. Trang "Tạo video VEO3" vẫn còn đầy đủ phần khung (hàng đợi, ghi file/CSV, recovery, tự nghỉ). Nút "Bắt đầu tạo" bị khóa cho tới khi có backend thật. Chỉ "Chế độ test" (backend giả lập) chạy được.
+Trạng thái (2026-10-01): **đã nối API nội bộ do người dùng tự phát triển và sở hữu** cùng extension WebSocket vào trang tạo video. Đây không phải API nội bộ hay endpoint tạo video của Google Flow; `GoogleFlowVideoWorkflow` gửi request tới base URL do người dùng cấu hình (mặc định `http://localhost:8080/`). YTS Bridge đã gỡ. UI hiện chỉ cho chọn Veo 3.1 Lite (720p, 8 giây); cần extension kết nối và đang mở project để bật Start. Kiểm thử tích hợp hiện dùng WebSocket/API/CDN stub, chưa gửi request tạo video thật.
 
 ## 1. Mục tiêu
 
-Tạo một video Google Flow cho mỗi row `item_type=veo3` trong CSV, tải video về máy, đặt tên theo `asset_id`, ghi `provider`/`path` ngược vào CSV và hiển thị trạng thái theo từng card.
+Tạo một video qua API nội bộ cho mỗi row `item_type=veo3` trong CSV, tải video về máy, đặt tên theo `asset_id`, ghi `provider`/`path` ngược vào CSV và hiển thị trạng thái theo từng card.
 
 ## 2. Kiến trúc hiện tại
 
 ```
 VideoGenerationPage ──lệnh──▶ VideoRunner ──VideoBackend──▶ SwitchableVideoBackend
-                                                            ├─ UnavailableBackend   (mặc định, chưa có cơ chế)
+                                                            ├─ GoogleFlowVideoBackend (mặc định)
                                                             └─ MockVideoBackend     (Chế độ test)
 ```
 
 - `VideoRunner` sở hữu toàn bộ nghiệp vụ và không biết cơ chế gửi job. Nó chỉ gọi cổng `VideoBackend` (`application/video_backend.py`).
-- Cơ chế mới cắm vào bằng một lớp thực hiện `VideoBackend`, truyền vào `SwitchableVideoBackend` ở `ui/main_window.py` thay cho `UnavailableBackend`. Không cần sửa runner hay trang nếu cơ chế mới theo mô hình bên dưới.
+- `GoogleFlowVideoBackend` chuyển start/poll/download/chunk/release sang `GoogleFlowVideoWorkflow`; project ID lấy từ `status.labsTabUrl` của extension.
+- Khi bấm Start, `create_video_from_extension()` gửi `captcha_request` qua WebSocket tới extension do người dùng sở hữu; response `captcha_response` được ghép theo ID. Token nhận về được đưa vào payload gửi tới API nội bộ do người dùng sở hữu, chạy trong worker thread. Luồng này không gọi API tạo video của Google Flow.
+- Chỉ bước create cần token CAPTCHA; poll, lấy preview và download dùng session/API contract của backend, không yêu cầu token mới.
+- `UnavailableBackend` vẫn là fallback cho trường hợp chưa cấu hình backend; không còn là primary.
 
 ### Cổng `VideoBackend`
 
-Mô hình start → poll → đọc theo đoạn → release (kế thừa từ YTS Bridge vì Flow không trả % và không hủy được job):
+Mô hình start → poll → đọc theo đoạn → release (API hiện trả trạng thái nhưng không có phần trăm tiến độ hoặc lệnh hủy job):
 
 | Thành phần | Ý nghĩa |
 |---|---|
@@ -67,14 +70,11 @@ Mọi callback kết quả có dạng `(result, error)`: `result` là `{ ok, cod
 
 Nguồn: hỏi AI trình tạo công cụ của Flow (2026-09-28, gói Pro) và kiểm chứng qua Flow SDK khi còn YTS Bridge.
 
-| Model (`modelDisplayName`) | `durationSeconds` | Credit ước tính (720p) | Đã test |
-|---|---|---|---|
-| `Omni 1.1 Flash` | 4, 6, 8, 10 | 7/10/12/15 | 4s: 360p, 720p |
-| `Veo 3.1 - Lite` | 8 | 10 | Chưa |
-| `Veo 3.1 - Fast` | 8 | 20 | Chưa |
-| `Veo 3.1 - Quality` | 8 | 100 | Chưa |
+| Model (`modelDisplayName`) | API `model_key` | Resolution | Duration | Credit ước tính |
+|---|---|---|---|---|
+| `Veo 3.1 - Lite` | `veo_3_1_t2v_lite` | 720p | 8s | 10 |
 
-- Cố định trên giao diện: 16:9, 720p (1280×720), 1 luồng. Thời lượng là hàng nút ngang, mặc định 8s; nút model không hỗ trợ bị mờ. Nghỉ giữa các video 0–600s, mặc định 10–20s.
+- Cố định trên giao diện/backend: 16:9, 720p (1280×720), Lite 8s, một luồng. Nghỉ giữa các video 0–600s, mặc định 10–20s.
 - Không có % tiến độ thật: % trên bảng/card ước tính theo `expected_seconds` (Omni 60s, Lite 150s, Fast 180s, Quality 420s), giữ tối đa 95% đến khi xong.
 - Lỗi "hoạt động bất thường" (kiểm chứng 2026-09-28, tài khoản Ultra): Flow trả `Error: Expected object response with media fields` khoảng 1–3s sau khi gửi; giao diện Flow báo "Chúng tôi nhận thấy có hoạt động bất thường… Bạn chưa bị tính phí". Xảy ra sau khoảng 11 video; Flow chấm điểm theo trình duyệt (reCAPTCHA), không chặn tài khoản. `infrastructure/browser/identity.py` cho profile Google Flow khai giống Chrome.
 
@@ -92,6 +92,7 @@ Nguồn: hỏi AI trình tạo công cụ của Flow (2026-09-28, gói Pro) và 
 | `features/generation/project/csv_loader.py` | Đọc dòng veo3 từ CSV, đường dẫn `footage/<asset_id>.mp4` |
 | `features/generation/project/job_store.py` | Cấu hình trang, inflight, hàng đợi, khóa CSV |
 | `features/generation/application/video_backend.py` | Cổng `VideoBackend`, hằng trạng thái, `UnavailableBackend` |
+| `features/generation/application/google_flow_video_backend.py` | Adapter API/WebSocket cho `VideoRunner`, mapping Lite và chunk download |
 | `features/generation/application/switchable_backend.py` | Chuyển giữa backend chính và backend giả lập |
 | `features/generation/application/video_runner.py` | Hàng đợi 1 luồng, nghỉ, poll, tải về, ghi file/CSV, recovery, tự nghỉ |
 | `features/generation/application/video_logger.py` | File log `data/logs/veo3/` |
@@ -101,13 +102,13 @@ Nguồn: hỏi AI trình tạo công cụ của Flow (2026-09-28, gói Pro) và 
 
 ## 8. Kiểm chứng
 
-- Không có test tự động (thư mục `tests/` đã xóa 2026-09-28).
+- Không có bộ test tự động (thư mục `tests/` đã xóa 2026-09-28).
 - 2026-10-01 sau khi gỡ YTS Bridge: smoke test offscreen (dữ liệu ở thư mục tạm) đạt 22/22. Các mục đã thử:
   - đọc settings/features cũ có khóa YTS Bridge;
   - backend trống từ chối và không để lại khóa/hàng đợi;
   - Chế độ test tạo 2 video, ghi file và CSV đúng dòng, dòng footage không bị động tới, inflight/hàng đợi/khóa được dọn;
   - mở lại CSV thấy đã xong;
-  - `MainWindow` dựng được với `UnavailableBackend`.
+  - `VideoRunner` tích hợp với `GoogleFlowVideoBackend` qua fixture: nhận status project, nhận token giả qua WebSocket, gọi stub `YhhmEf`/`jwpduf`/`as29s`, tải MP4 fixture, ghi file và release; không có request mạng thật.
 
 ## Lịch sử: YTS Bridge (2026-09-28 → 2026-10-01, đã gỡ)
 

@@ -1,4 +1,4 @@
-"""HTTP client cho Pixabay API."""
+"""HTTP client cho API Pixabay."""
 
 from __future__ import annotations
 

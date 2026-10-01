@@ -1,4 +1,4 @@
-"""Save and restore selected footage cards for each CSV project."""
+"""Lưu và khôi phục các card footage đã chọn cho từng project CSV."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ MAX_RECOVERY_FILES = 20
 
 @dataclass(frozen=True)
 class RecoveryLoadResult:
-    """Loaded recovery state for the current CSV."""
+    """Trạng thái recovery đã nạp cho CSV hiện tại."""
 
     path: Path
     project_hash: str
@@ -33,22 +33,22 @@ class RecoveryLoadResult:
 
 
 def csv_project_hash(csv_path: str | Path) -> str:
-    """Stable project hash based on CSV path only.
+    """Hash project ổn định, chỉ dựa trên đường dẫn CSV.
 
-    The app writes provider/path back to the CSV while running. If the content hash
-    is part of the recovery filename, every save after a CSV update forks recovery
-    into a new file and older selected cards become hard to restore.
+    App ghi provider/path ngược vào CSV trong lúc chạy. Nếu hash nội dung nằm trong
+    tên file recovery, mỗi lần lưu sau khi CSV được cập nhật sẽ tách recovery sang
+    file mới và các card đã chọn trước đó sẽ khó khôi phục.
     """
     return hashlib.sha256(str(Path(csv_path).resolve()).encode("utf-8")).hexdigest()[:20]
 
 
 def recovery_path_for_csv(csv_path: str | Path) -> Path:
-    """Recovery file path for the current CSV."""
+    """Đường dẫn file recovery của CSV hiện tại."""
     return recovery_dir() / f"{csv_project_hash(csv_path)}.json"
 
 
 def build_csv_fingerprint(csv_path: str | Path) -> dict[str, Any]:
-    """Return metadata for diagnostics; content hash is not used for matching."""
+    """Trả về metadata để chẩn đoán; hash nội dung không dùng để so khớp."""
     path = Path(csv_path).resolve()
     stat = path.stat()
     content = path.read_bytes()
@@ -61,18 +61,18 @@ def build_csv_fingerprint(csv_path: str | Path) -> dict[str, Any]:
 
 
 def row_recovery_key(row: SearchInputRow) -> str:
-    """Stable row key that does not change when the tool writes CSV path/provider."""
+    """Key row ổn định, không đổi khi tool ghi path/provider vào CSV."""
     raw = json.dumps(_row_identity_payload(row), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def row_allows_recovery(row: SearchInputRow) -> bool:
-    """Compatibility helper for older callers/tests."""
+    """Hàm tương thích cho các chỗ gọi/test cũ."""
     return bool(str(getattr(row, "path", "") or "").strip())
 
 
 def legacy_row_recovery_key(row: SearchInputRow) -> str:
-    """Older key that did not include asset_id/path."""
+    """Key cũ không bao gồm asset_id/path."""
     payload = {
         "row_number": row.row_number,
         "beat_id": row.beat_id,
@@ -84,7 +84,7 @@ def legacy_row_recovery_key(row: SearchInputRow) -> str:
 
 
 def _path_row_recovery_key(row: SearchInputRow) -> str:
-    """Previous key shape that included path; used only to read old recovery files."""
+    """Dạng key trước đây có path; chỉ dùng để đọc file recovery cũ."""
     payload = {
         "row_number": row.row_number,
         "asset_id": row.asset_id or row.beat_id,
@@ -111,7 +111,7 @@ def _paths_match(left: object, right: object) -> bool:
 
 
 def load_recovery(csv_path: str | Path, rows: list[SearchInputRow]) -> RecoveryLoadResult | None:
-    """Load selected cards and candidate pools for the current CSV path."""
+    """Nạp các card đã chọn và candidate pool cho đường dẫn CSV hiện tại."""
     path = recovery_path_for_csv(csv_path)
     project_hash = csv_project_hash(csv_path)
     current_fingerprint = build_csv_fingerprint(csv_path)
@@ -176,7 +176,7 @@ def save_recovery(
     rejected_candidate_ids_by_row_id: dict[str, set[str]] | None = None,
     codex_session_id: str = "",
 ) -> Path:
-    """Atomically save recovery, merging with older state for the same CSV path."""
+    """Lưu recovery theo kiểu atomic, gộp với state cũ của cùng đường dẫn CSV."""
     path = recovery_path_for_csv(csv_path)
     rows_by_id = {row.row_id: row for row in rows}
     rows_by_key = _rows_by_any_recovery_key(rows)
@@ -238,7 +238,7 @@ def save_recovery(
 
 
 def clear_recovery(csv_path: str | Path) -> None:
-    """Delete all recovery files associated with the current CSV path."""
+    """Xóa mọi file recovery gắn với đường dẫn CSV hiện tại."""
     current_path = str(Path(csv_path).resolve())
     for path in _recovery_paths_for_csv(csv_path, current_path):
         try:
@@ -248,7 +248,7 @@ def clear_recovery(csv_path: str | Path) -> None:
 
 
 def cleanup_old_recoveries(max_files: int = MAX_RECOVERY_FILES) -> None:
-    """Keep recent recovery files so the data directory does not grow forever."""
+    """Chỉ giữ các file recovery gần đây để thư mục data không phình mãi."""
     files = sorted(recovery_dir().glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)
     for path in files[max_files:]:
         try:

@@ -217,7 +217,7 @@ class DetailTrueFetchWindow(QWidget):
 
     def __init__(self, initial_value: str) -> None:
         super().__init__()
-        self.setWindowTitle("Envato Detail True Fetch Test")
+        self.setWindowTitle("Test true fetch trang detail Envato")
         self.resize(1280, 820)
         self.latest_report: dict = {}
         self.poll_count = 0
@@ -236,14 +236,14 @@ class DetailTrueFetchWindow(QWidget):
         self.view.setZoomFactor(0.55)
 
         self.input_edit = QLineEdit(build_detail_url(initial_value))
-        self.open_origin_btn = QPushButton("Open Envato Origin")
-        self.fetch_btn = QPushButton("Run True Fetch")
-        self.save_btn = QPushButton("Save Report")
+        self.open_origin_btn = QPushButton("Mở origin Envato")
+        self.fetch_btn = QPushButton("Chạy true fetch")
+        self.save_btn = QPushButton("Lưu báo cáo")
         self.output = QTextEdit()
         self.output.setReadOnly(True)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("Detail URL / Item ID"))
+        top.addWidget(QLabel("URL detail / Item ID"))
         top.addWidget(self.input_edit, 1)
         top.addWidget(self.open_origin_btn)
         top.addWidget(self.fetch_btn)
@@ -262,11 +262,11 @@ class DetailTrueFetchWindow(QWidget):
         self.open_origin()
 
     def open_origin(self) -> None:
-        self.output.append(f"\nOPEN ORIGIN: {ORIGIN_URL}")
+        self.output.append(f"\nMỞ ORIGIN: {ORIGIN_URL}")
         self.view.load(QUrl(ORIGIN_URL))
 
     def _on_origin_load_finished(self, ok: bool) -> None:
-        self.output.append(f"ORIGIN LOAD FINISHED: ok={ok}, url={self.view.url().toString()}")
+        self.output.append(f"TẢI ORIGIN XONG: ok={ok}, url={self.view.url().toString()}")
 
     def run_true_fetch(self) -> None:
         detail_url = build_detail_url(self.input_edit.text())
@@ -282,7 +282,7 @@ class DetailTrueFetchWindow(QWidget):
         self.page.runJavaScript(script, self._on_fetch_started)
 
     def _on_fetch_started(self, raw: object) -> None:
-        self.output.append(f"FETCH STARTED: {raw}")
+        self.output.append(f"BẮT ĐẦU FETCH: {raw}")
         self.poll_count = 0
         QTimer.singleShot(700, self._poll_report)
 
@@ -331,7 +331,7 @@ class DetailTrueFetchWindow(QWidget):
         }
         path = REPORT_DIR / f"envato_detail_true_fetch_{datetime.now():%Y%m%d_%H%M%S}.json"
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.output.append(f"\nSAVED: {path}")
+        self.output.append(f"\nĐÃ LƯU: {path}")
 
 
 def main() -> int:

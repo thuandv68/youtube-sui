@@ -228,7 +228,7 @@ class EnvatoApiCaptureWindow(QWidget):
 
     def __init__(self, initial_query: str) -> None:
         super().__init__()
-        self.setWindowTitle("Envato Search API Capture Test")
+        self.setWindowTitle("Test bắt API search Envato")
         self.resize(1500, 920)
         self.latest_report: dict = {}
         self.latest_resource_fetch: list = []
@@ -248,15 +248,15 @@ class EnvatoApiCaptureWindow(QWidget):
         self._install_capture_script()
 
         self.url_edit = QLineEdit(build_search_url(initial_query))
-        self.load_btn = QPushButton("Load / Reload")
-        self.report_btn = QPushButton("Analyze Now")
-        self.fetch_resources_btn = QPushButton("Fetch Resource URLs")
-        self.save_btn = QPushButton("Save Report")
+        self.load_btn = QPushButton("Tải / Tải lại")
+        self.report_btn = QPushButton("Phân tích ngay")
+        self.fetch_resources_btn = QPushButton("Lấy URL resource")
+        self.save_btn = QPushButton("Lưu báo cáo")
         self.output = QTextEdit()
         self.output.setReadOnly(True)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("Search URL / Term"))
+        top.addWidget(QLabel("URL search / Từ khóa"))
         top.addWidget(self.url_edit, 1)
         top.addWidget(self.load_btn)
         top.addWidget(self.report_btn)
@@ -293,11 +293,11 @@ class EnvatoApiCaptureWindow(QWidget):
     def load_current_url(self) -> None:
         url = build_search_url(self.url_edit.text())
         self.url_edit.setText(url)
-        self.output.append(f"\nLOAD: {url}")
+        self.output.append(f"\nTẢI: {url}")
         self.view.load(QUrl(url))
 
     def _on_load_finished(self, ok: bool) -> None:
-        self.output.append(f"LOAD FINISHED: ok={ok}, url={self.view.url().toString()}")
+        self.output.append(f"TẢI XONG: ok={ok}, url={self.view.url().toString()}")
         QTimer.singleShot(2500, self.analyze_now)
 
     def analyze_now(self) -> None:
@@ -359,7 +359,7 @@ class EnvatoApiCaptureWindow(QWidget):
             ),
             reverse=True,
         )[:12]
-        self.output.append(f"RESOURCE FETCH REPORT: fetched={len(data)}")
+        self.output.append(f"BÁO CÁO FETCH RESOURCE: fetched={len(data)}")
         for index, item in enumerate(ranked, start=1):
             self.output.append(
                 f"{index}. status={item.get('status')} desc={item.get('description_count')} "
@@ -378,7 +378,7 @@ class EnvatoApiCaptureWindow(QWidget):
         }
         path = REPORT_DIR / f"envato_api_capture_{datetime.now():%Y%m%d_%H%M%S}.json"
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.output.append(f"\nSAVED: {path}")
+        self.output.append(f"\nĐÃ LƯU: {path}")
 
 
 def main() -> int:

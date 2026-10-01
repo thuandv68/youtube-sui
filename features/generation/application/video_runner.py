@@ -498,7 +498,7 @@ class VideoRunner(QObject):
             err = item.get("error") if isinstance(item.get("error"), dict) else {}
             raw = str(err.get("message") or "Flow báo lỗi")
             reason = classify_error(raw)
-            self._log("ERROR", f"{job.asset_id}: {err.get('name') or 'Error'}: {raw}")
+            self._log("ERROR", f"{job.asset_id}: {err.get('name') or 'Lỗi'}: {raw}")
             self._fail(job, f"{reason} ({raw})", keep_inflight=False)
             if error_is_recoverable(reason) and self.features.auto_cooldown and not self.stopping:
                 self._enter_cooldown(job, reason)

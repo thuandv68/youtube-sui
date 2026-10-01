@@ -107,6 +107,7 @@ FEATURE_LABELS = (
     ("auto_cooldown", "Tự nghỉ rồi thử lại khi Flow từ chối"),
 )
 MOCK_LABEL = "Chế độ test (backend giả lập, không gọi Flow)"
+SUPPORTED_MODEL_SPECS = tuple(spec for spec in MODEL_SPECS if spec.display_name == "Veo 3.1 - Lite")
 MOCK_WARNING = (
     "Chế độ test: video là file mp4 giả, không gọi Flow và không tốn credit. "
     "File vẫn được ghi vào thư mục output của CSV và dòng CSV được đánh dấu xong, nên hãy dùng CSV test riêng."
@@ -398,7 +399,7 @@ class VideoGenerationPage(QWidget):
             return widget
 
         self.model_combo = QComboBox()
-        for spec in MODEL_SPECS:
+        for spec in SUPPORTED_MODEL_SPECS:
             self.model_combo.addItem(spec.display_name, spec.display_name)
         layout.addWidget(label("Model"))
         layout.addWidget(self.model_combo)
@@ -422,7 +423,7 @@ class VideoGenerationPage(QWidget):
         self.duration_group = QButtonGroup(self)
         self.duration_group.setExclusive(True)
         self.duration_buttons: dict[int, QPushButton] = {}
-        for dur in sorted({dur for spec in MODEL_SPECS for dur in spec.durations}):
+        for dur in sorted({dur for spec in SUPPORTED_MODEL_SPECS for dur in spec.durations}):
             button = QPushButton(f"{dur}s")
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -516,7 +517,14 @@ class VideoGenerationPage(QWidget):
 
     def _apply_settings_to_controls(self) -> None:
         self._loading_settings = True
-        self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(self.settings.model)))
+        index = self.model_combo.findData(self.settings.model)
+        self.model_combo.setCurrentIndex(max(0, index))
+        self.settings = VideoSettings(
+            model=self.model_combo.currentData(),
+            duration=self.settings.duration,
+            delay_min=self.settings.delay_min,
+            delay_max=self.settings.delay_max,
+        ).normalized()
         self._fill_model_options()
         self.delay_min_spin.setValue(self.settings.delay_min)
         self.delay_max_spin.setValue(self.settings.delay_max)

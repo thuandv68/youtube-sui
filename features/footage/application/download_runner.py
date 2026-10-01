@@ -180,7 +180,7 @@ class DownloadRunner(QObject):
         self._format_menu_retry_count = 0
         self.run_started.emit()
         self.log_message.emit("INFO", f"Bắt đầu download {len(self.candidates)} result vào: {self.output_dir}")
-        self.log_message.emit("INFO", f"Download log file: {log_path}")
+        self.log_message.emit("INFO", f"File log tải về: {log_path}")
         self._write_download_log("INFO", f"Bắt đầu download {len(self.candidates)} result vào: {self.output_dir}")
         self._process_next()
 
@@ -338,9 +338,9 @@ class DownloadRunner(QObject):
         total_attempts = self.max_retry_attempts + 1
         self.log_message.emit(
             "INFO",
-            f"Download {self.current_index + 1}/{len(self.candidates)}: "
+            f"Tải {self.current_index + 1}/{len(self.candidates)}: "
             f"{self._active_candidate.beat_id} - {self._active_candidate.title} "
-            f"(attempt {attempt}/{total_attempts})",
+            f"(lần thử {attempt}/{total_attempts})",
         )
         self._waiting_for_page = True
         self.browser.load_url(url)
@@ -365,7 +365,7 @@ class DownloadRunner(QObject):
         self._active_download_path = self.output_dir / final_filename
         self._waiting_for_download = True
 
-        self.log_message.emit("INFO", f"{candidate.beat_id}: {provider} direct download -> {final_filename}")
+        self.log_message.emit("INFO", f"{candidate.beat_id}: {provider} tải trực tiếp -> {final_filename}")
         if self._try_start_accelerated_url(download_url, final_filename):
             return
         self._start_direct_download(download_url, final_filename)
@@ -401,7 +401,7 @@ class DownloadRunner(QObject):
         downloader = AcceleratedDownloader(logger=self._download_logger, parent=self)
         if not downloader.is_available():
             self.log_message.emit("WARN", f"{self._active_candidate.beat_id}: aria2c chưa có, dùng direct downloader.")
-            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c_not_found, fallback direct downloader.")
+            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c_not_found, chuyển sang direct downloader.")
             return False
 
         proxy_url = active_local_http_proxy_url()
@@ -436,20 +436,20 @@ class DownloadRunner(QObject):
                     candidate_id,
                     result,
                     self._detached_accelerated_downloads,
-                    "aria2c download failed",
+                    "aria2c tải thất bại",
                     ENGINE_ACCELERATED,
                 )
             )
         else:
             downloader.finished.connect(
                 lambda result: self._handle_active_transfer_finished(
-                    result, "aria2c download failed", ENGINE_ACCELERATED
+                    result, "aria2c tải thất bại", ENGINE_ACCELERATED
                 )
             )
         started, reason = downloader.start(request)
         if not started:
             self.log_message.emit("WARN", f"{self._active_candidate.beat_id}: aria2c không start được ({reason}), dùng direct downloader.")
-            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c start failed: {reason}; fallback direct downloader.")
+            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c không khởi động được: {reason}; chuyển sang direct downloader.")
             return False
 
         if self._release_browser_after_transfer_start and active_candidate:
@@ -465,7 +465,7 @@ class DownloadRunner(QObject):
             self._accelerated_downloader = downloader
         self.log_message.emit(
             "INFO",
-            f"{self._active_candidate.beat_id}: accelerated download | engine=aria2c | "
+            f"{self._active_candidate.beat_id}: tải tăng tốc | engine=aria2c | "
             f"conn={request.max_connections} | proxy={'on' if proxy_url else 'off'} | file={final_filename}",
         )
         self._notify_transfer_started()
@@ -507,7 +507,7 @@ class DownloadRunner(QObject):
                     candidate_id,
                     result,
                     self._detached_direct_downloads,
-                    "direct download failed",
+                    "tải trực tiếp thất bại",
                     ENGINE_DIRECT,
                 )
             )
@@ -522,14 +522,14 @@ class DownloadRunner(QObject):
         else:
             downloader.download_finished.connect(
                 lambda result: self._handle_active_transfer_finished(
-                result, "direct download failed", ENGINE_DIRECT
+                result, "tải trực tiếp thất bại", ENGINE_DIRECT
             )
             )
             self._direct_downloader = downloader
         downloader.start()
         self.log_message.emit(
             "INFO",
-            f"{self._active_candidate.beat_id}: direct download | engine=urllib | "
+            f"{self._active_candidate.beat_id}: tải trực tiếp | engine=urllib | "
             f"proxy={'on' if proxy_url else 'off'} | file={final_filename}",
         )
         self._notify_transfer_started()
@@ -646,7 +646,7 @@ class DownloadRunner(QObject):
         if not candidate:
             return
         path_text = str(path or str())
-        message = "Asset path da duoc dung boi beat khac. Dang chon lai candidate khac."
+        message = "Asset path đã được dùng bởi beat khác. Đang chọn lại candidate khác."
         self._waiting_for_download = False
         self._waiting_for_page = False
         self._waiting_for_replacement = True
@@ -747,7 +747,7 @@ class DownloadRunner(QObject):
         downloader = AcceleratedDownloader(logger=self._download_logger, parent=self)
         if not downloader.is_available():
             self.log_message.emit("WARN", f"{self._active_candidate.beat_id}: aria2c chưa có, fallback built-in downloader.")
-            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c_not_found, fallback built-in downloader.")
+            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c_not_found, chuyển sang built-in downloader.")
             return False
 
         proxy_url = active_local_http_proxy_url()
@@ -758,7 +758,7 @@ class DownloadRunner(QObject):
             )
             self._write_download_log(
                 "WARN",
-                f"{self._active_candidate.beat_id}: proxy enabled but local bridge missing; fallback built-in downloader.",
+                f"{self._active_candidate.beat_id}: proxy đang bật nhưng thiếu local bridge; chuyển sang built-in downloader.",
             )
             return False
 
@@ -789,20 +789,20 @@ class DownloadRunner(QObject):
                     candidate_id,
                     result,
                     self._detached_accelerated_downloads,
-                    "aria2c download failed",
+                    "aria2c tải thất bại",
                     ENGINE_ACCELERATED,
                 )
             )
         else:
             downloader.finished.connect(
                 lambda result: self._handle_active_transfer_finished(
-                    result, "aria2c download failed", ENGINE_ACCELERATED
+                    result, "aria2c tải thất bại", ENGINE_ACCELERATED
                 )
             )
         started, reason = downloader.start(request)
         if not started:
             self.log_message.emit("WARN", f"{self._active_candidate.beat_id}: aria2c không start được ({reason}), fallback built-in downloader.")
-            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c start failed: {reason}; fallback built-in downloader.")
+            self._write_download_log("WARN", f"{self._active_candidate.beat_id}: aria2c không khởi động được: {reason}; chuyển sang built-in downloader.")
             return False
 
         cancel = getattr(download, "cancel", None)
@@ -826,7 +826,7 @@ class DownloadRunner(QObject):
             self._accelerated_downloader = downloader
         self.log_message.emit(
             "INFO",
-            f"{self._active_candidate.beat_id}: accelerated download | engine=aria2c | "
+            f"{self._active_candidate.beat_id}: tải tăng tốc | engine=aria2c | "
             f"conn={request.max_connections} | proxy={'on' if proxy_url else 'off'} | file={final_filename}",
         )
         self._notify_transfer_started()
@@ -838,8 +838,8 @@ class DownloadRunner(QObject):
         set_download_path(download, self.output_dir, final_filename)
         download.accept()
         beat = self._active_candidate.beat_id if self._active_candidate else "-"
-        self.log_message.emit("INFO", f"{beat}: download started -> {final_filename}")
-        self._write_download_log("INFO", f"{beat}: built-in download started -> {final_filename}")
+        self.log_message.emit("INFO", f"{beat}: bắt đầu tải -> {final_filename}")
+        self._write_download_log("INFO", f"{beat}: bắt đầu tải built-in -> {final_filename}")
 
         if self._release_browser_after_transfer_start and self._active_candidate:
             self._detached_builtin_downloads[self._active_candidate.candidate_id] = {

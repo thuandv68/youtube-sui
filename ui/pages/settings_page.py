@@ -265,10 +265,10 @@ class SettingsPage(QWidget):
         layout.setSpacing(8)
 
         items = (
-            ("Provider", "envato", "#38bdf8"),
+            ("Nguồn", "envato", "#38bdf8"),
             ("Proxy", "proxy", "#a78bfa"),
-            ("AI Scoring", "ai", "#f472b6"),
-            ("Download", "download", "#22c55e"),
+            ("Chấm điểm AI", "ai", "#f472b6"),
+            ("Tải về", "download", "#22c55e"),
         )
         for index, (text, icon_kind, color) in enumerate(items):
             button = SettingsNavButton(text, icon_kind, color)
@@ -281,7 +281,7 @@ class SettingsPage(QWidget):
         return sidebar
 
     def _build_envato_page(self) -> QWidget:
-        page, block_layout = self._create_page("Provider")
+        page, block_layout = self._create_page("Nguồn")
         block_layout.addWidget(self._create_section_label("Envato"))
 
         envato_grid = QGridLayout()
@@ -295,23 +295,23 @@ class SettingsPage(QWidget):
         self.top_results_spin = QSpinBox()
         self.top_results_spin.setRange(1, 50)
         self.top_results_spin.setMinimumWidth(120)
-        envato_grid.addWidget(QLabel("Top candidate/query"), 0, 0)
+        envato_grid.addWidget(QLabel("Số candidate/query"), 0, 0)
         envato_grid.addWidget(self.top_results_spin, 0, 1)
 
         self.zoom_combo = QComboBox()
         self.zoom_combo.addItems(list(ZOOM_OPTIONS.keys()))
         self.zoom_combo.setMinimumWidth(110)
-        envato_grid.addWidget(QLabel("Zoom"), 0, 2)
+        envato_grid.addWidget(QLabel("Thu phóng"), 0, 2)
         envato_grid.addWidget(self.zoom_combo, 0, 3)
 
         self.search_url_edit = QLineEdit()
         self.search_url_edit.setPlaceholderText("Paste URL search Envato đã chọn filter")
-        envato_grid.addWidget(QLabel("URL video template"), 1, 0)
+        envato_grid.addWidget(QLabel("URL mẫu video"), 1, 0)
         envato_grid.addWidget(self.search_url_edit, 1, 1, 1, 3)
 
         self.photo_search_url_edit = QLineEdit()
         self.photo_search_url_edit.setPlaceholderText("Paste URL search photo Envato đã chọn filter")
-        envato_grid.addWidget(QLabel("URL photo template"), 2, 0)
+        envato_grid.addWidget(QLabel("URL mẫu ảnh"), 2, 0)
         envato_grid.addWidget(self.photo_search_url_edit, 2, 1, 1, 3)
 
         block_layout.addLayout(envato_grid)
@@ -333,7 +333,7 @@ class SettingsPage(QWidget):
         provider_grid.addWidget(pexels_hint, 1, 1)
 
         self.pixabay_api_key_edit = QLineEdit()
-        self.pixabay_api_key_edit.setPlaceholderText("Pixabay API key")
+        self.pixabay_api_key_edit.setPlaceholderText("API key Pixabay")
         self.pixabay_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         provider_grid.addWidget(self._create_section_label("Pixabay"), 2, 0)
         provider_grid.addWidget(self.pixabay_api_key_edit, 2, 1)
@@ -368,14 +368,14 @@ class SettingsPage(QWidget):
         proxy_grid.addWidget(self.proxy_port_spin, 1, 3)
 
         self.proxy_username_edit = QLineEdit()
-        self.proxy_username_edit.setPlaceholderText("Username")
-        proxy_grid.addWidget(QLabel("Username"), 2, 0)
+        self.proxy_username_edit.setPlaceholderText("Tên đăng nhập")
+        proxy_grid.addWidget(QLabel("Tên đăng nhập"), 2, 0)
         proxy_grid.addWidget(self.proxy_username_edit, 2, 1)
 
         self.proxy_password_edit = QLineEdit()
-        self.proxy_password_edit.setPlaceholderText("Password")
+        self.proxy_password_edit.setPlaceholderText("Mật khẩu")
         self.proxy_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        proxy_grid.addWidget(QLabel("Password"), 2, 2)
+        proxy_grid.addWidget(QLabel("Mật khẩu"), 2, 2)
         proxy_grid.addWidget(self.proxy_password_edit, 2, 3)
 
         proxy_hint = QLabel("Proxy chỉ nên dùng IP cố định, tin cậy. Sau khi đổi proxy, nên restart app để áp dụng ổn định.")
@@ -383,7 +383,7 @@ class SettingsPage(QWidget):
         proxy_hint.setStyleSheet(MUTED_LABEL_STYLE)
         proxy_grid.addWidget(proxy_hint, 3, 1, 1, 3)
 
-        self.check_proxy_btn = QPushButton("Check Proxy")
+        self.check_proxy_btn = QPushButton("Kiểm tra proxy")
         self.check_proxy_btn.setObjectName("CheckProxyButton")
         self.check_proxy_btn.clicked.connect(self._check_proxy_status)
         self.proxy_status_label = QLabel("Chưa kiểm tra proxy.")
@@ -394,7 +394,7 @@ class SettingsPage(QWidget):
         return page
 
     def _build_ai_page(self) -> QWidget:
-        page, block_layout = self._create_page("AI Scoring")
+        page, block_layout = self._create_page("Chấm điểm AI")
 
         self.ai_scoring_check = self._create_large_checkbox("Bật AI scoring")
         block_layout.addWidget(self.ai_scoring_check)
@@ -411,7 +411,7 @@ class SettingsPage(QWidget):
         engine_grid.setColumnStretch(1, 2)
         engine_grid.setColumnStretch(2, 1)
 
-        engine_label = QLabel("AI Engine")
+        engine_label = QLabel("Engine AI")
         self.ai_engine_combo = QComboBox()
         self.ai_engine_combo.addItem("OpenAI API", AI_ENGINE_API)
         self.ai_engine_combo.addItem("Codex CLI", AI_ENGINE_CODEX_CLI)
@@ -475,7 +475,7 @@ class SettingsPage(QWidget):
         self.codex_model_combo = QComboBox()
         for label, value in CODEX_MODEL_OPTIONS:
             self.codex_model_combo.addItem(label, value)
-        self.codex_reasoning_label = QLabel("Reasoning")
+        self.codex_reasoning_label = QLabel("Mức suy luận")
         self.codex_reasoning_combo = QComboBox()
         for label, value in CODEX_REASONING_OPTIONS:
             self.codex_reasoning_combo.addItem(label, value)
@@ -498,7 +498,7 @@ class SettingsPage(QWidget):
         self.codex_login_status_label = QLabel("Chưa kiểm tra trạng thái.")
         self.codex_login_status_label.setStyleSheet(codex_auth_chip_style("neutral"))
         self.codex_login_status_label.setFixedHeight(26)
-        self.codex_auth_btn = QPushButton("Login")
+        self.codex_auth_btn = QPushButton("Đăng nhập")
         self.codex_auth_btn.setIconSize(QSize(15, 15))
         self.codex_auth_btn.clicked.connect(self._handle_codex_auth_button_clicked)
         row.addWidget(self.codex_login_status_label)
@@ -508,7 +508,7 @@ class SettingsPage(QWidget):
         return row
 
     def _build_download_page(self) -> QWidget:
-        page, block_layout = self._create_page("Download")
+        page, block_layout = self._create_page("Tải về")
         download_grid = QGridLayout()
         download_grid.setColumnStretch(0, 0)
         download_grid.setColumnStretch(1, 1)
@@ -572,9 +572,9 @@ class SettingsPage(QWidget):
         return block, block_layout
 
     def _build_button_row(self) -> QHBoxLayout:
-        reset_button = QPushButton("Cancel")
+        reset_button = QPushButton("Hủy")
         reset_button.clicked.connect(self.reset_requested.emit)
-        save_button = QPushButton("Save")
+        save_button = QPushButton("Lưu")
         save_button.setDefault(True)
         save_button.clicked.connect(self._request_save)
 
@@ -720,16 +720,16 @@ class SettingsPage(QWidget):
         self._codex_auth_state = state
         if state == "checking":
             self._set_codex_chip("● Đang kiểm tra ChatGPT...", "neutral")
-            self._set_codex_button("Checking", None, False)
+            self._set_codex_button("Đang kiểm tra", None, False)
         elif state == "login_running":
             self._set_codex_chip("● Đang mở trình duyệt đăng nhập...", "neutral")
-            self._set_codex_button("Logging in", self._codex_login_icon, False)
+            self._set_codex_button("Đang đăng nhập", self._codex_login_icon, False)
         elif state == "logout_running":
             self._set_codex_chip("● Đang đăng xuất...", "neutral")
-            self._set_codex_button("Logging out", self._codex_logout_icon, False)
+            self._set_codex_button("Đang đăng xuất", self._codex_logout_icon, False)
         elif state == "logged_in":
-            self._set_codex_chip("● Logged in to ChatGPT", "success")
-            self._set_codex_button("Logout", self._codex_logout_icon, True)
+            self._set_codex_chip("● Đã đăng nhập ChatGPT", "success")
+            self._set_codex_button("Đăng xuất", self._codex_logout_icon, True)
         elif state == "runtime_missing":
             self._set_codex_chip("✕ Không tìm thấy Codex CLI", "error")
             self._set_codex_button("Kiểm tra lại", None, True)
@@ -737,8 +737,8 @@ class SettingsPage(QWidget):
             self._set_codex_chip(f"✕ {detail or 'Lỗi kiểm tra Codex CLI'}", "error")
             self._set_codex_button("Kiểm tra lại", None, True)
         else:
-            self._set_codex_chip("✕ Not logged in to ChatGPT", "error")
-            self._set_codex_button("Login", self._codex_login_icon, True)
+            self._set_codex_chip("✕ Chưa đăng nhập ChatGPT", "error")
+            self._set_codex_button("Đăng nhập", self._codex_login_icon, True)
 
     def _set_codex_chip(self, text: str, kind: str) -> None:
         self.codex_login_status_label.setText(text)
@@ -835,7 +835,7 @@ class SettingsPage(QWidget):
         self._cancel_proxy_check()
         self._proxy_check_timed_out = False
         self.check_proxy_btn.setEnabled(False)
-        self.check_proxy_btn.setText("Checking...")
+        self.check_proxy_btn.setText("Đang kiểm tra...")
         self._set_proxy_status("Đang kiểm tra proxy...", "muted")
 
         proxy = QNetworkProxy()
@@ -890,7 +890,7 @@ class SettingsPage(QWidget):
         if self._proxy_check_manager is not None:
             self._proxy_check_manager.deleteLater()
             self._proxy_check_manager = None
-        self.check_proxy_btn.setText("Check Proxy")
+        self.check_proxy_btn.setText("Kiểm tra proxy")
         self.check_proxy_btn.setEnabled(self.proxy_socks5_check.isChecked())
         self._proxy_check_timed_out = False
 

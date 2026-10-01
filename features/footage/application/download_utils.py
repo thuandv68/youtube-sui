@@ -18,7 +18,7 @@ from infrastructure.downloads.accelerated_downloader import AcceleratedDownloadP
 
 ENVATO_BASE_URL = "https://app.envato.com"
 
-# Pixabay photo URLs can reject bursty parallel connections from one IP.
+# URL ảnh Pixabay có thể từ chối khi một IP mở dồn dập nhiều kết nối song song.
 SINGLE_CONNECTION_HOSTS = frozenset({"pixabay.com", "www.pixabay.com"})
 
 

@@ -1,4 +1,4 @@
-"""Update asset usage columns in the source CSV."""
+"""Cập nhật các cột sử dụng asset trong CSV nguồn."""
 
 from __future__ import annotations
 

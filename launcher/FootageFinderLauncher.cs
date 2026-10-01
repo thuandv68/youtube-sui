@@ -130,7 +130,7 @@ internal static class FootageFinderLauncher
             }
             catch
             {
-                // Ignore malformed PATH entries.
+                // Bỏ qua các mục PATH bị sai định dạng.
             }
         }
 

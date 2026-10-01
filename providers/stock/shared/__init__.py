@@ -1,1 +1,1 @@
-"""Code dung chung giua cac provider API."""
+"""Code dùng chung giữa các provider API."""

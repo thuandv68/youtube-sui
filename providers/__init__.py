@@ -1,1 +1,1 @@
-"""Provider nguon stock asset: Envato, Pexels, Pixabay."""
+"""Provider nguồn stock asset: Envato, Pexels, Pixabay."""

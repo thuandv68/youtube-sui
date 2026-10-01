@@ -1,7 +1,8 @@
-"""Cổng (port) giữa VideoRunner và cơ chế tạo video thật.
+"""Cổng (port) giữa VideoRunner và cơ chế tạo video.
 
-Runner chỉ biết mô hình start → poll → đọc theo đoạn → release; cơ chế cụ thể (đã gỡ YTS Bridge ngày
-2026-10-01, cơ chế mới đang nghiên cứu) được cắm vào từ composition root (ui/main_window.py).
+Runner chỉ biết mô hình start → poll → đọc theo đoạn → release; adapter cụ thể được cắm vào từ
+composition root (`ui/main_window.py`). GoogleFlowVideoBackend hiện là primary, MockVideoBackend
+dùng trong chế độ test, UnavailableBackend là fallback.
 
 Mọi callback kết quả có dạng (result, error): result là dict { ok, code, message, data } hoặc None,
 error là chuỗi lỗi kênh truyền (rỗng nếu gọi được). Các signal mà backend phải có:
@@ -41,7 +42,7 @@ class VideoBackend(Protocol):
     def release(self, job_id: str, callback: ResultCallback) -> None: ...  # noqa: E704
 
 
-UNAVAILABLE_MESSAGE = "Chưa có cơ chế tạo video (YTS Bridge đã gỡ, cơ chế mới đang nghiên cứu)."
+UNAVAILABLE_MESSAGE = "Chưa cấu hình backend tạo video."
 
 
 class UnavailableBackend(QObject):

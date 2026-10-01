@@ -61,16 +61,16 @@ PROVIDER_BADGE_STYLES = {
 
 ROW_STATUS_LABELS = {
     ROW_PENDING: "",
-    ROW_SEARCHING: "Searching...",
-    ROW_SCORING: "Scoring...",
-    ROW_FOUND: "Selected",
-    ROW_NO_RESULT: "No result",
-    ROW_ERROR: "Search error",
-    ROW_AI_ERROR: "AI Error",
-    ROW_SKIPPED: "Skipped",
-    ROW_ASSET_PREFILLED: "Ready",
-    ROW_ASSET_DOWNLOADED: "Downloaded",
-    ROW_ASSET_REUSED: "Reused",
+    ROW_SEARCHING: "Đang tìm...",
+    ROW_SCORING: "Đang chấm điểm...",
+    ROW_FOUND: "Đã chọn",
+    ROW_NO_RESULT: "Không có kết quả",
+    ROW_ERROR: "Lỗi tìm kiếm",
+    ROW_AI_ERROR: "Lỗi AI",
+    ROW_SKIPPED: "Bỏ qua",
+    ROW_ASSET_PREFILLED: "Sẵn sàng",
+    ROW_ASSET_DOWNLOADED: "Đã tải",
+    ROW_ASSET_REUSED: "Dùng lại",
 }
 
 ROW_STATUS_COLORS = {
@@ -89,11 +89,11 @@ ROW_STATUS_COLORS = {
 
 DOWNLOAD_STATUS_LABELS = {
     CANDIDATE_DOWNLOAD_PENDING: "",
-    CANDIDATE_DOWNLOADING: "Downloading...",
-    CANDIDATE_DOWNLOADED: "Downloaded",
-    CANDIDATE_DOWNLOAD_ERROR: "Download error",
-    CANDIDATE_DOWNLOAD_STOPPED: "Stopped",
-    CANDIDATE_REUSED: "Reused",
+    CANDIDATE_DOWNLOADING: "Đang tải...",
+    CANDIDATE_DOWNLOADED: "Đã tải",
+    CANDIDATE_DOWNLOAD_ERROR: "Lỗi tải",
+    CANDIDATE_DOWNLOAD_STOPPED: "Đã dừng",
+    CANDIDATE_REUSED: "Dùng lại",
 }
 
 DOWNLOAD_STATUS_COLORS = {
@@ -119,7 +119,7 @@ class QueueTableController:
     @staticmethod
     def _build_table() -> QTableWidget:
         table = QTableWidget(0, 5)
-        table.setHorizontalHeaderLabels(["#", "ASSET", "SRC", "VISUAL QUERY", "STATUS"])
+        table.setHorizontalHeaderLabels(["#", "ASSET", "NGUỒN", "TRUY VẤN HÌNH ẢNH", "TRẠNG THÁI"])
         table.verticalHeader().setVisible(False)
         table.setAlternatingRowColors(True)
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -132,7 +132,7 @@ class QueueTableController:
         table.setColumnWidth(0, 44)
         table.setColumnWidth(1, 68)
         table.setColumnWidth(2, 54)
-        table.setColumnWidth(4, 112)
+        table.setColumnWidth(4, 132)
         return table
 
     # --- Đổ dữ liệu / cập nhật ---

@@ -60,11 +60,11 @@ class AIUsageTracker:
             return ""
         if engine == AI_ENGINE_CODEX_CLI:
             return (
-                f"AI cost total: {self.request_count} request qua Codex CLI, "
+                f"Tổng chi phí AI: {self.request_count} request qua Codex CLI, "
                 f"tokens≈{self.total_input_tokens}, cost=trong gói ChatGPT."
             )
         return (
-            "AI cost total: "
+            "Tổng chi phí AI: "
             f"{self.request_count} request, "
             f"input={self.total_input_tokens}, "
             f"output={self.total_output_tokens}, "

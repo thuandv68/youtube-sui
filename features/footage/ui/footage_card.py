@@ -1,4 +1,4 @@
-"""Footage result card widget."""
+"""Widget card kết quả footage."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ FOOTER_HEIGHT = 34
 
 
 class SpinnerIndicator(QWidget):
-    """Small animated spinner for in-card download status."""
+    """Spinner động nhỏ hiển thị trạng thái tải ngay trong card."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -71,7 +71,7 @@ class SpinnerIndicator(QWidget):
 
 
 class FootageCard(QFrame):
-    """Compact 16:9 footage/image candidate card."""
+    """Card candidate footage/ảnh 16:9 dạng gọn."""
 
     retry_requested = Signal(object)
     selection_changed = Signal(object, bool)
@@ -110,13 +110,13 @@ class FootageCard(QFrame):
         thumb_stack.setContentsMargins(0, 0, 0, 0)
         thumb_stack.setSpacing(0)
 
-        self.thumb = QLabel("Loading thumbnail..." if self.candidate.thumbnail_url else "No thumbnail")
+        self.thumb = QLabel("Đang tải thumbnail..." if self.candidate.thumbnail_url else "Không có thumbnail")
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb.setFixedSize(self._card_width, self._thumb_height)
         self.thumb.setStyleSheet("background:#0d1625; color:#718096; border:0; font-weight:700; font-size:11px;")
         thumb_stack.addWidget(self.thumb, 0, 0)
 
-        self.photo_badge = QLabel("PHOTO")
+        self.photo_badge = QLabel("ẢNH")
         self.photo_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.photo_badge.setStyleSheet(
             "background:rgba(69,36,122,210); color:#e9d5ff; border-radius:7px; padding:2px 7px; font-size:10px; font-weight:800;"
@@ -147,11 +147,11 @@ class FootageCard(QFrame):
         self.spinner = SpinnerIndicator()
         footer.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.download_btn = self._make_icon_button("download.svg", "Download asset")
+        self.download_btn = self._make_icon_button("download.svg", "Tải asset")
         self.download_btn.clicked.connect(lambda: self.retry_requested.emit(self.candidate))
         footer.addWidget(self.download_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.reload_btn = self._make_icon_button("refresh.svg", "Tim lai candidate (sap co)")
+        self.reload_btn = self._make_icon_button("refresh.svg", "Tìm lại candidate (sắp có)")
         self.reload_btn.setEnabled(False)
         footer.addWidget(self.reload_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -266,7 +266,7 @@ class FootageCard(QFrame):
         if self._thumbnail_key() != old_thumbnail_key:
             self._thumbnail_pixmap = None
             self.thumb.setPixmap(QPixmap())
-            self.thumb.setText("Loading thumbnail..." if candidate.thumbnail_url else "No thumbnail")
+            self.thumb.setText("Đang tải thumbnail..." if candidate.thumbnail_url else "Không có thumbnail")
             self._thumbnail_load_started = False
             self.ensure_thumbnail_loaded()
         self._sync_download_icon()
@@ -313,15 +313,15 @@ class FootageCard(QFrame):
             return
         if status in {CANDIDATE_DOWNLOADED, CANDIDATE_REUSED}:
             self.download_btn.setIcon(QIcon(str(self._icon_path("check.svg"))))
-            self.download_btn.setToolTip("Da download")
+            self.download_btn.setToolTip("Đã tải")
             self.download_btn.setStyleSheet(self._button_style("#063b26", "#22c55e", "#bbf7d0"))
         elif status == CANDIDATE_DOWNLOAD_ERROR:
             self.download_btn.setIcon(QIcon(str(self._icon_path("alert-circle.svg"))))
-            self.download_btn.setToolTip("Download loi - bam de thu lai")
+            self.download_btn.setToolTip("Tải lỗi - bấm để thử lại")
             self.download_btn.setStyleSheet(self._button_style("#3f1114", "#ef4444", "#fecaca"))
         else:
             self.download_btn.setIcon(QIcon(str(self._icon_path("download.svg"))))
-            self.download_btn.setToolTip("Download asset")
+            self.download_btn.setToolTip("Tải asset")
             self.download_btn.setStyleSheet(self._button_style("#101c2e", "#334155", "#e5edff"))
 
     @staticmethod
@@ -349,7 +349,7 @@ class FootageCard(QFrame):
         return str(self.candidate.asset_id or self.candidate.beat_id or self.candidate.candidate_id or "NO_ASSET").strip()
 
     def _tooltip_text(self) -> str:
-        title = " ".join((self.candidate.title or "Untitled").split())
+        title = " ".join((self.candidate.title or "Không tiêu đề").split())
         return f"{self._asset_id_text()} - {title}"
 
     def _duration_text(self) -> str:
@@ -442,7 +442,7 @@ class FootageCard(QFrame):
             if self._thumbnail_url_queue:
                 self._load_next_thumbnail_url()
                 return
-            self.thumb.setText("Thumbnail load failed")
+            self.thumb.setText("Không tải được thumbnail")
             return
         self._thumbnail_pixmap = pixmap
         if self._thumbnail_load_started:

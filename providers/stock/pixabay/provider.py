@@ -1,4 +1,4 @@
-"""Pixabay provider for the search workflow."""
+"""Provider Pixabay cho workflow tìm kiếm."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def search_pixabay_assets(
     settings: AppSettings,
     target_count: int | None = None,
 ) -> list[StockCandidate]:
-    """Search Pixabay assets for one CSV row."""
+    """Tìm asset Pixabay cho một dòng CSV."""
 
     def fetch_page(query: str, per_page: int, page: int) -> dict:
         if row.item_type == "photos":

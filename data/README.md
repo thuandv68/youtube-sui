@@ -20,7 +20,7 @@ Xoá cả thư mục `data/` = reset app về trạng thái mới cài (mất lu
 
 ---
 
-# Asset Library Database
+# Database asset library
 
 File SQLite local: `data/asset_library.sqlite3`.
 

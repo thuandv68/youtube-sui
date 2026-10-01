@@ -48,7 +48,7 @@ def remember_csv_path(path: str | Path) -> None:
 
 def choose_csv_file(parent: QWidget, title: str = "Chọn file CSV") -> str:
     """Mở hộp chọn CSV tại thư mục lần trước; trả "" nếu người dùng hủy."""
-    path, _ = QFileDialog.getOpenFileName(parent, title, last_csv_dir(), "CSV Files (*.csv)")
+    path, _ = QFileDialog.getOpenFileName(parent, title, last_csv_dir(), "File CSV (*.csv)")
     if path:
         remember_csv_path(path)
     return path

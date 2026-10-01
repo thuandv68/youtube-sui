@@ -1,4 +1,4 @@
-"""Pexels provider for the search workflow."""
+"""Provider Pexels cho workflow tìm kiếm."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def search_pexels_assets(
     target_count: int | None = None,
     log: Callable[[str, str], None] | None = None,
 ) -> list[StockCandidate]:
-    """Search Pexels assets for one CSV row."""
+    """Tìm asset Pexels cho một dòng CSV."""
     # Dựng pool 1 lần cho cả lượt search để 3 trang dùng chung trạng thái hạn mức
     # (đổi key ở trang 1 thì trang 2, 3 dùng luôn key mới).
     key_pool = PexelsKeyPool.from_settings_value(settings.pexels_api_key)

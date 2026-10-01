@@ -14,7 +14,7 @@ Footage Finder AI là desktop app local dùng để:
 - Bỏ qua row có `item_type=veo3` hoặc `itemType=veo3`.
 - Chọn 1 card đại diện cho mỗi beat bằng AI scoring hoặc rule-based scoring.
 - Download từng card đã chọn, hoặc cho user tick card trong Result rồi download thủ công.
-- Ghi log runtime/download; log UI nằm trong panel `Logs` trượt bên phải.
+- Ghi log runtime/download; log UI nằm trong panel `Nhật ký` trượt bên phải.
 
 ## 2. CSV Đầu Vào
 
@@ -45,9 +45,9 @@ Settings được lưu local trong thư mục data của app.
 
 Nhóm Provider:
 
-- `Top candidate/query`: số candidate tạm cần gom cho mỗi row.
+- `Số candidate/query`: số candidate tạm cần gom cho mỗi row.
 - `Zoom`: tỷ lệ zoom của browser Envato.
-- `URL video template`: URL search video, app chỉ thay query param `term`; min/max media length lấy theo CSV.
+- `URL mẫu video`: URL search video, app chỉ thay query param `term`; min/max media length lấy theo CSV.
 - `URL photo template`: URL search ảnh, app chỉ thay query param `term`.
 - `Pexels API key`: key dùng cho Pexels API khi CSV yêu cầu `provider=pexels`.
 - `Pixabay API key`: key dùng cho Pixabay API khi CSV yêu cầu `provider=pixabay`.
@@ -57,9 +57,9 @@ Nhóm Proxy:
 - Bật/tắt proxy SOCKS5.
 - Host, port, username, password.
 - Có thể paste chuỗi `host:port:username:password` vào ô Host để tự tách.
-- Có nút kiểm tra proxy trong Settings và kiểm tra proxy/browser trong trang Login Envato.
+- Có nút kiểm tra proxy trong Settings và kiểm tra proxy/browser trong trang Đăng nhập Envato.
 
-Nhóm AI Scoring:
+Nhóm Chấm điểm AI:
 
 - Bật/tắt AI scoring.
 - API key OpenAI.
@@ -77,7 +77,7 @@ Module liên quan:
 - `app/settings_service.py`: load/save/normalize settings.
 - `ui/pages/settings_page.py`: trang Settings nhúng trong app shell.
 - `ui/widgets/settings_widgets.py`: widget tự vẽ dùng trong Settings.
-- `features/footage/ai/codex_auth_controller.py`: chạy `codex login/logout/status` cho trang AI Scoring.
+- `features/footage/ai/codex_auth_controller.py`: chạy `codex login/logout/status` cho trang Chấm điểm AI.
 - `infrastructure/proxy/proxy_service.py`: kiểm tra proxy.
 - `infrastructure/proxy/local_socks_bridge.py`: bridge local để browser/download dùng cùng proxy SOCKS5 có auth.
 
@@ -86,7 +86,7 @@ Module liên quan:
 Luồng search cho từng row:
 
 1. App lấy `visual_query` từ CSV.
-2. Dựa vào `item_type`/`itemType`, app chọn `URL video template` hoặc `URL photo template`.
+2. Dựa vào `item_type`/`itemType`, app chọn `URL mẫu video` hoặc `URL mẫu ảnh`.
 3. App thay query param `term` bằng `visual_query`.
 4. Nếu là `stock-video`, app ghi đè `filter.min_media_length` và `filter.max_media_length` theo CSV nếu có.
 5. Browser Envato load URL.
@@ -164,7 +164,7 @@ Result chỉ hiển thị card đã chọn cuối cùng cho từng row.
 
 Tính năng UI:
 
-- Checkbox `Select All`.
+- Checkbox `Chọn tất cả`.
 - Click từng card để chọn/bỏ chọn download thủ công.
 - Icon download trên từng card.
 - Card hiển thị thumbnail, duration nếu là video, icon ảnh nếu là photo, beat và title.
@@ -215,7 +215,7 @@ App không tạo file `_selected.txt`/`_downloaded.txt` riêng. Khi asset downlo
 
 Nếu bật lưu database, thông tin chi tiết hơn (title, description, thumbnail_path, duration, file_size_mb) nằm trong `asset_library.sqlite3`, tra theo `source_provider + source_url` — xem `data/README.md`.
 
-## 9. Logs
+## 9. Nhật ký
 
 App có hai nhóm log:
 
@@ -227,9 +227,9 @@ Module liên quan:
 - `app/run_logger.py`: ghi `data/logs/run/run_*.log`.
 - `infrastructure/downloads/download_logger.py`: ghi `data/logs/download/*.log`.
 
-Cả 2 loại log của cùng một lượt chạy nằm chung trong `data/logs/`. Trên UI, log không chiếm màn hình chính; người dùng mở/đóng bằng nút `Logs` ở Result.
+Cả 2 loại log của cùng một lượt chạy nằm chung trong `data/logs/`. Trên UI, log không chiếm màn hình chính; người dùng mở/đóng bằng nút `Nhật ký` ở Kết quả.
 
-## 10. Packaging
+## 10. Đóng gói
 
 Các file đóng gói local nằm ngoài git trong:
 

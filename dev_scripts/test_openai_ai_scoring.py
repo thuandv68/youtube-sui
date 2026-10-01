@@ -51,9 +51,9 @@ DEFAULT_PAYLOAD = {
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Test OpenAI AI scoring prompt.")
-    parser.add_argument("--input", help="Path to JSON test payload.")
-    parser.add_argument("--model", help="OpenAI model to test.")
+    parser = argparse.ArgumentParser(description="Test prompt chấm điểm AI của OpenAI.")
+    parser.add_argument("--input", help="Đường dẫn tới file JSON payload test.")
+    parser.add_argument("--model", help="Model OpenAI cần test.")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -69,20 +69,20 @@ def main() -> int:
 
     print(f"MODEL: {model}")
     print(f"VALID IDS: {', '.join(sorted(valid_ids))}")
-    print("CALLING OPENAI...")
+    print("ĐANG GỌI OPENAI...")
 
     client = OpenAIClient(api_key=api_key)
     result = client.create_text_response(model=model, messages=messages)
     selected_id = parse_selected_candidate_id(result.text, valid_ids)
     cost = estimate_openai_cost(model, result.usage)
 
-    print("\nOUTPUT TEXT")
+    print("\nTEXT ĐẦU RA")
     print(result.text)
-    print("\nPARSED SELECTED ID")
+    print("\nID ĐÃ CHỌN (SAU KHI PARSE)")
     print(selected_id)
-    print("\nUSAGE")
+    print("\nMỨC SỬ DỤNG")
     print(json.dumps(result.usage, ensure_ascii=False, indent=2))
-    print("\nESTIMATED COST")
+    print("\nCHI PHÍ ƯỚC TÍNH")
     print(format_cost_usd(cost.estimated_usd) if cost.known_price else "Chưa có bảng giá cho model này")
     return 0
 

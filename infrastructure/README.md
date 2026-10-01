@@ -1,4 +1,4 @@
-# Infrastructure
+# Hạ tầng (Infrastructure)
 
 Hạ tầng kỹ thuật có thể dùng bởi nhiều feature:
 

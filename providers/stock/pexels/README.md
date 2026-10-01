@@ -1,11 +1,11 @@
-# Pexels Provider
+# Provider Pexels
 
 Module này chứa logic tìm và tải asset từ Pexels API.
 
 ## Vai trò
 
 - Search ảnh/video theo `visual_query`.
-- Dùng `Top candidate/query` chung với provider khác.
+- Dùng `Số candidate/query` chung với provider khác.
 - Video: ưu tiên landscape, 1080p, lọc thêm `min_media_length` và `max_media_length` bằng dữ liệu API trả về.
 - Photo: ưu tiên landscape.
 - Map dữ liệu Pexels về candidate chung để AI/rule-based scoring chọn như các provider khác.

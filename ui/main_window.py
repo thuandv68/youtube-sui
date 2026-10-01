@@ -6,10 +6,11 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QEasingCurve, QObject, QPropertyAnimation, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -69,13 +70,14 @@ from infrastructure.browser.identity import apply_chrome_identity
 from providers.stock.envato.constants import ENVATO_HOME_URL
 from providers.stock.envato.login_check_script import CHECK_LOGIN_SCRIPT
 from infrastructure.proxy.proxy_service import proxy_signature, proxy_summary
+from providers.google_flow.extension_websocket_service import FlowExtensionWebSocketService
 from ui.pages.settings_page import SettingsPage
 from features.footage.ui.queue_table import QueueTableController
 from ui.theme import APP_STYLE_SHEET, SECTION_TITLE_STYLE
 from ui.widgets.csv_dialog import choose_csv_file
 from features.footage.ui.footage_card import FootageCard
 from features.generation.application.switchable_backend import SwitchableVideoBackend
-from features.generation.application.video_backend import UnavailableBackend
+from features.generation.application.google_flow_video_backend import GoogleFlowVideoBackend
 from features.generation.application.video_runner import VideoRunner
 from features.generation.testing.mock_backend import MockVideoBackend
 from features.generation.ui.video_page import VideoGenerationPage
@@ -83,6 +85,7 @@ from features.generation.application.muse_runner import MuseRunner
 from features.generation.ui.muse_page import MuseVideoPage
 from providers.muse import dom_scripts as muse_dom_scripts
 from providers.muse.muse_client import MUSE_HOME_URL, MuseClient
+from providers.google_flow.video_workflow import GoogleFlowVideoWorkflow
 
 
 LOGIN_NOT_CHECKED = "not_checked"
@@ -152,6 +155,16 @@ SEARCH_PROGRESS_DONE_STATUSES = {
 }
 
 
+class _ButtonPointerCursorFilter(QObject):
+    def eventFilter(self, watched, event) -> bool:
+        if isinstance(watched, QPushButton):
+            if event.type() == QEvent.Type.Enter and watched.isEnabled():
+                watched.setCursor(Qt.CursorShape.PointingHandCursor)
+            elif event.type() == QEvent.Type.Leave:
+                watched.unsetCursor()
+        return False
+
+
 class MainWindow(QMainWindow):
     """Cửa sổ chính: ưu tiên queue, browser Envato, result grid và log."""
 
@@ -210,11 +223,17 @@ class MainWindow(QMainWindow):
             google_flow_profile_dir(),
             profile_name="FootageFinderGoogleFlowProfile",
         )
-        # reCAPTCHA của Flow chấm browser có dấu vết QtWebEngine là "hoạt động bất thường".
+        # Google Flow đánh giá dấu vết trình duyệt do QtWebEngine tạo ra là "hoạt động bất thường".
         apply_chrome_identity(self.google_flow_browser.profile)
-        # VEO3: chưa có cơ chế tạo video (YTS Bridge đã gỡ 2026-10-01). Công tắc "Chế độ test" trên trang
-        # VEO3 đổi sang backend giả lập, không gọi Flow.
-        self.video_backend = SwitchableVideoBackend(UnavailableBackend(self), mock_factory=MockVideoBackend, parent=self)
+        self.google_flow_extension_ws = FlowExtensionWebSocketService(self)
+        self.google_flow_video_backend = GoogleFlowVideoBackend(
+            GoogleFlowVideoWorkflow(), self.google_flow_extension_ws, self
+        )
+        self.video_backend = SwitchableVideoBackend(
+            self.google_flow_video_backend,
+            mock_factory=MockVideoBackend,
+            parent=self,
+        )
         self.video_runner = VideoRunner(self.video_backend, self)
         self.video_backend.jobs_lost.connect(self.video_runner.on_backend_reset)
         # Muse: tab đăng nhập là browser nhúng; tạo video chạy trên trang ẩn cùng profile, điều khiển qua DOM.
@@ -234,6 +253,16 @@ class MainWindow(QMainWindow):
         self.google_flow_browser.load_finished.connect(self._maybe_check_google_flow_login_after_load)
 
         self._build_ui()
+        self.google_flow_extension_ws.listening_changed.connect(self._on_google_flow_ws_listening_changed)
+        self.google_flow_extension_ws.client_connection_changed.connect(self._on_google_flow_ws_client_changed)
+        self.google_flow_extension_ws.ping_finished.connect(self._on_google_flow_ws_ping_finished)
+        self.google_flow_extension_ws.start()
+        app = QApplication.instance()
+        if app is not None:
+            self._button_cursor_filter = _ButtonPointerCursorFilter(self)
+            app.installEventFilter(self._button_cursor_filter)
+            app.aboutToQuit.connect(self.google_flow_extension_ws.stop)
+            app.aboutToQuit.connect(self.google_flow_video_backend.shutdown)
         self._append_log("INFO", f"Proxy phiên hiện tại: {proxy_summary(self.settings)}.")
         self._set_login_state(LOGIN_NOT_CHECKED)
         self._set_google_flow_login_state(LOGIN_NOT_CHECKED)
@@ -431,7 +460,7 @@ class MainWindow(QMainWindow):
         envato_layout = QGridLayout(envato_wrap)
         envato_layout.setContentsMargins(0, 0, 0, 0)
         envato_layout.setSpacing(0)
-        self.envato_page_btn = self._sidebar_button("Login Envato", self._tabler_icon_path("login-2.svg"))
+        self.envato_page_btn = self._sidebar_button("Đăng nhập Envato", self._tabler_icon_path("login-2.svg"))
         self.envato_page_btn.clicked.connect(lambda checked=False: self._show_envato_page(checked, True))
         envato_layout.addWidget(self.envato_page_btn, 0, 0)
         self.envato_status_dot = QLabel()
@@ -445,7 +474,7 @@ class MainWindow(QMainWindow):
         google_flow_layout = QGridLayout(google_flow_wrap)
         google_flow_layout.setContentsMargins(0, 0, 0, 0)
         google_flow_layout.setSpacing(0)
-        self.google_flow_page_btn = self._sidebar_button("Login Google Flow", self._tabler_icon_path("brand-google.svg"))
+        self.google_flow_page_btn = self._sidebar_button("Đăng nhập Google Flow", self._tabler_icon_path("brand-google.svg"))
         self.google_flow_page_btn.clicked.connect(lambda checked=False: self._show_google_flow_page(checked, True))
         google_flow_layout.addWidget(self.google_flow_page_btn, 0, 0)
         self.google_flow_status_dot = QLabel()
@@ -568,7 +597,7 @@ class MainWindow(QMainWindow):
         self.csv_path_edit.setStyleSheet("background:#0b1220; border:1px solid #233047; border-radius:7px; color:#e5edf8; padding:7px 10px;")
         file_row.addWidget(self.csv_path_edit, 1)
 
-        choose_btn = QPushButton("Choose CSV")
+        choose_btn = QPushButton("Chọn CSV")
         choose_btn.setIcon(QIcon(str(self._tabler_icon_path("folder-open.svg"))))
         choose_btn.setIconSize(QSize(16, 16))
         choose_btn.setMinimumHeight(34)
@@ -609,11 +638,11 @@ class MainWindow(QMainWindow):
         """)
         layout.addWidget(self.queue.table, 1)
 
-        self.queue_summary_label = QLabel("0 request trong queue")
+        self.queue_summary_label = QLabel("0 yêu cầu trong hàng đợi")
         self.queue_summary_label.setVisible(False)
         layout.addWidget(self.queue_summary_label)
 
-        self.current_label = QLabel("Current: -")
+        self.current_label = QLabel("Đang xử lý: -")
         self.current_label.setVisible(False)
         layout.addWidget(self.current_label)
 
@@ -642,7 +671,7 @@ class MainWindow(QMainWindow):
 
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
-        self.start_btn = QPushButton("Start Search")
+        self.start_btn = QPushButton("Bắt đầu tìm")
         self.start_btn.setIcon(QIcon(str(self._tabler_icon_path("player-play.svg"))))
         self.start_btn.setIconSize(QSize(16, 16))
         self.start_btn.setObjectName("MonitorStartButton")
@@ -656,7 +685,7 @@ class MainWindow(QMainWindow):
         self.start_btn.clicked.connect(self._start_search)
         action_row.addWidget(self.start_btn, 1)
 
-        self.stop_btn = QPushButton("Stop")
+        self.stop_btn = QPushButton("Dừng")
         self.stop_btn.setIcon(QIcon(str(self._tabler_icon_path("square.svg"))))
         self.stop_btn.setIconSize(QSize(14, 14))
         self.stop_btn.setObjectName("MonitorStopButton")
@@ -691,11 +720,20 @@ class MainWindow(QMainWindow):
         header.setSpacing(8)
         header.addStretch(1)
 
-        open_btn = QPushButton("Open Google Flow")
+        self.google_flow_ws_status_dot = QLabel()
+        self.google_flow_ws_status_dot.setFixedSize(10, 10)
+        self._set_google_flow_ws_status(False)
+        header.addWidget(self.google_flow_ws_status_dot)
+
+        self.google_flow_ws_check_btn = QPushButton("Kiểm tra client")
+        self.google_flow_ws_check_btn.clicked.connect(self._check_google_flow_websocket)
+        header.addWidget(self.google_flow_ws_check_btn)
+
+        open_btn = QPushButton("Mở Google Flow")
         open_btn.clicked.connect(self._open_google_flow_home)
         header.addWidget(open_btn)
 
-        check_btn = QPushButton("Check Login")
+        check_btn = QPushButton("Kiểm tra đăng nhập")
         check_btn.clicked.connect(self._check_google_flow_login)
         header.addWidget(check_btn)
         layout.addLayout(header)
@@ -704,6 +742,45 @@ class MainWindow(QMainWindow):
         self.google_flow_browser_view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
         layout.addWidget(self.google_flow_browser_view, 1)
         return wrapper
+
+    def _set_google_flow_ws_status(self, connected: bool, tooltip: str = "") -> None:
+        color = "#22c55e" if connected else "#ef4444"
+        border = "#86efac" if connected else "#fca5a5"
+        self.google_flow_ws_status_dot.setStyleSheet(
+            f"background:{color}; border:1px solid {border}; border-radius:5px;"
+        )
+        self.google_flow_ws_status_dot.setToolTip(tooltip or (
+            "Extension Google Flow đã kết nối" if connected else "Extension Google Flow chưa kết nối"
+        ))
+
+    def _check_google_flow_websocket(self) -> None:
+        self.google_flow_ws_check_btn.setEnabled(False)
+        self.google_flow_ws_check_btn.setText("Đang kiểm tra...")
+        self.google_flow_extension_ws.ping()
+
+    def _on_google_flow_ws_ping_finished(self, connected: bool) -> None:
+        self._set_google_flow_ws_status(
+            connected,
+            "Ping thành công" if connected else "Không nhận được pong từ extension Google Flow",
+        )
+        self.google_flow_ws_check_btn.setText("Kiểm tra client")
+        self.google_flow_ws_check_btn.setEnabled(True)
+
+    def _on_google_flow_ws_client_changed(self, connected: bool) -> None:
+        self._set_google_flow_ws_status(
+            connected,
+            "Client WebSocket đã kết nối; chưa kiểm tra ping" if connected else "Chưa có client WebSocket nào kết nối",
+        )
+        self._append_log(
+            "SUCCESS" if connected else "WARN",
+            "WebSocket extension Google Flow đã kết nối." if connected else "WebSocket extension Google Flow đã mất kết nối.",
+        )
+
+    def _on_google_flow_ws_listening_changed(self, listening: bool, message: str) -> None:
+        if not listening:
+            self._set_google_flow_ws_status(False)
+            if message and message != "WebSocket server đã dừng":
+                self._append_log("WARN", f"WebSocket extension Google Flow: {message}")
 
     def _build_muse_login_page(self) -> QWidget:
         wrapper = QFrame()
@@ -863,20 +940,20 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel("Envato Login")
+        title = QLabel("Đăng nhập Envato")
         title.setStyleSheet(SECTION_TITLE_STYLE)
         header.addWidget(title)
         header.addStretch(1)
 
-        open_btn = QPushButton("Open Envato")
+        open_btn = QPushButton("Mở Envato")
         open_btn.clicked.connect(lambda: self.browser.load_url(ENVATO_HOME_URL))
         header.addWidget(open_btn)
 
-        check_btn = QPushButton("Check Login")
+        check_btn = QPushButton("Kiểm tra đăng nhập")
         check_btn.clicked.connect(self._check_envato_login)
         header.addWidget(check_btn)
 
-        proxy_btn = QPushButton("Check Proxy")
+        proxy_btn = QPushButton("Kiểm tra proxy")
         proxy_btn.setIcon(QIcon(str(globe_icon_path())))
         proxy_btn.setIconSize(QSize(16, 16))
         proxy_btn.clicked.connect(self._open_proxy_check_page)
@@ -903,15 +980,15 @@ class MainWindow(QMainWindow):
 
         grid_header = QHBoxLayout()
         grid_header.setSpacing(8)
-        grid_title = QLabel("Result")
+        grid_title = QLabel("Kết quả")
         grid_title.setStyleSheet(SECTION_TITLE_STYLE)
         grid_header.addWidget(grid_title)
-        self.grid_summary_label = QLabel("0 selected")
+        self.grid_summary_label = QLabel("Đã chọn 0")
         self.grid_summary_label.setStyleSheet("background:transparent; color:#9aa7bd;")
         grid_header.addWidget(self.grid_summary_label)
         grid_header.addStretch(1)
 
-        self.select_all_results_checkbox = QCheckBox("Select All")
+        self.select_all_results_checkbox = QCheckBox("Chọn tất cả")
         self.select_all_results_checkbox.setTristate(True)
         self.select_all_results_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
         self.select_all_results_checkbox.clicked.connect(self._on_select_all_results_clicked)
@@ -946,7 +1023,7 @@ class MainWindow(QMainWindow):
         )
         grid_header.addWidget(self.select_all_results_checkbox)
 
-        self.download_btn = QPushButton("Download")
+        self.download_btn = QPushButton("Tải về")
         self.download_btn.setIcon(QIcon(str(self._tabler_icon_path("download.svg"))))
         self.download_btn.setIconSize(QSize(15, 15))
         self.download_btn.setToolTip("Download các result đang chọn")
@@ -976,7 +1053,7 @@ class MainWindow(QMainWindow):
         )
         grid_header.addWidget(self.download_btn)
 
-        self.logs_btn = QPushButton("Logs")
+        self.logs_btn = QPushButton("Nhật ký")
         self.logs_btn.setIcon(QIcon(str(self._tabler_icon_path("notes.svg"))))
         self.logs_btn.setIconSize(QSize(15, 15))
         self.logs_btn.setCheckable(True)
@@ -1015,7 +1092,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         header = QHBoxLayout()
-        title = QLabel("Logs")
+        title = QLabel("Nhật ký")
         title.setStyleSheet(SECTION_TITLE_STYLE)
         header.addWidget(title)
         header.addStretch(1)
@@ -1103,8 +1180,8 @@ class MainWindow(QMainWindow):
             self.grid_scroll.setUpdatesEnabled(True)
             self._schedule_visible_thumbnail_load()
         if hasattr(self, "csv_status_chip"):
-            self.csv_status_chip.setText(f"{len(self.rows)} / {len(self.rows)} loaded")
-        self.queue_summary_label.setText(f"{len(self.rows)} request trong queue")
+            self.csv_status_chip.setText(f"Đã nạp {len(self.rows)} / {len(self.rows)}")
+        self.queue_summary_label.setText(f"{len(self.rows)} yêu cầu trong hàng đợi")
         self._refresh_start_enabled()
         self._append_log("INFO", f"Đã import CSV: {Path(path).name} ({len(self.rows)} rows).")
         if prefilled or downloaded:
@@ -1122,7 +1199,7 @@ class MainWindow(QMainWindow):
         if self.queue.row_status_text(row.status):
             self.queue.scroll_to_row(row.row_id)
         if row.status in {ROW_SEARCHING, ROW_SCORING}:
-            self.current_label.setText(f"Current: {row.beat_id} - {row.visual_query}")
+            self.current_label.setText(f"Đang xử lý: {row.beat_id} - {row.visual_query}")
         self._update_queue_done_label()
         if not self.downloader.running:
             self._sync_search_progress_from_rows()
@@ -1230,14 +1307,14 @@ class MainWindow(QMainWindow):
             )
         started = self.runner.reject_candidate_and_reselect(candidate, reason=reason)
         if started and self.settings.ai_scoring_enabled:
-            self.queue.set_status(candidate.source_row_id, "Scoring again...", Qt.GlobalColor.magenta)
+            self.queue.set_status(candidate.source_row_id, "Đang chấm điểm lại...", Qt.GlobalColor.magenta)
             self.queue.scroll_to_row(candidate.source_row_id)
         if not started and self.downloader.running:
             self.downloader.continue_after_size_reject_without_replacement()
 
     def _handle_candidate_rejected_by_duplicate_path(self, candidate: StockCandidate, path: str) -> None:
-        reason = f"path da duoc dung: {path}"
-        self._append_log("WARN", f"{candidate.beat_id}: loai candidate vi asset path da duoc dung boi beat khac ({path}).")
+        reason = f"path đã được dùng: {path}"
+        self._append_log("WARN", f"{candidate.beat_id}: loại candidate vì asset path đã được dùng bởi beat khác ({path}).")
         if not any(row.row_id == candidate.source_row_id for row in self.runner.rows):
             self.runner.set_reselection_context(
                 self.rows,
@@ -1248,7 +1325,7 @@ class MainWindow(QMainWindow):
             )
         started = self.runner.reject_candidate_and_reselect(candidate, reason=reason)
         if started and self.settings.ai_scoring_enabled:
-            self.queue.set_status(candidate.source_row_id, "Scoring again...", Qt.GlobalColor.magenta)
+            self.queue.set_status(candidate.source_row_id, "Đang chấm điểm lại...", Qt.GlobalColor.magenta)
             self.queue.scroll_to_row(candidate.source_row_id)
         if not started and self.downloader.running:
             self.downloader.continue_after_size_reject_without_replacement()
@@ -1319,7 +1396,7 @@ class MainWindow(QMainWindow):
         card = self.card_by_candidate_id.get(candidate.candidate_id)
         if card:
             card.set_retry_visible(True)
-        self.queue.set_status(candidate.source_row_id, "Download error", Qt.GlobalColor.red)
+        self.queue.set_status(candidate.source_row_id, "Lỗi tải", Qt.GlobalColor.red)
         self.queue.scroll_to_row(candidate.source_row_id)
         if not self.downloader.running:
             self._sync_search_progress_from_rows()
@@ -1375,7 +1452,7 @@ class MainWindow(QMainWindow):
         total = len(candidate_ids)
         selected = len(self.download_selected_candidate_ids)
         if hasattr(self, "grid_summary_label"):
-            self.grid_summary_label.setText(f"{selected} selected")
+            self.grid_summary_label.setText(f"Đã chọn {selected}")
         if not hasattr(self, "select_all_results_checkbox"):
             return
 
@@ -1420,7 +1497,7 @@ class MainWindow(QMainWindow):
             visual_query=row.visual_query,
             avoid=row.avoid,
             search_query=row.visual_query,
-            title=row.visual_query or row.asset_id or row.beat_id or "Pending footage",
+            title=row.visual_query or row.asset_id or row.beat_id or "Footage đang chờ",
             item_url="",
             item_type=row.item_type or "stock-video",
             provider=normalize_source_provider(row.provider) or DEFAULT_SOURCE_PROVIDER,
@@ -1528,7 +1605,7 @@ class MainWindow(QMainWindow):
             if existing_card and not self._is_placeholder_candidate(existing_card.candidate):
                 continue
             asset_path = Path(path_text)
-            title = asset_path.stem or row.beat_id or "Downloaded asset"
+            title = asset_path.stem or row.beat_id or "Asset đã tải"
             status = CANDIDATE_REUSED if row.status == ROW_ASSET_REUSED else CANDIDATE_DOWNLOADED
             candidate = StockCandidate(
                 candidate_id=f"csv_asset_{row.row_id}",
@@ -1622,13 +1699,13 @@ class MainWindow(QMainWindow):
 
     def _start_asset_library_import(self) -> None:
         if self.runner.running or self.downloader.running or self.downloader.has_active_transfers():
-            QMessageBox.information(self, "Tool dang ban", "Hay cho workflow hien tai ket thuc truoc khi import DB.")
+            QMessageBox.information(self, "Tool đang bận", "Hãy chờ workflow hiện tại kết thúc trước khi import DB.")
             return
         if self._asset_import_running():
-            QMessageBox.information(self, "Dang import", "Import DB dang chay.")
+            QMessageBox.information(self, "Đang import", "Import DB đang chạy.")
             return
         if self.login_state != LOGIN_LOGGED_IN:
-            QMessageBox.information(self, "Chua xac nhan Envato", "Hay kiem tra Envato login truoc khi import DB.")
+            QMessageBox.information(self, "Chưa xác nhận Envato", "Hãy kiểm tra đăng nhập Envato trước khi import DB.")
             return
 
         from dev_scripts.import_asset_library import (
@@ -1638,22 +1715,22 @@ class MainWindow(QMainWindow):
 
         channels_root = DEFAULT_CHANNELS_ROOT / "CFO Economics"
         if not channels_root.is_dir():
-            QMessageBox.warning(self, "Khong thay thu muc", f"Khong tim thay thu muc:\n{channels_root}")
+            QMessageBox.warning(self, "Không thấy thư mục", f"Không tìm thấy thư mục:\n{channels_root}")
             return
 
         confirm = QMessageBox.question(
             self,
-            "Import Asset DB",
+            "Import DB asset",
             (
-                "App se quet footage cu cua CFO Economics, mo tung link Envato trong Browser Envato, "
-                "luu thumbnail va cap nhat SQLite.\n\nBan muon bat dau?"
+                "App sẽ quét footage cũ của CFO Economics, mở từng link Envato trong browser Envato, "
+                "lưu thumbnail và cập nhật SQLite.\n\nBạn muốn bắt đầu?"
             ),
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
 
         log_path = self.run_logger.start_new_run()
-        self._append_log("INFO", f"Import DB log file: {log_path}")
+        self._append_log("INFO", f"File log Import DB: {log_path}")
         self.asset_importer = EmbeddedAssetLibraryImporter(
             self.browser,
             self._append_log,
@@ -1674,11 +1751,11 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(value)
         self.progress_percent_label.setText(f"{value}%")
         self.progress_label.setText(f"Import DB: {processed} / {total}")
-        self.current_label.setText("Current: import asset library")
+        self.current_label.setText("Đang xử lý: import thư viện asset")
 
     def _on_asset_library_import_finished(self) -> None:
         self.asset_importer = None
-        self.current_label.setText("Current: -")
+        self.current_label.setText("Đang xử lý: -")
         self._refresh_start_enabled()
 
     def _reset_rows_for_new_run(self) -> None:
@@ -1965,10 +2042,10 @@ class MainWindow(QMainWindow):
 
         if result.get("logged_in"):
             self._set_login_state(LOGIN_LOGGED_IN)
-            self._append_log("SUCCESS", "Envato session: Logged in.")
+            self._append_log("SUCCESS", "Phiên Envato: đã đăng nhập.")
         elif result.get("not_logged_in"):
             self._set_login_state(LOGIN_NOT_LOGGED_IN)
-            self._append_log("WARN", "Envato session: Not logged in.")
+            self._append_log("WARN", "Phiên Envato: chưa đăng nhập.")
         else:
             self._set_login_state(LOGIN_NOT_LOGGED_IN)
             debug = result.get("debug", {}) if isinstance(result.get("debug"), dict) else {}
@@ -1980,24 +2057,24 @@ class MainWindow(QMainWindow):
         if state == LOGIN_LOGGED_IN:
             dot_color = "#22c55e"
             if hasattr(self, "login_status_btn"):
-                self.login_status_btn.setText("✓ Envato Ready")
+                self.login_status_btn.setText("✓ Envato sẵn sàng")
                 self.login_status_btn.setStyleSheet(self._button_status_style("#14532d", "#4ade80"))
                 self.login_status_btn.setEnabled(True)
         elif state == LOGIN_NOT_LOGGED_IN:
             dot_color = "#ef4444"
             if hasattr(self, "login_status_btn"):
-                self.login_status_btn.setText("✕ Envato Login Required")
+                self.login_status_btn.setText("✕ Cần đăng nhập Envato")
                 self.login_status_btn.setStyleSheet(self._button_status_style("#5f1f1f", "#fca5a5"))
                 self.login_status_btn.setEnabled(True)
         elif state == LOGIN_CHECKING:
             dot_color = "#facc15"
             if hasattr(self, "login_status_btn"):
-                self.login_status_btn.setText("Checking Envato...")
+                self.login_status_btn.setText("Đang kiểm tra Envato...")
                 self.login_status_btn.setStyleSheet(self._button_status_style("#3b2a74", "#c4b5fd"))
                 self.login_status_btn.setEnabled(False)
         else:
             if hasattr(self, "login_status_btn"):
-                self.login_status_btn.setText("Check Envato")
+                self.login_status_btn.setText("Kiểm tra Envato")
                 self.login_status_btn.setStyleSheet(self._button_status_style("#1d2a3d", "#9aa7bd"))
                 self.login_status_btn.setEnabled(True)
         if hasattr(self, "envato_status_dot"):
@@ -2037,10 +2114,10 @@ class MainWindow(QMainWindow):
 
         if result.get("logged_in"):
             self._set_google_flow_login_state(LOGIN_LOGGED_IN)
-            self._append_log("SUCCESS", "Google Flow session: Logged in.")
+            self._append_log("SUCCESS", "Phiên Google Flow: đã đăng nhập.")
         elif result.get("not_logged_in"):
             self._set_google_flow_login_state(LOGIN_NOT_LOGGED_IN)
-            self._append_log("WARN", "Google Flow session: Not logged in.")
+            self._append_log("WARN", "Phiên Google Flow: chưa đăng nhập.")
         else:
             self._set_google_flow_login_state(LOGIN_NOT_LOGGED_IN)
             debug = result.get("debug", {}) if isinstance(result.get("debug"), dict) else {}
@@ -2052,24 +2129,24 @@ class MainWindow(QMainWindow):
         if state == LOGIN_LOGGED_IN:
             dot_color = "#22c55e"
             if hasattr(self, "google_flow_login_status_btn"):
-                self.google_flow_login_status_btn.setText("✓ Google Flow Ready")
+                self.google_flow_login_status_btn.setText("✓ Google Flow sẵn sàng")
                 self.google_flow_login_status_btn.setStyleSheet(self._button_status_style("#14532d", "#4ade80"))
                 self.google_flow_login_status_btn.setEnabled(True)
         elif state == LOGIN_NOT_LOGGED_IN:
             dot_color = "#ef4444"
             if hasattr(self, "google_flow_login_status_btn"):
-                self.google_flow_login_status_btn.setText("✕ Google Flow Login Required")
+                self.google_flow_login_status_btn.setText("✕ Cần đăng nhập Google Flow")
                 self.google_flow_login_status_btn.setStyleSheet(self._button_status_style("#5f1f1f", "#fca5a5"))
                 self.google_flow_login_status_btn.setEnabled(True)
         elif state == LOGIN_CHECKING:
             dot_color = "#facc15"
             if hasattr(self, "google_flow_login_status_btn"):
-                self.google_flow_login_status_btn.setText("Checking Google Flow...")
+                self.google_flow_login_status_btn.setText("Đang kiểm tra Google Flow...")
                 self.google_flow_login_status_btn.setStyleSheet(self._button_status_style("#3b2a74", "#c4b5fd"))
                 self.google_flow_login_status_btn.setEnabled(False)
         else:
             if hasattr(self, "google_flow_login_status_btn"):
-                self.google_flow_login_status_btn.setText("Check Google Flow")
+                self.google_flow_login_status_btn.setText("Kiểm tra Google Flow")
                 self.google_flow_login_status_btn.setStyleSheet(self._button_status_style("#1d2a3d", "#9aa7bd"))
                 self.google_flow_login_status_btn.setEnabled(True)
         if hasattr(self, "google_flow_status_dot"):
@@ -2077,7 +2154,7 @@ class MainWindow(QMainWindow):
     def _open_proxy_check_page(self) -> None:
         """Load trang kiểm tra IP vào browser nhúng để user tự xác nhận proxy."""
         self._show_envato_page(load_home=False)
-        self._append_log("INFO", "Đang mở trang Check Proxy để kiểm tra IP của browser.")
+        self._append_log("INFO", "Đang mở trang kiểm tra proxy để kiểm tra IP của browser.")
         self.browser.load_url(PROXY_CHECK_URL)
 
     def _apply_settings(self, settings: AppSettings, announce: bool = True) -> None:

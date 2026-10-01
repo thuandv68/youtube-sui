@@ -1,4 +1,4 @@
-"""Pixabay provider integration."""
+"""Tích hợp provider Pixabay."""
 
 from providers.stock.pixabay.candidate_mapper import map_pixabay_candidates
 from providers.stock.pixabay.client import search_pixabay_photos, search_pixabay_videos

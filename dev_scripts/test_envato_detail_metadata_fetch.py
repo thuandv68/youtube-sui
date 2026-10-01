@@ -200,7 +200,7 @@ class DetailMetadataFetchWindow(QWidget):
 
     def __init__(self, initial_value: str) -> None:
         super().__init__()
-        self.setWindowTitle("Envato Detail Metadata Fetch Test")
+        self.setWindowTitle("Test lấy metadata trang detail Envato")
         self.resize(1300, 860)
         self.latest_report: dict = {}
 
@@ -218,14 +218,14 @@ class DetailMetadataFetchWindow(QWidget):
         self.view.setZoomFactor(0.45)
 
         self.input_edit = QLineEdit(build_detail_url(initial_value))
-        self.open_btn = QPushButton("Open Detail")
-        self.fetch_btn = QPushButton("Fetch Metadata")
-        self.save_btn = QPushButton("Save Report")
+        self.open_btn = QPushButton("Mở trang detail")
+        self.fetch_btn = QPushButton("Lấy metadata")
+        self.save_btn = QPushButton("Lưu báo cáo")
         self.output = QTextEdit()
         self.output.setReadOnly(True)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("Detail URL / Item ID"))
+        top.addWidget(QLabel("URL detail / Item ID"))
         top.addWidget(self.input_edit, 1)
         top.addWidget(self.open_btn)
         top.addWidget(self.fetch_btn)
@@ -246,11 +246,11 @@ class DetailMetadataFetchWindow(QWidget):
     def open_detail(self) -> None:
         url = build_detail_url(self.input_edit.text())
         self.input_edit.setText(url)
-        self.output.append(f"\nOPEN: {url}")
+        self.output.append(f"\nMỞ: {url}")
         self.view.load(QUrl(url))
 
     def _on_load_finished(self, ok: bool) -> None:
-        self.output.append(f"LOAD FINISHED: ok={ok}, url={self.view.url().toString()}")
+        self.output.append(f"TẢI XONG: ok={ok}, url={self.view.url().toString()}")
         QTimer.singleShot(1800, self.fetch_metadata)
 
     def fetch_metadata(self) -> None:
@@ -261,7 +261,7 @@ class DetailMetadataFetchWindow(QWidget):
             self.output.append(f"\nURL hiện tại khác input, đang load lại detail trước khi parse: {url}")
             self.view.load(QUrl(url))
             return
-        self.output.append(f"\nPARSE LOADED DETAIL DOM: {url}")
+        self.output.append(f"\nPARSE DOM TRANG DETAIL ĐÃ TẢI: {url}")
         self.page.runJavaScript(PARSE_CURRENT_DETAIL_DOM_SCRIPT, self._handle_report)
 
     def _handle_report(self, raw: object) -> None:
@@ -297,7 +297,7 @@ class DetailMetadataFetchWindow(QWidget):
         }
         path = REPORT_DIR / f"envato_detail_metadata_{datetime.now():%Y%m%d_%H%M%S}.json"
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.output.append(f"\nSAVED: {path}")
+        self.output.append(f"\nĐÃ LƯU: {path}")
 
 
 def main() -> int:

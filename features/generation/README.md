@@ -1,13 +1,14 @@
-# Generation Feature
+# Feature Generation
 
 Feature sở hữu nghiệp vụ tạo media AI (video VEO3, video Muse, sau này là ảnh), độc lập với provider cụ thể.
 
 Trạng thái:
 
-- **Tạo video VEO3: chưa có cơ chế tạo video** (từ 2026-10-01). Cơ chế YTS Bridge đã gỡ, cơ chế mới đang nghiên cứu.
+- **Tạo video VEO3: đã nối backend Google Flow** (model Veo 3.1 Lite).
   - Trang "Tạo video VEO3" giữ nguyên phần khung `VideoRunner`: hàng đợi, nghỉ giữa video, ghi file/CSV, inflight/recovery, tự nghỉ khi bị từ chối.
-  - Runner gọi cơ chế tạo video qua cổng `VideoBackend` (`application/video_backend.py`). Hiện backend chính là `UnavailableBackend`, nên nút "Bắt đầu tạo" bị khóa.
+  - Runner gọi `GoogleFlowVideoBackend` qua cổng `VideoBackend` (`application/video_backend.py`). Backend lấy project từ status của extension, xin token qua WebSocket, gọi API, poll, tải file và trả chunk.
   - "Tùy chọn → Chế độ test" đổi sang backend giả lập (`testing/mock_backend.py`) để thử luồng phía app.
+  - Kiểm thử tích hợp hiện dùng transport giả; cần cấu hình API/session và extension để chạy thật.
 - **Tạo video Muse đã triển khai** (trang "Tạo video Muse", `application/muse_runner.py`, `ui/muse_page.py`, rule thuần ở `domain/muse.py`).
   - Đọc cùng các dòng `item_type=veo3`. Mỗi lần gửi 1 prompt; prompt nào chưa có "Tạo video 16:9" thì thêm tiền tố này vào đầu.
   - Chờ video trong câu trả lời, đọc blob rồi lưu `footage/<asset_id>.mp4` và ghi `provider=muse`.

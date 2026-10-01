@@ -4,7 +4,7 @@
 
 Ứng dụng desktop chạy local để tìm footage/photo theo CSV, chọn 1 kết quả phù hợp cho từng beat, hiển thị trong Result và download/lưu file theo beat.
 
-App có menu riêng cho Tìm footage, Tạo video VEO3, Tạo video Muse, Login Envato, Login Google Flow, Đăng nhập Muse, Cài đặt và Hướng dẫn. Browser Envato chỉ hiển thị ở trang Login Envato; khi tìm footage, giao diện chính chỉ còn queue, result card và panel log trượt bên phải.
+App có menu riêng cho Tìm footage, Tạo video VEO3, Tạo video Muse, Đăng nhập Envato, Đăng nhập Google Flow, Đăng nhập Muse, Cài đặt và Hướng dẫn. Browser Envato chỉ hiển thị ở trang Đăng nhập Envato; khi tìm footage, giao diện chính chỉ còn queue, result card và panel log trượt bên phải.
 
 ## Chức Năng Chính
 
@@ -38,14 +38,14 @@ asset_id,item_type,visual_query,min_media_length,max_media_length,avoid,provider
 
 Nhóm `Provider`:
 
-- `Top candidate/query`: số candidate cần gom cho mỗi row.
+- `Số candidate/query`: số candidate cần gom cho mỗi row.
 - `Zoom`: tỷ lệ zoom browser Envato.
-- `URL video template`: URL search video đã chọn filter.
+- `URL mẫu video`: URL search video đã chọn filter.
 - `URL photo template`: URL search ảnh đã chọn filter.
 - `Pexels API key`: dùng khi CSV có `provider=pexels`. Nhập **mỗi dòng 1 key** — app theo dõi cả
   hạn mức giờ (200/giờ) lẫn hạn mức tháng của từng key và tự chuyển sang key kế tiếp khi sắp hết.
 - `Pixabay API key`: dùng khi CSV có `provider=pixabay`.
-- `AI Scoring`: API key, model, retry; tùy chọn chấm thumbnail sẽ gửi ảnh cho OpenAI API và có thể tốn thêm chi phí khoảng gấp 5 lần.
+- `Chấm điểm AI`: API key, model, retry; tùy chọn chấm thumbnail sẽ gửi ảnh cho OpenAI API và có thể tốn thêm chi phí khoảng gấp 5 lần.
 - `Proxy SOCKS5`: host, port, username, password; có thể paste dạng `host:port:username:password`.
 - `Download`: bật/tắt tự động download, giới hạn dung lượng video, và tùy chọn lưu/reuse asset qua database.
 

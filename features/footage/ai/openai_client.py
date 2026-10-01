@@ -81,7 +81,7 @@ class OpenAIClient:
         except urllib.error.URLError as exc:
             raise OpenAIClientError(f"Không kết nối được OpenAI API: {exc.reason}") from exc
         except TimeoutError as exc:
-            raise OpenAIClientError("OpenAI API timeout.") from exc
+            raise OpenAIClientError("OpenAI API quá thời gian chờ.") from exc
 
         try:
             raw = json.loads(raw_body)

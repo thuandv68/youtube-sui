@@ -54,7 +54,7 @@ class _MusePage(QWebEnginePage):
 
     def javaScriptConsoleMessage(self, level, message, line_number, source_id) -> None:  # noqa: N802
         if level == QWebEnginePage.JavaScriptConsoleMessageLevel.ErrorMessageLevel:
-            self._on_console(f"console error: {message} ({str(source_id)[:120]}:{line_number})")
+            self._on_console(f"lỗi console: {message} ({str(source_id)[:120]}:{line_number})")
 
 
 class MuseClient(QObject):
@@ -76,7 +76,7 @@ class MuseClient(QObject):
         self.view.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.view.setPage(self.page)
         self.view.resize(1280, 800)
-        self.page.loadFinished.connect(lambda ok: self.diag.emit(f"load finished ok={ok} url={self.page.url().toString()}"))
+        self.page.loadFinished.connect(lambda ok: self.diag.emit(f"tải trang xong ok={ok} url={self.page.url().toString()}"))
         self.page.renderProcessTerminated.connect(self._on_render_terminated)
         self.state = MUSE_IDLE
         self.message = ""
@@ -209,7 +209,7 @@ class MuseClient(QObject):
         self.state_changed.emit(state, message)
 
     def _on_render_terminated(self, status, code) -> None:
-        self.diag.emit(f"render process terminated status={status} code={code}")
+        self.diag.emit(f"render process bị dừng status={status} code={code}")
         self._set_state(MUSE_ERROR, "Trang Muse bị crash")
 
     # ---------- gửi tin ----------

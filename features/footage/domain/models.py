@@ -16,8 +16,8 @@ ROW_NO_RESULT = "no_result"
 ROW_ERROR = "error"
 ROW_AI_ERROR = "ai_error"
 ROW_SKIPPED = "skipped"
-# Row da co san asset trong CSV -> bo qua search. Tach 2 trang thai de phan biet
-# asset co san tu truoc voi asset do chinh tool tai ve o lan chay truoc.
+# Row đã có sẵn asset trong CSV -> bỏ qua search. Tách 2 trạng thái để phân biệt
+# asset có sẵn từ trước với asset do chính tool tải về ở lần chạy trước.
 ROW_ASSET_PREFILLED = "asset_prefilled"
 ROW_ASSET_DOWNLOADED = "asset_downloaded"
 ROW_ASSET_REUSED = "asset_reused"

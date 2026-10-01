@@ -1,1 +1,1 @@
-"""Storage services used by the app workflow."""
+"""Các service lưu trữ dùng trong workflow của app."""

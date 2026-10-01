@@ -101,7 +101,7 @@ def chevron_down_icon_path() -> Path:
 
 
 def globe_icon_path() -> Path:
-    """Icon nút Check Proxy."""
+    """Icon nút Kiểm tra proxy."""
     return assets_dir() / "icons" / "globe.svg"
 
 

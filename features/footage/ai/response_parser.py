@@ -1,4 +1,4 @@
-"""Parser response AI scoring."""
+"""Parse response chấm điểm AI."""
 
 from __future__ import annotations
 

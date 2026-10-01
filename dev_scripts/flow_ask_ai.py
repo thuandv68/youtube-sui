@@ -1,7 +1,7 @@
 """Hỏi AI "Trình tạo công cụ" của Google Flow bằng profile đăng nhập của app.
 
 Chỉ phục vụ nghiên cứu, không import vào workflow chính. Dùng profile Google Flow của app
-(tài khoản đăng nhập ở tab "Login Google Flow") thay vì Chrome.
+(tài khoản đăng nhập ở tab "Đăng nhập Google Flow") thay vì Chrome.
 
 Cách chạy (đóng app youtube-suite trước vì dùng chung profile):
     python dev_scripts/flow_ask_ai.py --url <URL tool hoặc trang Flow> --inspect

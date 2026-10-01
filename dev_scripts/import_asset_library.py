@@ -1,16 +1,16 @@
-"""Temporary importer for the local asset library database.
+"""Script import tạm thời cho database asset library local.
 
-This script is intentionally isolated from the app workflow. It scans old
-video folders, reads ``*_downloaded.txt`` manifests, opens each Envato detail
-URL with the same browser profile used by the app, extracts detail metadata,
-saves a thumbnail next to the footage folder, and upserts rows into SQLite.
+Script này cố ý tách biệt khỏi workflow của app. Nó quét các thư mục video cũ,
+đọc manifest ``*_downloaded.txt``, mở từng URL detail Envato bằng cùng browser
+profile mà app dùng, trích metadata trang detail, lưu thumbnail cạnh thư mục
+footage và upsert các dòng vào SQLite.
 
-Usage:
+Cách dùng:
     python dev_scripts/import_asset_library.py --channels-root "D:\\YOUTUBE AI\\CHANNEL"
     python dev_scripts/import_asset_library.py --channels-root "D:\\YOUTUBE AI\\CHANNEL" --apply
     python dev_scripts/import_asset_library.py --channels-root "D:\\YOUTUBE AI\\CHANNEL" --apply --limit 20
 
-Default mode is dry-run. Add --apply to write database rows and thumbnails.
+Mặc định chạy dry-run. Thêm --apply để ghi dòng vào database và lưu thumbnail.
 """
 
 from __future__ import annotations
@@ -510,7 +510,7 @@ class EmbeddedAssetLibraryImporter(QObject):
             self._log(
                 "WARN",
                 (
-                    f"Import DB skip: no_url={self.stats.skipped_no_url}, "
+                    f"Import DB bỏ qua: no_url={self.stats.skipped_no_url}, "
                     f"no_file={self.stats.skipped_no_file}, non_envato={self.stats.skipped_not_envato}."
                 ),
             )
@@ -536,7 +536,7 @@ class EmbeddedAssetLibraryImporter(QObject):
         if not self.running:
             return
         self._stopping = True
-        self._log("WARN", "Import DB: dang dung.")
+        self._log("WARN", "Import DB: đang dừng.")
         self._abort_current_async_work()
         self._finish(cancelled=True)
 
@@ -562,8 +562,8 @@ class EmbeddedAssetLibraryImporter(QObject):
         self.current_job = job
 
         if self.db and self.db.source_url_exists(job.source_provider, job.source_url) and not self.refresh:
-            self._record(job, "skipped_existing", "source_url already exists")
-            self._log("INFO", f"Import DB skip existing {job.beat_id}: {job.asset_file.name}")
+            self._record(job, "skipped_existing", "source_url đã tồn tại")
+            self._log("INFO", f"Import DB bỏ qua (đã có) {job.beat_id}: {job.asset_file.name}")
             QTimer.singleShot(0, self._next_job)
             return
 
@@ -590,7 +590,7 @@ class EmbeddedAssetLibraryImporter(QObject):
             return
         self._page_waiting = False
         if not ok:
-            self._fail_current("detail page load failed")
+            self._fail_current("không tải được trang detail")
             QTimer.singleShot(0, self._next_job)
             return
         token = self._job_token
@@ -622,7 +622,7 @@ class EmbeddedAssetLibraryImporter(QObject):
         job = self.current_job
         metadata = parse_detail_metadata(raw_result)
         if not metadata.title:
-            self._fail_current("cannot extract detail title")
+            self._fail_current("không trích được tiêu đề trang detail")
             QTimer.singleShot(0, self._next_job)
             return
         if metadata.thumbnail_url:
@@ -637,7 +637,7 @@ class EmbeddedAssetLibraryImporter(QObject):
             return
         self._metadata_waiting = False
         self._abort_current_async_work()
-        self._fail_current("metadata extract timeout")
+        self._fail_current("quá thời gian trích metadata")
         QTimer.singleShot(0, self._next_job)
 
     def _download_thumbnail(self, token: int, job: ImportJob, metadata: DetailMetadata) -> None:
@@ -701,7 +701,7 @@ class EmbeddedAssetLibraryImporter(QObject):
         if not self._is_active_job(token):
             return
         if self.db is None:
-            self._fail_current("database is not open")
+            self._fail_current("database chưa mở")
             QTimer.singleShot(0, self._next_job)
             return
         try:
@@ -725,7 +725,7 @@ class EmbeddedAssetLibraryImporter(QObject):
         if not self._is_active_job(token):
             return
         self._abort_current_async_work()
-        self._fail_current("item timeout")
+        self._fail_current("quá thời gian xử lý item")
         QTimer.singleShot(0, self._next_job)
 
     def _abort_current_async_work(self) -> None:
@@ -772,7 +772,7 @@ class EmbeddedAssetLibraryImporter(QObject):
                 f"elapsed={elapsed:.1f}s."
             ),
         )
-        self._log("INFO", f"Import DB report: {report_path}")
+        self._log("INFO", f"Báo cáo Import DB: {report_path}")
         self.progress_changed.emit(min(self.current_index + 1, len(self.jobs)), len(self.jobs))
         self.finished.emit()
 
@@ -807,13 +807,13 @@ class ImportWindow(QWidget):
         self._page_waiting = False
         self._page_token = 0
 
-        self.setWindowTitle("Asset Library Import")
+        self.setWindowTitle("Import thư viện asset")
         icon = app_icon_path()
         if icon.is_file():
             self.setWindowIcon(QIcon(str(icon)))
         self.resize(1120, 760)
 
-        self.status_label = QLabel("Ready")
+        self.status_label = QLabel("Sẵn sàng")
         self.progress = QProgressBar()
         self.progress.setRange(0, max(1, len(self.jobs)))
         self.log_view = QTextEdit()
@@ -854,14 +854,14 @@ class ImportWindow(QWidget):
 
         if self.db.source_url_exists(job.source_provider, job.source_url) and not self.args.refresh:
             self.stats.updated += 0
-            self._record(job, "skipped_existing", "source_url already exists")
-            self._log(f"SKIP existing: {job.beat_id} | {job.source_url}")
+            self._record(job, "skipped_existing", "source_url đã tồn tại")
+            self._log(f"BỎ QUA (đã có): {job.beat_id} | {job.source_url}")
             QTimer.singleShot(0, self._next_job)
             return
 
-        self._log(f"OPEN {job.beat_id}: {job.source_url}")
+        self._log(f"MỞ {job.beat_id}: {job.source_url}")
         if is_same_source_url(self.browser.current_url(), job.source_url):
-            self._log(f"INFO browser already on {job.beat_id}; extracting current DOM")
+            self._log(f"INFO browser đang ở sẵn {job.beat_id}; đọc DOM hiện tại")
             QTimer.singleShot(int(self.args.page_wait_ms), self._extract_metadata)
             return
         self._page_token += 1
@@ -875,8 +875,8 @@ class ImportWindow(QWidget):
         self._page_waiting = False
         if not ok:
             self.stats.failed += 1
-            self._record(self.current_job, "failed", "detail page load failed")
-            self._log(f"FAIL load: {self.current_job.beat_id}")
+            self._record(self.current_job, "failed", "không tải được trang detail")
+            self._log(f"LỖI tải trang: {self.current_job.beat_id}")
             QTimer.singleShot(0, self._next_job)
             return
         QTimer.singleShot(int(self.args.page_wait_ms), self._extract_metadata)
@@ -887,7 +887,7 @@ class ImportWindow(QWidget):
         if token != self._page_token or not self._page_waiting:
             return
         self._page_waiting = False
-        self._log(f"WARN page load timeout: {self.current_job.beat_id}; extracting current DOM")
+        self._log(f"WARN quá thời gian tải trang: {self.current_job.beat_id}; đọc DOM hiện tại")
         self._extract_metadata()
 
     def _extract_metadata(self) -> None:
@@ -901,15 +901,15 @@ class ImportWindow(QWidget):
         metadata = parse_detail_metadata(raw_result)
         if not metadata.title:
             self.stats.failed += 1
-            self._record(job, "failed", "cannot extract detail title")
-            self._log(f"FAIL metadata: {job.beat_id} | no title")
+            self._record(job, "failed", "không trích được tiêu đề trang detail")
+            self._log(f"LỖI metadata: {job.beat_id} | không có tiêu đề")
             QTimer.singleShot(0, self._next_job)
             return
 
         if metadata.thumbnail_url:
             self._download_thumbnail(job, metadata)
         else:
-            self._log(f"WARN thumbnail URL not found: {job.beat_id}")
+            self._log(f"WARN không tìm thấy URL thumbnail: {job.beat_id}")
             self._save_import(job, metadata, None)
 
     def _download_thumbnail(self, job: ImportJob, metadata: DetailMetadata) -> None:
@@ -921,8 +921,8 @@ class ImportWindow(QWidget):
             b"(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
         )
         request.setRawHeader(b"Accept", b"image/avif,image/webp,image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5")
-        # QWebEngineProfile cannot fetch arbitrary bytes, so use Qt's default
-        # network stack through a small local manager. It inherits the app proxy.
+        # QWebEngineProfile không tải được bytes tùy ý, nên dùng network stack mặc định
+        # của Qt qua một manager local nhỏ. Manager này kế thừa proxy của app.
         manager = QNetworkAccessManager(self)
         reply_obj = manager.get(request)
         QTimer.singleShot(20000, lambda reply_obj=reply_obj: abort_reply_if_pending(reply_obj))
@@ -950,9 +950,9 @@ class ImportWindow(QWidget):
                 if thumb_path:
                     self._log(f"THUMB {job.beat_id}: {as_posix_relative(thumb_path, job.channel_root)}")
                 else:
-                    self._log(f"WARN thumb bytes could not be saved: {job.beat_id} | type={content_type}")
+                    self._log(f"WARN không lưu được thumbnail: {job.beat_id} | type={content_type}")
             else:
-                self._log(f"WARN thumb failed: {job.beat_id} | {reply_obj.errorString()}")
+                self._log(f"WARN tải thumbnail lỗi: {job.beat_id} | {reply_obj.errorString()}")
         finally:
             reply_obj.deleteLater()
 
@@ -966,7 +966,7 @@ class ImportWindow(QWidget):
         except Exception as exc:
             self.stats.failed += 1
             self._record(job, "failed", str(exc))
-            self._log(f"FAIL db: {job.beat_id} | {exc}")
+            self._log(f"LỖI db: {job.beat_id} | {exc}")
         else:
             if action == "imported":
                 self.stats.imported += 1
@@ -982,11 +982,11 @@ class ImportWindow(QWidget):
         elapsed = time.monotonic() - self.started_at
         report_path = write_report(self.report_rows)
         self._log(
-            f"DONE imported={self.stats.imported}, updated={self.stats.updated}, "
+            f"XONG imported={self.stats.imported}, updated={self.stats.updated}, "
             f"failed={self.stats.failed}, elapsed={elapsed:.1f}s"
         )
-        self._log(f"Report: {report_path}")
-        self.status_label.setText("Done")
+        self._log(f"Báo cáo: {report_path}")
+        self.status_label.setText("Xong")
         self.db.close()
 
     def _record(self, job: ImportJob, status: str, note: str) -> None:
@@ -1337,27 +1337,27 @@ def write_report(rows: list[dict[str, str]]) -> Path:
 
 
 def print_scan_summary(stats: ImportStats, jobs: list[ImportJob]) -> None:
-    print(f"Footage dirs: {stats.footage_dirs}")
-    print(f"Manifest files: {stats.manifest_files}")
-    print(f"Manifest entries: {stats.manifest_entries}")
-    print(f"Matched jobs: {stats.matched_jobs}")
-    print(f"Skipped no URL: {stats.skipped_no_url}")
-    print(f"Skipped no local file: {stats.skipped_no_file}")
-    print(f"Skipped non-Envato: {stats.skipped_not_envato}")
+    print(f"Thư mục footage: {stats.footage_dirs}")
+    print(f"File manifest: {stats.manifest_files}")
+    print(f"Dòng manifest: {stats.manifest_entries}")
+    print(f"Job khớp: {stats.matched_jobs}")
+    print(f"Bỏ qua do không có URL: {stats.skipped_no_url}")
+    print(f"Bỏ qua do không có file local: {stats.skipped_no_file}")
+    print(f"Bỏ qua do không phải Envato: {stats.skipped_not_envato}")
     if jobs:
-        print("Samples:")
+        print("Ví dụ:")
         for job in jobs[:5]:
             print(f"  {job.channel_name}/{job.video_code}/{job.asset_file.name} -> {job.source_url}")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Import old downloaded assets into the SQLite asset library.")
-    parser.add_argument("--channels-root", default=str(DEFAULT_CHANNELS_ROOT), help="Root folder that contains channel folders.")
-    parser.add_argument("--apply", action="store_true", help="Write DB rows and thumbnail files. Without this, only scan.")
-    parser.add_argument("--limit", type=int, default=0, help="Optional max number of matched assets to process.")
-    parser.add_argument("--refresh", action="store_true", help="Refresh rows whose source_url already exists.")
-    parser.add_argument("--page-wait-ms", type=int, default=2500, help="Extra wait after each detail page load.")
-    parser.add_argument("--delay-ms", type=int, default=500, help="Delay between imported jobs.")
+    parser = argparse.ArgumentParser(description="Import các asset đã tải trước đây vào asset library SQLite.")
+    parser.add_argument("--channels-root", default=str(DEFAULT_CHANNELS_ROOT), help="Thư mục gốc chứa các thư mục kênh.")
+    parser.add_argument("--apply", action="store_true", help="Ghi dòng vào DB và lưu file thumbnail. Không có cờ này thì chỉ quét.")
+    parser.add_argument("--limit", type=int, default=0, help="Số asset khớp tối đa cần xử lý (tùy chọn).")
+    parser.add_argument("--refresh", action="store_true", help="Làm mới các dòng có source_url đã tồn tại.")
+    parser.add_argument("--page-wait-ms", type=int, default=2500, help="Thời gian chờ thêm sau mỗi lần tải trang detail.")
+    parser.add_argument("--delay-ms", type=int, default=500, help="Khoảng nghỉ giữa các job import.")
     return parser
 
 
@@ -1365,16 +1365,16 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     channels_root = Path(args.channels_root)
     if not channels_root.is_dir():
-        print(f"Channels root does not exist: {channels_root}")
+        print(f"Thư mục kênh gốc không tồn tại: {channels_root}")
         return 2
 
     jobs, stats = scan_import_jobs(channels_root, args.limit)
     print_scan_summary(stats, jobs)
     if not args.apply:
-        print("Dry-run only. Add --apply to open Envato detail pages and write the database.")
+        print("Chỉ chạy dry-run. Thêm --apply để mở trang detail Envato và ghi database.")
         return 0
     if not jobs:
-        print("No matched jobs to import.")
+        print("Không có job khớp để import.")
         return 0
 
     settings = load_settings()
