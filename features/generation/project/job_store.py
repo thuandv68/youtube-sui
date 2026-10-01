@@ -12,10 +12,6 @@ from pathlib import Path
 from app.paths import recovery_dir, user_data_dir
 from features.generation.domain.models import GenerationFeatures, VideoSettings
 
-DEFAULT_TOOL_URL = (
-    "https://flow.google.com/project/1b70a44b-663c-4907-b39e-041384f247b0"
-    "/tool/4792e94d-7973-4550-a9ef-e70b2166f054?mode=VIEW"
-)
 QUEUE_FILE_VERSION = 1
 # Khóa không được làm mới quá lâu → coi như phiên giữ khóa đã chết (crash, tắt máy).
 LOCK_STALE_SEC = 90
@@ -33,20 +29,19 @@ def _read_settings_file() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def load_generation_settings() -> tuple[VideoSettings, str]:
-    """Trả (cấu hình video, URL tool YTS Bridge)."""
+def load_generation_settings() -> VideoSettings:
     data = _read_settings_file()
     video = data.get("video") if isinstance(data.get("video"), dict) else {}
-    settings = VideoSettings(
+    return VideoSettings(
         **{key: video[key] for key in VideoSettings.__dataclass_fields__ if key in video}
     ).normalized()
-    tool_url = str(data.get("tool_url") or "").strip() or DEFAULT_TOOL_URL
-    return settings, tool_url
 
 
-def save_generation_settings(settings: VideoSettings, tool_url: str) -> None:
+def save_generation_settings(settings: VideoSettings) -> None:
     payload = _read_settings_file()
-    payload.update(video=asdict(settings.normalized()), tool_url=tool_url.strip() or DEFAULT_TOOL_URL)
+    # Khóa `tool_url` (URL tool YTS Bridge, đã gỡ 2026-10-01) không còn dùng.
+    payload.pop("tool_url", None)
+    payload["video"] = asdict(settings.normalized())
     _write_json_atomic(settings_path(), payload)
 
 
@@ -64,14 +59,14 @@ def _csv_key(csv_path: str | Path) -> str:
     return hashlib.sha1(str(Path(csv_path).resolve()).lower().encode("utf-8")).hexdigest()[:16]
 
 
-# ---------- job đã gửi lên Flow nhưng chưa nhận video ----------
+# ---------- job đã gửi đi nhưng chưa nhận video ----------
 
 def inflight_path(csv_path: str | Path) -> Path:
     return recovery_dir() / f"veo3_inflight_{_csv_key(csv_path)}.json"
 
 
 def load_inflight(csv_path: str | Path) -> dict[str, dict]:
-    """asset_id -> thông tin job đã gửi lên Flow nhưng app chưa nhận được video."""
+    """asset_id -> thông tin job đã gửi cho backend nhưng app chưa nhận được video."""
     try:
         data = json.loads(inflight_path(csv_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -98,7 +93,6 @@ def save_queue(
     csv_path: str | Path,
     asset_ids: list[str],
     settings: VideoSettings,
-    tool_url: str,
     *,
     cooling_down: bool = False,
     reason: str = "",
@@ -115,7 +109,6 @@ def save_queue(
         "saved_at": time.time(),
         "asset_ids": unique,
         "settings": asdict(settings.normalized()),
-        "tool_url": tool_url,
         "cooling_down": bool(cooling_down),
         "reason": reason,
     })

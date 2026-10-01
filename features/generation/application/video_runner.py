@@ -1,4 +1,7 @@
-"""Điều phối tạo video VEO3: hàng đợi, poll, tải về, ghi CSV, lưu/khôi phục hàng đợi, tự nghỉ khi Flow từ chối."""
+"""Điều phối tạo video VEO3: hàng đợi, poll, tải về, ghi CSV, lưu/khôi phục hàng đợi, tự nghỉ khi Flow từ chối.
+
+Runner không biết cơ chế gửi job cụ thể; nó gọi một VideoBackend (application/video_backend.py).
+"""
 
 from __future__ import annotations
 
@@ -11,7 +14,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -32,6 +35,7 @@ from features.generation.domain.models import (
     expected_frame_size,
     model_spec,
 )
+from features.generation.application.video_backend import VideoBackend
 from features.generation.application.video_logger import VideoLogger, compact
 from features.generation.domain.mp4_probe import inspect_mp4
 from features.generation.project.csv_loader import output_dir_for_csv, video_path_for
@@ -50,24 +54,20 @@ CHUNK_CHARS = 1024 * 1024  # chia hết cho 4
 # Job không còn trong listJobs quá lâu sau khi gửi → tool đã mất job (reload/crash).
 MISSING_GRACE_SEC = 30
 LOST_JOB_MESSAGE = "Mất kết nối khi đang tạo. Video có thể đã nằm trong Gallery Flow; tạo lại sẽ tốn credit."
-# Lỗi "bất thường"/giới hạn tốc độ: mỗi video tự tạo lại tối đa 2 lần, 3 lần liên tiếp thì dừng hàng đợi.
-MAX_AUTO_RETRY_PER_JOB = 2
-MAX_ANOMALY_STREAK = 3
-ANOMALY_COOLDOWN_SEC = 120
-# listJobs lỗi liên tục quá lâu khi còn video đang tạo → coi như mất kết nối, mở lại tool.
-BRIDGE_UNRESPONSIVE_SEC = 90
+# listJobs lỗi liên tục quá lâu khi còn video đang tạo → yêu cầu backend kết nối lại (nếu có).
+BACKEND_UNRESPONSIVE_SEC = 90
 # Flow từ chối liên tục (chặn cả phiên theo đợt; log 2026-09-28 có đợt > 1,5 giờ, xác minh tay không gỡ được):
 # tự nghỉ tăng dần rồi thử 1 video; hết các lần nghỉ vẫn bị từ chối thì dừng và giữ hàng đợi để khôi phục.
 COOLDOWN_STEPS_MIN = (10, 20, 40, 60, 60, 60)
 RESUBMIT_BLOCKED_MESSAGE = (
-    "Đã gửi lên Flow trước đó và chưa rõ kết quả (có thể đã có video trong Gallery Flow). "
+    "Đã gửi đi trước đó và chưa rõ kết quả (có thể đã có video trong Gallery Flow). "
     "Không tự gửi lại; bấm ↻ nếu chắc chắn muốn tạo lại."
 )
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
 
 
 def _guarded(method):
-    """Callback từ Qt/bridge: lỗi Python bất ngờ phải vào file log thay vì mất trong stderr."""
+    """Callback từ Qt/backend: lỗi Python bất ngờ phải vào file log thay vì mất trong stderr."""
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
@@ -81,16 +81,8 @@ def _guarded(method):
     return wrapper
 
 
-class BridgeClient(Protocol):
-    def ensure_ready(self, tool_url: str, callback: Any) -> None: ...  # noqa: E704
-    def start_video(self, job_id: str, options: dict[str, Any], callback: Any) -> None: ...
-    def list_jobs(self, callback: Any) -> None: ...
-    def read_chunk(self, job_id: str, offset: int, length: int, callback: Any) -> None: ...
-    def release(self, job_id: str, callback: Any) -> None: ...
-
-
 def mark_lost_jobs(jobs: list[VideoJob], csv_path: str | Path) -> int:
-    """Job từng được gửi lên Flow nhưng app chưa nhận video (app/tab bị tắt) → báo lỗi, không tự tạo lại."""
+    """Job từng được gửi đi nhưng app chưa nhận video (app/tab bị tắt) → báo lỗi, không tự tạo lại."""
     inflight = load_inflight(csv_path)
     count = 0
     for job in jobs:
@@ -102,7 +94,7 @@ def mark_lost_jobs(jobs: list[VideoJob], csv_path: str | Path) -> int:
 
 
 class VideoRunner(QObject):
-    """Chạy các VideoJob qua YTS Bridge. Stop chỉ ngừng gửi job mới; job đang tạo vẫn được chờ và tải về."""
+    """Chạy các VideoJob qua một VideoBackend. Stop chỉ ngừng gửi job mới; job đang tạo vẫn được chờ và tải về."""
 
     job_changed = Signal(object)
     log_message = Signal(str, str)
@@ -112,16 +104,15 @@ class VideoRunner(QObject):
     # Lỗi cần người dùng chú ý (hiện banner, ngoài dòng nhật ký): (level, message).
     alert = Signal(str, str)
 
-    def __init__(self, bridge: BridgeClient, parent: QObject | None = None) -> None:
+    def __init__(self, backend: VideoBackend, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self.bridge = bridge
+        self.backend = backend
         self.csv_path: Path | None = None
         self.output_dir: Path | None = None
         self.settings = VideoSettings()
-        self.tool_url = ""
         self.running = False
         self.stopping = False
-        self._waiting_bridge = False
+        self._waiting_backend = False
         self._queue: list[VideoJob] = []
         self._active: list[VideoJob] = []
         # Job đã báo "Quá thời gian" nhưng vẫn đang chạy trong tool: nếu xong muộn vẫn tải về.
@@ -137,11 +128,9 @@ class VideoRunner(QObject):
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
         self._poll_timer.timeout.connect(self._poll)
         self.logger = VideoLogger()
-        # Trạng thái cuối cùng đã ghi log của từng bridge job, để chỉ ghi khi đổi trạng thái.
+        # Trạng thái cuối cùng đã ghi log của từng job phía backend, để chỉ ghi khi đổi trạng thái.
         self._seen_status: dict[str, str] = {}
         self._last_heartbeat = 0.0
-        self._auto_retries: dict[str, int] = {}
-        self._anomaly_streak = 0
         self.features = GenerationFeatures()
         self.cooling_down = False
         self.cooldown_reason = ""
@@ -159,18 +148,15 @@ class VideoRunner(QObject):
         self._lock_held = False
         # Đóng app: không xóa file hàng đợi để lần sau khôi phục.
         self._persist_frozen = False
-        diag = getattr(bridge, "diag", None)
+        diag = getattr(backend, "diag", None)
         if diag is not None:
-            diag.connect(lambda message: self._diag(f"bridge: {message}"))
+            diag.connect(lambda message: self._diag(f"backend: {message}"))
 
     # ---------- lệnh từ UI ----------
 
     def set_options(self, features: GenerationFeatures) -> None:
-        """Áp công tắc chức năng; phần bridge được chuyển cho FlowBridgeClient."""
+        """Áp công tắc chức năng của trang VEO3."""
         self.features = features
-        set_bridge = getattr(self.bridge, "set_options", None)
-        if set_bridge is not None:
-            set_bridge(pairing=features.bridge_pairing, auto_reconnect=features.auto_reconnect)
         if not features.queue_persistence and self.csv_path is not None and not self.running:
             clear_queue(self.csv_path)
         self._diag(f"tùy chọn: {vars(features)}")
@@ -198,7 +184,6 @@ class VideoRunner(QObject):
         self,
         jobs: list[VideoJob],
         settings: VideoSettings,
-        tool_url: str,
         *,
         allow_resubmit: bool = False,
         probe_first: bool = False,
@@ -212,7 +197,6 @@ class VideoRunner(QObject):
             return 0
         if not self.running:
             self.settings = settings.normalized()
-            self.tool_url = tool_url
         added = 0
         self._diag(f"enqueue {len(jobs)} job: {[job.asset_id for job in jobs]} running={self.running}")
         busy_ids = {job.asset_id for job in self._queue + self._active}
@@ -228,14 +212,14 @@ class VideoRunner(QObject):
             self.job_changed.emit(job)
             added += 1
         if added and not self.running:
-            # Đặt trước _begin: bridge sẵn sàng ngay thì video đầu được gửi ngay trong _begin.
+            # Đặt trước _begin: backend sẵn sàng ngay thì video đầu được gửi ngay trong _begin.
             self._probe_pending = probe_first
             self._begin()
             if not self.running:
                 self._probe_pending = False
         elif added:
             self._persist_queue()
-            if not self._waiting_bridge:
+            if not self._waiting_backend:
                 self._fill()
         return added
 
@@ -281,7 +265,6 @@ class VideoRunner(QObject):
     def _start_probe(self, why: str) -> None:
         """Thử 1 video, thành công mới chạy tiếp hàng đợi; bị từ chối lại thì nghỉ lần kế tiếp."""
         self._set_cooldown(False, "")
-        self._anomaly_streak = 0
         self._next_submit_at = 0.0
         self._persist_queue()
         if not self._queue:
@@ -289,8 +272,8 @@ class VideoRunner(QObject):
             return
         self._probe_pending = True
         self._log("INFO", f"{why}: thử 1 video trước, thành công mới chạy tiếp hàng đợi.")
-        self._waiting_bridge = True
-        self.bridge.ensure_ready(self.tool_url, self._on_bridge_ready)
+        self._waiting_backend = True
+        self.backend.ensure_ready(self._on_backend_ready)
 
     def is_probe(self, job: VideoJob) -> bool:
         return job is self._probe_job
@@ -313,10 +296,10 @@ class VideoRunner(QObject):
     def is_queued(self, job: VideoJob) -> bool:
         return job in self._queue
 
-    def on_bridge_reset(self, reason: str) -> None:
-        """Trang tool bị tải lại/crash: job đang chạy trong tool đã mất, không tự gửi lại."""
+    def on_backend_reset(self, reason: str) -> None:
+        """Backend đã mất các job đang tạo (vd. phiên bị tải lại/crash): báo mất kết nối, không tự gửi lại."""
         lost = list(self._active)
-        self._diag(f"bridge reset: {reason}; active={[j.asset_id for j in lost]} overdue={[j.asset_id for j in self._overdue]}")
+        self._diag(f"backend reset: {reason}; active={[j.asset_id for j in lost]} overdue={[j.asset_id for j in self._overdue]}")
         self._overdue.clear()
         if not lost:
             return
@@ -325,8 +308,8 @@ class VideoRunner(QObject):
             self._fail(job, LOST_JOB_MESSAGE, keep_inflight=True)
         # Lời gọi readChunk đang dở (nếu có) vẫn sẽ gọi callback (lỗi/timeout) và tự nhả _downloading.
         if self.running and not self.stopping and self._queue:
-            self._waiting_bridge = True
-            self.bridge.ensure_ready(self.tool_url, self._on_bridge_ready)
+            self._waiting_backend = True
+            self.backend.ensure_ready(self._on_backend_ready)
         else:
             self._check_finished()
 
@@ -356,29 +339,28 @@ class VideoRunner(QObject):
         self.running = True
         self.stopping = False
         self._next_submit_at = 0.0
-        self._anomaly_streak = 0
         self.cooldown_attempt = 0
         self._probe_job = None
         self._list_error_since = 0.0
-        self._waiting_bridge = True
+        self._waiting_backend = True
         self._persist_queue()
         self.running_changed.emit(True)
-        self._diag(f"settings={compact(vars(self.settings))} timeout={model_spec(self.settings.model).timeout_seconds}s tool_url={self.tool_url}")
+        self._diag(f"settings={compact(vars(self.settings))} timeout={model_spec(self.settings.model).timeout_seconds}s")
         spec = model_spec(self.settings.model)
         self._log(
             "INFO",
             f"Bắt đầu tạo {len(self._queue)} video · {spec.display_name} · {self.settings.aspect_ratio} · "
             f"{self.settings.resolution} · {self.settings.duration}s · nghỉ {self.settings.delay_min}-{self.settings.delay_max}s.",
         )
-        self.bridge.ensure_ready(self.tool_url, self._on_bridge_ready)
+        self.backend.ensure_ready(self._on_backend_ready)
 
     @_guarded
-    def _on_bridge_ready(self, ok: bool, message: str) -> None:
-        self._waiting_bridge = False
-        self._diag(f"bridge ready ok={ok} message={message!r}")
+    def _on_backend_ready(self, ok: bool, message: str) -> None:
+        self._waiting_backend = False
+        self._diag(f"backend ready ok={ok} message={message!r}")
         if not ok:
-            self._log("ERROR", f"Không dùng được YTS Bridge: {message}")
-            self.alert.emit("ERROR", f"Không kết nối được YTS Bridge: {message}")
+            self._log("ERROR", f"Không dùng được cơ chế tạo video: {message}")
+            self.alert.emit("ERROR", f"Không tạo được video: {message}")
             dropped, self._queue = self._queue, []
             self._probe_pending = False
             self._set_cooldown(False, "")
@@ -394,7 +376,7 @@ class VideoRunner(QObject):
 
     @_guarded
     def _fill(self) -> None:
-        if self._waiting_bridge or self.cooling_down:
+        if self._waiting_backend or self.cooling_down:
             return
         while not self.stopping and self._queue and len(self._active) < self.settings.concurrency:
             if self._probe_job is not None:
@@ -412,7 +394,7 @@ class VideoRunner(QObject):
         self._check_finished()
 
     def _skip_duplicate(self, job: VideoJob) -> bool:
-        """Chặn gửi trùng: đã có file video, hoặc asset đã gửi lên Flow mà chưa rõ kết quả."""
+        """Chặn gửi trùng: đã có file video, hoặc asset đã gửi đi mà chưa rõ kết quả."""
         if job.allow_resubmit or self.csv_path is None:
             return False
         existing = video_path_for(self.csv_path, job.asset_id)
@@ -443,7 +425,7 @@ class VideoRunner(QObject):
         job.error = ""
         job.started_at = now
         job.finished_at = 0.0
-        job.bridge_job_id = f"{job.asset_id}_{int(now * 1000)}"
+        job.backend_job_id = f"{job.asset_id}_{int(now * 1000)}"
         if job in self._overdue:
             self._overdue.remove(job)
         job.expected_seconds = model_spec(self.settings.model).expected_seconds
@@ -451,19 +433,19 @@ class VideoRunner(QObject):
         self._active.append(job)
         self._remember_inflight(job)
         self.job_changed.emit(job)
-        self._log("INFO", f"Gửi {job.asset_id} lên Flow.")
+        self._log("INFO", f"Gửi {job.asset_id} đi tạo.")
         options = self.settings.generate_options(job.prompt)
-        self._diag(f"startVideo {job.bridge_job_id} row={job.row_number} options={compact(options)}")
-        self.bridge.start_video(job.bridge_job_id, options, lambda result, error, job=job: self._on_started(job, result, error))
+        self._diag(f"startVideo {job.backend_job_id} row={job.row_number} options={compact(options)}")
+        self.backend.start_video(job.backend_job_id, options, lambda result, error, job=job: self._on_started(job, result, error))
 
     @_guarded
     def _on_started(self, job: VideoJob, result: dict[str, Any] | None, error: str) -> None:
-        self._diag(f"startVideo {job.bridge_job_id} → error={error!r} result={compact(result)}")
+        self._diag(f"startVideo {job.backend_job_id} → error={error!r} result={compact(result)}")
         if job not in self._active or job.status != JOB_GENERATING:
             return
         if error or not result or not result.get("ok"):
             message = error or str((result or {}).get("message") or "startVideo không OK")
-            # Chưa tạo được job trong tool nên không tốn credit, không cần giữ inflight.
+            # Backend chưa nhận job nên không tốn credit, không cần giữ inflight.
             self._fail(job, f"Không gửi được: {message}", keep_inflight=False)
             self._fill()
 
@@ -474,12 +456,12 @@ class VideoRunner(QObject):
                 refresh_run_lock(self.csv_path, self._lock_owner)
             except OSError as exc:
                 self._diag(f"không làm mới được khóa CSV: {exc!r}")
-        if self._waiting_bridge:
+        if self._waiting_backend:
             return
         if not self._overdue and not any(job.status == JOB_GENERATING for job in self._active):
             self._check_finished()
             return
-        self.bridge.list_jobs(self._on_list)
+        self.backend.list_jobs(self._on_list)
 
     @_guarded
     def _on_list(self, result: dict[str, Any] | None, error: str) -> None:
@@ -494,7 +476,7 @@ class VideoRunner(QObject):
         self._check_overdue(by_id)
         timeout = model_spec(self.settings.model).timeout_seconds
         for job in [j for j in self._active if j.status == JOB_GENERATING]:
-            item = by_id.get(job.bridge_job_id)
+            item = by_id.get(job.backend_job_id)
             if item is None:
                 if now - job.started_at > MISSING_GRACE_SEC:
                     self._fail(job, LOST_JOB_MESSAGE, keep_inflight=True)
@@ -521,14 +503,6 @@ class VideoRunner(QObject):
             if error_is_recoverable(reason) and self.features.auto_cooldown and not self.stopping:
                 self._enter_cooldown(job, reason)
                 continue
-            if error_is_recoverable(reason):
-                if self._try_recover(job, reason):
-                    continue
-                exhausted = self._auto_retries.get(job.asset_id, 0) >= MAX_AUTO_RETRY_PER_JOB
-                if exhausted and self._anomaly_streak <= MAX_ANOMALY_STREAK:
-                    # Riêng video này đã tạo lại đủ số lần (có thể prompt bị chặn): bỏ qua, chạy video khác.
-                    self._log("WARN", f"{job.asset_id}: đã tạo lại {MAX_AUTO_RETRY_PER_JOB} lần vẫn lỗi, bỏ qua và chạy video tiếp theo.")
-                    continue
             if error_halts_queue(reason) and self._queue and not self.stopping:
                 self._log("WARN", f"{reason}: dừng gửi các video còn lại. Kiểm tra tài khoản Flow rồi bấm Bắt đầu tạo để chạy tiếp.")
                 self.stop()
@@ -536,7 +510,7 @@ class VideoRunner(QObject):
         self._fill()
 
     def _note_list_failure(self) -> None:
-        """listJobs lỗi liên tục khi còn video đang tạo → mở lại tool (nếu bật tự kết nối lại)."""
+        """listJobs lỗi liên tục khi còn video đang tạo → yêu cầu backend kết nối lại (nếu backend hỗ trợ)."""
         if not any(job.status == JOB_GENERATING for job in self._active):
             self._list_error_since = 0.0
             return
@@ -544,15 +518,15 @@ class VideoRunner(QObject):
         if not self._list_error_since:
             self._list_error_since = now
             return
-        if now - self._list_error_since < BRIDGE_UNRESPONSIVE_SEC:
+        if now - self._list_error_since < BACKEND_UNRESPONSIVE_SEC:
             return
         self._list_error_since = 0.0
-        reconnect = getattr(self.bridge, "reconnect", None)
-        message = f"YTS Bridge không phản hồi quá {BRIDGE_UNRESPONSIVE_SEC}s"
-        if not self.features.auto_reconnect or reconnect is None:
-            self._diag(f"{message}; tự kết nối lại đang tắt")
+        reconnect = getattr(self.backend, "reconnect", None)
+        message = f"Backend tạo video không phản hồi quá {BACKEND_UNRESPONSIVE_SEC}s"
+        if reconnect is None:
+            self._diag(f"{message}; backend không hỗ trợ kết nối lại")
             return
-        self._log("WARN", f"{message}: mở lại tool. Video đang tạo sẽ được báo mất kết nối.")
+        self._log("WARN", f"{message}: kết nối lại. Video đang tạo sẽ được báo mất kết nối.")
         self.alert.emit("WARN", f"{message}, đang kết nối lại.")
         reconnect(message)
 
@@ -612,7 +586,7 @@ class VideoRunner(QObject):
             return
         try:
             save_queue(
-                self.csv_path, [job.asset_id for job in self._queue], self.settings, self.tool_url,
+                self.csv_path, [job.asset_id for job in self._queue], self.settings,
                 cooling_down=self.cooling_down, reason=self.cooldown_reason,
             )
         except OSError as exc:
@@ -639,40 +613,6 @@ class VideoRunner(QObject):
             ]
             self._diag(f"heartbeat: tool có {len(items)} job; đang tạo {running}; overdue {[j.asset_id for j in self._overdue]}; queue {len(self._queue)}")
 
-    def _try_recover(self, job: VideoJob, reason: str) -> bool:
-        """Xóa cache (giữ cookie), mở lại tool, nghỉ lâu rồi tạo lại đúng video vừa lỗi."""
-        if self.stopping or not hasattr(self.bridge, "clear_cache_and_reload"):
-            return False
-        self._anomaly_streak += 1
-        used = self._auto_retries.get(job.asset_id, 0)
-        if self._anomaly_streak > MAX_ANOMALY_STREAK or used >= MAX_AUTO_RETRY_PER_JOB:
-            self._diag(f"không tự phục hồi nữa: streak={self._anomaly_streak} retry {job.asset_id}={used}")
-            return False
-        self._auto_retries[job.asset_id] = used + 1
-        job.status = JOB_PENDING
-        job.error = ""
-        self._queue.insert(0, job)
-        self.job_changed.emit(job)
-        self._log(
-            "WARN",
-            f"{reason}: xóa cache trình duyệt (giữ đăng nhập), mở lại tool, nghỉ {ANOMALY_COOLDOWN_SEC}s rồi tạo lại "
-            f"{job.asset_id} (lần {used + 1}/{MAX_AUTO_RETRY_PER_JOB}).",
-        )
-        self._waiting_bridge = True
-        self.bridge.clear_cache_and_reload(self._on_recovered)
-        return True
-
-    @_guarded
-    def _on_recovered(self, ok: bool, message: str) -> None:
-        self._waiting_bridge = False
-        self._diag(f"phục hồi bridge ok={ok} message={message!r}")
-        if not ok:
-            self._log("ERROR", f"Không mở lại được YTS Bridge sau khi xóa cache: {message}. Dừng hàng đợi.")
-            self.stop()
-            return
-        self._next_submit_at = max(self._next_submit_at, time.time() + ANOMALY_COOLDOWN_SEC)
-        self._fill()
-
     def _mark_generated(self, job: VideoJob, item: dict[str, Any]) -> None:
         job.status = JOB_DOWNLOADING
         job.error = ""
@@ -687,7 +627,7 @@ class VideoRunner(QObject):
     def _check_overdue(self, by_id: dict[Any, dict[str, Any]]) -> None:
         """Job đã quá thời gian: xong muộn thì tải về như bình thường, lỗi/mất thì thôi theo dõi."""
         for job in list(self._overdue):
-            item = by_id.get(job.bridge_job_id)
+            item = by_id.get(job.backend_job_id)
             # Người dùng đã bấm tạo lại (job đổi trạng thái/jobId) → bỏ kết quả muộn.
             if job.status != JOB_ERROR or item is None or item.get("status") == "error":
                 self._overdue.remove(job)
@@ -708,8 +648,8 @@ class VideoRunner(QObject):
         self._read(job, 0)
 
     def _read(self, job: VideoJob, offset: int) -> None:
-        self.bridge.read_chunk(
-            job.bridge_job_id, offset, CHUNK_CHARS,
+        self.backend.read_chunk(
+            job.backend_job_id, offset, CHUNK_CHARS,
             lambda result, error, job=job, offset=offset: self._on_chunk(job, offset, result, error),
         )
 
@@ -717,7 +657,7 @@ class VideoRunner(QObject):
     def _on_chunk(self, job: VideoJob, offset: int, result: dict[str, Any] | None, error: str) -> None:
         data = (result or {}).get("data") if isinstance((result or {}).get("data"), dict) else {}
         self._diag(
-            f"readChunk {job.bridge_job_id} offset={offset} → error={error!r} ok={(result or {}).get('ok')} "
+            f"readChunk {job.backend_job_id} offset={offset} → error={error!r} ok={(result or {}).get('ok')} "
             f"code={(result or {}).get('code')} message={(result or {}).get('message')!r} "
             f"chunk={len(str(data.get('chunk') or ''))} total={data.get('total')}"
         )
@@ -790,7 +730,6 @@ class VideoRunner(QObject):
 
         job.status = JOB_DONE
         job.finished_at = time.time()
-        self._anomaly_streak = 0
         self.cooldown_attempt = 0
         if job is self._probe_job:
             self._probe_job = None
@@ -807,9 +746,9 @@ class VideoRunner(QObject):
             f"{round(len(payload) / 1_048_576, 1)} MB{bitrate}"
             + ("" if info.get("has_audio") else " · không có audio"),
         )
-        self.bridge.release(
-            job.bridge_job_id,
-            lambda result, error, job_id=job.bridge_job_id: self._diag(f"release {job_id} → error={error!r} result={compact(result)}"),
+        self.backend.release(
+            job.backend_job_id,
+            lambda result, error, job_id=job.backend_job_id: self._diag(f"release {job_id} → error={error!r} result={compact(result)}"),
         )
         self._after_download()
 
@@ -825,7 +764,7 @@ class VideoRunner(QObject):
         job.error = message
         job.finished_at = time.time()
         elapsed = int(job.finished_at - job.started_at) if job.started_at else 0
-        self._diag(f"fail {job.asset_id} bridge_job={job.bridge_job_id} sau {elapsed}s keep_inflight={keep_inflight}: {message}")
+        self._diag(f"fail {job.asset_id} backend_job={job.backend_job_id} sau {elapsed}s keep_inflight={keep_inflight}: {message}")
         if job in self._active:
             self._active.remove(job)
             self._schedule_rest()
@@ -849,7 +788,7 @@ class VideoRunner(QObject):
             self._log("INFO", f"Nghỉ {seconds}s trước video tiếp theo.")
 
     def _check_finished(self) -> None:
-        if not self.running or self._waiting_bridge or self.cooling_down:
+        if not self.running or self._waiting_backend or self.cooling_down:
             return
         if self._active or self._downloading or self._download_queue:
             return
@@ -877,7 +816,7 @@ class VideoRunner(QObject):
             return
         inflight = load_inflight(self.csv_path)
         inflight[job.asset_id] = {
-            "bridge_job_id": job.bridge_job_id,
+            "backend_job_id": job.backend_job_id,
             "submitted_at": job.started_at,
             "model": self.settings.model,
         }

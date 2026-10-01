@@ -1,4 +1,4 @@
-"""Domain model cho tạo video VEO3 qua Google Flow."""
+"""Domain model cho tạo video VEO3 (Google Flow), độc lập với cơ chế gửi job."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ OUTPUT_PROVIDER = "google_flow"
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Thông số một model video của Flow SDK (gói Pro, kiểm chứng 2026-09-28)."""
+    """Thông số một model video của Flow (gói Pro, kiểm chứng qua Flow SDK 2026-09-28)."""
 
     display_name: str
     short_name: str
@@ -28,10 +28,10 @@ class ModelSpec:
     resolutions: tuple[str, ...]
     # Credit theo (resolution, duration). Theo AI Flow; dùng để ước tính, không phải số trừ thật.
     credits: dict[tuple[str, int], int]
-    # Thời gian tạo trung bình (giây) để ước tính % tiến trình: SDK không trả % thật.
+    # Thời gian tạo trung bình (giây) để ước tính % tiến trình: Flow không trả % thật.
     expected_seconds: int
     # Quá thời gian này thì báo lỗi "Quá thời gian" nhưng vẫn nghe kết quả trả muộn.
-    # SDK không tự timeout (AI Flow 2026-09-28: Omni 1–2 phút, Lite/Fast 2–4 phút, Quality 5–10 phút).
+    # Flow SDK không tự timeout (AI Flow 2026-09-28: Omni 1–2 phút, Lite/Fast 2–4 phút, Quality 5–10 phút).
     timeout_seconds: int
 
 
@@ -130,7 +130,7 @@ class VideoSettings:
         return spec.credits.get((self.resolution, int(self.duration)), 0)
 
     def generate_options(self, prompt: str) -> dict[str, object]:
-        """Options truyền nguyên vẹn vào Flow.generate.video qua bridge."""
+        """Options gửi cho backend tạo video (tên khóa theo Flow.generate.video)."""
         return {
             "prompt": prompt,
             "modelDisplayName": self.model,
@@ -145,23 +145,25 @@ class VideoSettings:
 
 @dataclass
 class GenerationFeatures:
-    """Công tắc cho các chức năng bridge/hàng đợi mới (lưu trong generation_settings.json)."""
+    """Công tắc chức năng của trang VEO3 (lưu trong generation_settings.json, khóa `features`).
 
-    # Ghi mã phiên vào frame tool và kiểm tra trước mỗi lời gọi (phát hiện tool bị tải lại).
-    bridge_pairing: bool = True
-    # Mở lại tool theo backoff khi lỗi tạm thời / không phản hồi quá lâu.
-    auto_reconnect: bool = True
+    Khóa cũ của YTS Bridge (`bridge_pairing`, `auto_reconnect`) bị bỏ qua khi đọc.
+    """
+
     # Lưu hàng đợi ra file để khôi phục sau khi app bị đóng/crash.
     queue_persistence: bool = True
     # Flow từ chối ("bất thường"/không trả video/giới hạn tốc độ): tự nghỉ tăng dần rồi thử 1 video,
-    # thay vì tự xóa cache/tạo lại.
+    # thay vì dừng hàng đợi.
     auto_cooldown: bool = True
-    # Chế độ test: dùng bridge giả lập (MockFlowApiBridgeClient), không gọi Flow, video là file mp4 giả.
-    mock_bridge: bool = False
+    # Chế độ test: dùng backend giả lập (features/generation/testing), không gọi Flow, video là file mp4 giả.
+    mock_backend: bool = False
 
     @classmethod
     def from_dict(cls, data: object) -> "GenerationFeatures":
-        values = data if isinstance(data, dict) else {}
+        values = dict(data) if isinstance(data, dict) else {}
+        # Trước 2026-10-01 khóa này tên là `mock_bridge`.
+        if "mock_backend" not in values and "mock_bridge" in values:
+            values["mock_backend"] = values["mock_bridge"]
         return cls(**{name: bool(values[name]) for name in cls.__dataclass_fields__ if name in values})
 
 
@@ -176,7 +178,7 @@ class VideoJob:
     status: str = JOB_PENDING
     path: str = ""
     error: str = ""
-    bridge_job_id: str = ""
+    backend_job_id: str = ""
     started_at: float = 0.0
     finished_at: float = 0.0
     expected_seconds: int = 60
@@ -231,7 +233,7 @@ def classify_error(message: str) -> str:
     return "Flow báo lỗi"
 
 
-# Lỗi do tạo quá nhanh: xóa cache trình duyệt (giữ cookie), nghỉ lâu hơn rồi tạo lại cùng video.
+# Flow từ chối vì tạo quá nhanh/bất thường: tự nghỉ tăng dần rồi thử lại (nếu bật auto_cooldown).
 RECOVERABLE_ERRORS = {"Flow phát hiện bất thường", "Flow đang giới hạn tốc độ", "Flow không trả video"}
 # Lỗi mà gửi tiếp chỉ lặp lại lỗi → dừng cả hàng đợi (lỗi phục hồi được mà lặp quá nhiều cũng dừng).
 HALTING_ERRORS = {"Không đủ credit"} | RECOVERABLE_ERRORS

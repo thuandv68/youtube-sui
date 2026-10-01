@@ -4,12 +4,12 @@
 
 Ứng dụng desktop chạy local để tìm footage/photo theo CSV, chọn 1 kết quả phù hợp cho từng beat, hiển thị trong Result và download/lưu file theo beat.
 
-App có menu riêng cho Tìm footage, Login Envato, Login Google Flow, Cài đặt và Hướng dẫn. Browser Envato chỉ hiển thị ở trang Login Envato; khi tìm footage, giao diện chính chỉ còn queue, result card và panel log trượt bên phải.
+App có menu riêng cho Tìm footage, Tạo video VEO3, Tạo video Muse, Login Envato, Login Google Flow, Đăng nhập Muse, Cài đặt và Hướng dẫn. Browser Envato chỉ hiển thị ở trang Login Envato; khi tìm footage, giao diện chính chỉ còn queue, result card và panel log trượt bên phải.
 
 ## Chức Năng Chính
 
 - Import CSV request theo beat.
-- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (tạo video trên Google Flow, lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset).
+- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset). Từ 2026-10-01 trang này chưa có cơ chế tạo video (YTS Bridge đã gỡ, cơ chế mới đang nghiên cứu); chỉ "Chế độ test" chạy được. Trang "Tạo video Muse" cũng đọc các row `item_type=veo3` nhưng tạo video qua chat muse.ai, ghi `provider=muse`; row nào đã có file `footage/<asset_id>.mp4` thì bỏ qua, nên hai trang không tạo trùng.
 - Search theo `visual_query` qua Envato, Pexels hoặc Pixabay tùy `provider`/settings.
 - Với video, app tự áp `min_media_length` và `max_media_length` theo từng row CSV.
 - Gom top candidate theo setting; OpenAI API scoring mặc định dùng text metadata, chỉ gửi thumbnail `detail=low` khi bật tùy chọn chấm thumbnail.
@@ -25,13 +25,13 @@ asset_id,item_type,visual_query,min_media_length,max_media_length,avoid,provider
 ```
 
 - `asset_id`: mã asset duy nhất, dùng để hiển thị, đặt tên file và ghi ngược `provider/path` đúng dòng.
-- `item_type`: `footage`, `image`, hoặc `veo3` (tìm footage bỏ qua; trang VEO3 dùng `visual_query` làm prompt). Header cũ `itemType` vẫn được nhận nếu CSV đang dùng tên này.
+- `item_type`: `footage`, `image`, hoặc `veo3` (tìm footage bỏ qua; trang VEO3 và trang Muse dùng `visual_query` làm prompt). Header cũ `itemType` vẫn được nhận nếu CSV đang dùng tên này.
 - `main_idea`: cột phụ nếu có; tool không bắt buộc.
 - `visual_query`: nội dung search Envato và đầu vào chính cho scoring.
 - `min_media_length`, `max_media_length`: filter thời lượng cho video.
 - `avoid`: nội dung cần tránh khi scoring.
 - `beat_id` và `script`: nếu có trong CSV thì tool bỏ qua, không dùng để định danh hay search.
-- `provider`: app tự điền sau khi asset sẵn sàng, ví dụ `envato`, `pexels`, `pixabay`.
+- `provider`: app tự điền sau khi asset sẵn sàng, ví dụ `envato`, `pexels`, `pixabay`, `muse`.
 - `path`: app tự điền đường dẫn tuyệt đối tới file asset; nếu xóa `path`, row sẽ được tìm/tải lại.
 
 ## Settings
@@ -125,9 +125,11 @@ App tổ chức thành các module Python chính:
 | Module | Vai trò |
 |---|---|
 | `features/footage/` | Feature đang hoạt động: domain, search/download orchestration, CSV/recovery, asset library, AI scoring và UI footage |
+| `features/generation/` | Tạo video AI từ các row `veo3`: trang "Tạo video VEO3" (khung hàng đợi/recovery, chưa có cơ chế tạo, có chế độ test) và "Tạo video Muse" (muse.ai); tạo ảnh chưa làm |
 | `features/video_builder/` | Boundary dành cho feature dựng video sẽ tích hợp sau |
 | `providers/stock/` | Adapter nguồn stock: Envato, Pexels, Pixabay và helper dùng chung |
-| `providers/google_flow/` | Google Flow: hiện chỉ có đăng nhập; tạo video/ảnh AI đang thiết kế lại |
+| `providers/google_flow/` | Google Flow: hiện chỉ có đăng nhập (vẫn nối trong `ui/main_window.py`); YTS Bridge đã gỡ |
+| `providers/muse/` | muse.ai: điều khiển chat qua DOM (gửi prompt, chờ video, đọc blob) trên cửa sổ ẩn dùng chung profile Muse |
 | `infrastructure/` | Browser nhúng, transfer/download và proxy có thể dùng chung giữa các feature |
 | `app/` | Bootstrap, settings, path, constant và run logging cấp ứng dụng |
 | `ui/` | App shell (`main_window.py`), trang Settings (`pages/`) và widget dùng chung |

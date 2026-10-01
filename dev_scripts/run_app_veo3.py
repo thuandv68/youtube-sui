@@ -5,6 +5,8 @@ Dùng khi cần chạy thật mà không bấm tay: nạp CSV vào trang "Tạo 
 Chờ tính từ dòng veo3 thứ N (1 = dòng veo3 đầu tiên của CSV), dùng cấu hình video đã lưu trong app.
 Log trên Nhật ký của app được in ra stdout để theo dõi. Đóng cửa sổ app để kết thúc.
 Đóng app youtube-suite đang mở trước khi chạy (dùng chung profile).
+Từ 2026-10-01 (gỡ YTS Bridge) chưa có cơ chế tạo video: script chỉ báo lỗi cho tới khi cắm backend mới,
+trừ khi đang bật "Chế độ test" trên trang VEO3.
 
     python dev_scripts/run_app_veo3.py --csv "D:/.../script.csv" --from-row 50
 """
@@ -55,7 +57,7 @@ def main() -> int:
     runner.alert.connect(lambda level, text: out("ALERT", f"{level} {text}"))
     runner.cooldown_changed.connect(lambda cooling, reason: out("COOLDOWN", f"{cooling} {reason}"))
     runner.running_changed.connect(lambda running: out("RUNNING", str(running)))
-    window.flow_bridge.state_changed.connect(lambda state, text: out("BRIDGE", f"{state}: {text}"))
+    window.video_backend.state_changed.connect(lambda state, text: out("BACKEND", f"{state}: {text}"))
 
     def start() -> None:
         window._show_video_page()
@@ -70,7 +72,7 @@ def main() -> int:
             f"{len(jobs)} video còn Chờ từ đó · {page.settings.model} {page.settings.duration}s · "
             f"ước tính {estimate_credits(len(jobs), page.settings)} credit")
         if jobs:
-            runner.enqueue(jobs, page.settings, page.tool_url)
+            runner.enqueue(jobs, page.settings)
 
     QTimer.singleShot(1000, start)
     return app.exec()

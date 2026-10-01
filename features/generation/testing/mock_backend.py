@@ -1,16 +1,15 @@
-"""Mock Flow API bridge for local architecture tests.
+"""Backend giả lập để test luồng phía app của trang VEO3, không gọi dịch vụ ngoài nào.
 
-This test bridge intentionally does not call Google Flow or any private API. It
-keeps the same app-facing shape as FlowBridgeClient so VideoRunner can exercise
-the queue, fake captcha-token handoff, video payload download, CSV write-back,
-and recovery behavior without touching the real service.
+Cùng giao diện VideoBackend (application/video_backend.py): nhận job, sau một khoảng ngắn trả về một
+file MP4 giả mà mp4_probe chấp nhận, cho phép đọc theo đoạn và release. Nhờ vậy VideoRunner chạy thật
+toàn bộ hàng đợi, poll, tải về, ghi file/CSV và recovery.
 
-Enable from the VEO3 page: "Tùy chọn" → "Chế độ test" (see switchable_bridge.py).
+Bật từ trang VEO3: "Tùy chọn" → "Chế độ test". Không nằm trong luồng chính: composition root chỉ truyền
+factory vào SwitchableVideoBackend, backend này được tạo khi bật lần đầu.
 
-Optional knobs:
+Tùy chỉnh:
 
-    YTS_MOCK_CAPTCHA_TOKEN=fake-token
-    YTS_MOCK_GENERATION_MS=1200
+    YTS_MOCK_GENERATION_MS=1200   thời gian "tạo" mỗi video (0–60000 ms)
 """
 
 from __future__ import annotations
@@ -23,9 +22,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from providers.google_flow.bridge_client import BRIDGE_READY
-
-BridgeCallback = Callable[[dict[str, Any] | None, str], None]
+from features.generation.application.video_backend import BACKEND_READY, ResultCallback
 
 
 def _env_int(name: str, default: int, *, low: int, high: int) -> int:
@@ -41,7 +38,7 @@ def _box(kind: bytes, payload: bytes) -> bytes:
 
 
 def _mock_mp4(width: int = 1280, height: int = 720, duration_ms: int = 4011) -> bytes:
-    """Return a tiny MP4-like payload accepted by the app's pure-Python probe."""
+    """Payload giống MP4 rất nhỏ, đủ để mp4_probe đọc được kích thước/thời lượng (không phát được)."""
     ftyp = _box(b"ftyp", b"isom" + (0).to_bytes(4, "big") + b"isomiso2mp41")
     mvhd = _box(
         b"mvhd",
@@ -72,7 +69,7 @@ def _mock_mp4(width: int = 1280, height: int = 720, duration_ms: int = 4011) -> 
     mdia = _box(b"mdia", hdlr)
     trak = _box(b"trak", tkhd + mdia)
     moov = _box(b"moov", mvhd + trak)
-    mdat = _box(b"mdat", b"mock-flow-api-video-payload\x00")
+    mdat = _box(b"mdat", b"mock-video-payload\x00")
     return ftyp + moov + mdat
 
 
@@ -80,7 +77,6 @@ def _mock_mp4(width: int = 1280, height: int = 720, duration_ms: int = 4011) -> 
 class _MockJob:
     job_id: str
     options: dict[str, Any]
-    captcha_token: str
     status: str = "running"
     started_at: int = field(default_factory=lambda: int(time.time() * 1000))
     finished_at: int = 0
@@ -109,62 +105,43 @@ class _MockJob:
         return out
 
 
-class FakeCaptchaTokenProvider:
-    """Small stand-in for a future extension/local-token adapter."""
-
-    def request_token(self, action: str) -> str:
-        token = os.getenv("YTS_MOCK_CAPTCHA_TOKEN", "fake-captcha-token-for-local-test")
-        return f"{token}:{action}:{int(time.time())}"
-
-
-class MockFlowApiBridgeClient(QObject):
-    """In-process mock for an app -> captcha token -> Flow API style bridge."""
+class MockVideoBackend(QObject):
+    """Backend giả lập trong process: luôn sẵn sàng, mọi video đều thành công."""
 
     state_changed = Signal(str, str)
-    page_reset = Signal(str)
+    jobs_lost = Signal(str)
     diag = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self.state = BRIDGE_READY
-        self.message = "Bridge giả lập sẵn sàng (không gọi Flow)"
-        self.tool_url = "mock://flow-api"
-        self._token_provider = FakeCaptchaTokenProvider()
+        self.state = BACKEND_READY
+        self.message = "Backend giả lập sẵn sàng (không gọi dịch vụ ngoài)"
         self._jobs: dict[str, _MockJob] = {}
         self._generation_ms = _env_int("YTS_MOCK_GENERATION_MS", 1200, low=0, high=60_000)
         QTimer.singleShot(0, lambda: self.state_changed.emit(self.state, self.message))
 
     @property
-    def is_connected(self) -> bool:
+    def can_generate(self) -> bool:
         return True
 
-    def set_options(self, *, pairing: bool, auto_reconnect: bool) -> None:
-        self.diag.emit(f"mock ignores bridge options: pairing={pairing} auto_reconnect={auto_reconnect}")
-
-    def ensure_ready(self, tool_url: str, callback: Callable[[bool, str], None]) -> None:
-        self.tool_url = tool_url or self.tool_url
-        self.diag.emit(f"mock ensure_ready tool_url={self.tool_url}")
+    def ensure_ready(self, callback: Callable[[bool, str], None]) -> None:
+        self.diag.emit("mock ensure_ready")
         QTimer.singleShot(0, lambda: callback(True, self.message))
 
     def reconnect(self, reason: str) -> None:
         self.diag.emit(f"mock reconnect requested: {reason}")
-        self.page_reset.emit(f"mock reconnect: {reason}")
+        self.jobs_lost.emit(f"mock reconnect: {reason}")
 
-    def clear_cache_and_reload(self, callback: Callable[[bool, str], None]) -> None:
-        self.diag.emit("mock clear_cache_and_reload")
-        QTimer.singleShot(0, lambda: callback(True, self.message))
-
-    def start_video(self, job_id: str, options: dict[str, Any], callback: BridgeCallback) -> None:
+    def start_video(self, job_id: str, options: dict[str, Any], callback: ResultCallback) -> None:
         def run() -> None:
             if job_id in self._jobs:
                 callback({"ok": True, "code": "ALREADY_EXISTS", "message": "already exists", "data": self._jobs[job_id].item()}, "")
                 return
-            token = self._token_provider.request_token(str(options.get("action") or "IMAGE_GENERATION"))
-            job = _MockJob(job_id=job_id, options=dict(options), captcha_token=token, media_id=f"mock-{job_id}")
+            job = _MockJob(job_id=job_id, options=dict(options), media_id=f"mock-{job_id}")
             self._jobs[job_id] = job
             self.diag.emit(
                 "mock startVideo "
-                f"job_id={job_id} token_len={len(token)} model={options.get('modelDisplayName')} "
+                f"job_id={job_id} model={options.get('modelDisplayName')} "
                 f"duration={options.get('durationSeconds')} prompt_len={len(str(options.get('prompt') or ''))}"
             )
             callback({"ok": True, "code": "OK", "message": "mock job accepted", "data": job.item()}, "")
@@ -172,10 +149,10 @@ class MockFlowApiBridgeClient(QObject):
 
         QTimer.singleShot(0, run)
 
-    def list_jobs(self, callback: BridgeCallback) -> None:
+    def list_jobs(self, callback: ResultCallback) -> None:
         QTimer.singleShot(0, lambda: callback({"ok": True, "code": "OK", "message": "mock jobs", "data": [j.item() for j in self._jobs.values()]}, ""))
 
-    def read_chunk(self, job_id: str, offset: int, length: int, callback: BridgeCallback) -> None:
+    def read_chunk(self, job_id: str, offset: int, length: int, callback: ResultCallback) -> None:
         def run() -> None:
             job = self._jobs.get(job_id)
             if job is None or not job.b64:
@@ -186,11 +163,10 @@ class MockFlowApiBridgeClient(QObject):
 
         QTimer.singleShot(0, run)
 
-    def release(self, job_id: str, callback: BridgeCallback) -> None:
+    def release(self, job_id: str, callback: ResultCallback) -> None:
         def run() -> None:
-            job = self._jobs.get(job_id)
-            if job is not None:
-                job.b64 = ""
+            # Đã đọc xong: bỏ hẳn job khỏi bộ nhớ.
+            self._jobs.pop(job_id, None)
             callback({"ok": True, "code": "OK", "message": "mock released"}, "")
 
         QTimer.singleShot(0, run)

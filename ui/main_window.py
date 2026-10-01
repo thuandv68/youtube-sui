@@ -74,10 +74,11 @@ from features.footage.ui.queue_table import QueueTableController
 from ui.theme import APP_STYLE_SHEET, SECTION_TITLE_STYLE
 from ui.widgets.csv_dialog import choose_csv_file
 from features.footage.ui.footage_card import FootageCard
+from features.generation.application.switchable_backend import SwitchableVideoBackend
+from features.generation.application.video_backend import UnavailableBackend
 from features.generation.application.video_runner import VideoRunner
+from features.generation.testing.mock_backend import MockVideoBackend
 from features.generation.ui.video_page import VideoGenerationPage
-from providers.google_flow.bridge_client import FlowBridgeClient
-from providers.google_flow.switchable_bridge import SwitchableFlowBridge
 from features.generation.application.muse_runner import MuseRunner
 from features.generation.ui.muse_page import MuseVideoPage
 from providers.muse import dom_scripts as muse_dom_scripts
@@ -211,11 +212,11 @@ class MainWindow(QMainWindow):
         )
         # reCAPTCHA của Flow chấm browser có dấu vết QtWebEngine là "hoạt động bất thường".
         apply_chrome_identity(self.google_flow_browser.profile)
-        # Tool YTS Bridge dùng chung profile đăng nhập Google Flow (không tạo profile thứ hai cùng thư mục).
-        # Công tắc "Chế độ test" trên trang VEO3 đổi sang bridge giả lập, không gọi Flow.
-        self.flow_bridge = SwitchableFlowBridge(FlowBridgeClient(self.google_flow_browser.profile, self), self)
-        self.video_runner = VideoRunner(self.flow_bridge, self)
-        self.flow_bridge.page_reset.connect(self.video_runner.on_bridge_reset)
+        # VEO3: chưa có cơ chế tạo video (YTS Bridge đã gỡ 2026-10-01). Công tắc "Chế độ test" trên trang
+        # VEO3 đổi sang backend giả lập, không gọi Flow.
+        self.video_backend = SwitchableVideoBackend(UnavailableBackend(self), mock_factory=MockVideoBackend, parent=self)
+        self.video_runner = VideoRunner(self.video_backend, self)
+        self.video_backend.jobs_lost.connect(self.video_runner.on_backend_reset)
         # Muse: tab đăng nhập là browser nhúng; tạo video chạy trên trang ẩn cùng profile, điều khiển qua DOM.
         self.muse_browser_view = QWebEngineView()
         self.muse_browser = BrowserController(self.muse_browser_view, muse_profile_dir(), profile_name="FootageFinderMuseProfile")
@@ -263,7 +264,7 @@ class MainWindow(QMainWindow):
         self.page_stack.addWidget(self._build_google_flow_page())
         self.page_stack.addWidget(self._build_settings_page())
         self.page_stack.addWidget(self._build_guide_page())
-        self.video_page = VideoGenerationPage(self.video_runner, self.flow_bridge)
+        self.video_page = VideoGenerationPage(self.video_runner, self.video_backend)
         self.video_page.log_message.connect(self._append_log)
         self.video_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
         # Chưa đăng nhập Flow: người dùng đăng nhập trong browser của app (cùng profile với tool).

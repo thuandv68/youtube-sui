@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -35,6 +34,13 @@ from PySide6.QtWidgets import (
 )
 
 from app.paths import app_icon_path
+from features.generation.application.video_backend import (
+    BACKEND_ERROR,
+    BACKEND_LOADING,
+    BACKEND_NOT_LOGGED_IN,
+    BACKEND_READY,
+    BACKEND_UNAVAILABLE,
+)
 from features.generation.application.video_runner import (
     COOLDOWN_STEPS_MIN,
     LOST_JOB_MESSAGE,
@@ -66,15 +72,6 @@ from features.generation.project.job_store import (
     save_generation_settings,
 )
 from features.generation.ui.video_card import FrameGrabber, VideoCard
-from providers.google_flow.bridge_client import (
-    BRIDGE_ERROR,
-    BRIDGE_LOADING,
-    BRIDGE_NOT_LOGGED_IN,
-    BRIDGE_READY,
-    BRIDGE_RECONNECTING,
-    BRIDGE_UNRESPONSIVE,
-    tool_url_problem,
-)
 from ui.widgets.csv_dialog import choose_csv_file
 
 PANEL_BG = "#0c1422"
@@ -92,6 +89,13 @@ STATUS_TEXT = {
     JOB_DONE: ("✓ Xong", "#4ade80"),
     JOB_ERROR: ("Lỗi", "#f87171"),
 }
+BACKEND_COLORS = {
+    BACKEND_READY: "#4ade80",
+    BACKEND_LOADING: "#facc15",
+    BACKEND_ERROR: "#f87171",
+    BACKEND_NOT_LOGGED_IN: "#f87171",
+    BACKEND_UNAVAILABLE: "#6f7c91",
+}
 BAR_COLOR = {JOB_DONE: "#4ade80", JOB_ERROR: "#f87171", JOB_GENERATING: "#8b5cf6", JOB_DOWNLOADING: "#8b5cf6"}
 ALERT_COLORS = {
     "INFO": ("#0f2236", "#2b5b8a", "#bfdbfe"),
@@ -99,12 +103,10 @@ ALERT_COLORS = {
     "ERROR": ("#2a1015", "#7f1d1d", "#fecaca"),
 }
 FEATURE_LABELS = (
-    ("bridge_pairing", "Ghép cặp phiên với YTS Bridge"),
-    ("auto_reconnect", "Tự kết nối lại bridge (backoff)"),
     ("queue_persistence", "Lưu và khôi phục hàng đợi"),
     ("auto_cooldown", "Tự nghỉ rồi thử lại khi Flow từ chối"),
 )
-MOCK_LABEL = "Chế độ test (bridge giả lập, không gọi Flow)"
+MOCK_LABEL = "Chế độ test (backend giả lập, không gọi Flow)"
 MOCK_WARNING = (
     "Chế độ test: video là file mp4 giả, không gọi Flow và không tốn credit. "
     "File vẫn được ghi vào thư mục output của CSV và dòng CSV được đánh dấu xong, nên hãy dùng CSV test riêng."
@@ -180,25 +182,25 @@ class VideoGenerationPage(QWidget):
     # Người dùng muốn mở Flow trong trình duyệt của app (cùng profile) để đăng nhập.
     open_flow_requested = Signal()
 
-    def __init__(self, runner: VideoRunner, bridge, parent: QWidget | None = None) -> None:
+    def __init__(self, runner: VideoRunner, backend, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.runner = runner
-        self.bridge = bridge
+        self.backend = backend
         self.jobs: list[VideoJob] = []
         self.csv_path: Path | None = None
         self.cards: dict[str, VideoCard] = {}
         self._row_widgets: dict[str, tuple[QProgressBar, QLabel, QPushButton]] = {}
         self._loading_settings = False
-        self.settings, self.tool_url = load_generation_settings()
+        self.settings = load_generation_settings()
         self.features = load_generation_features()
         runner.set_options(self.features)
-        if hasattr(bridge, "set_mock"):
-            bridge.set_mock(self.features.mock_bridge)
+        if self._supports_mock():
+            backend.set_mock(self.features.mock_backend)
         self.grabber = FrameGrabber(self)
 
         self._build()
         self._apply_settings_to_controls()
-        self._set_bridge_status(bridge.state, bridge.message)
+        self._set_backend_status(backend.state, backend.message)
         if self._is_mock():
             self.alert.show_message("mock", "WARN", MOCK_WARNING)
 
@@ -207,7 +209,7 @@ class VideoGenerationPage(QWidget):
         runner.running_changed.connect(self._on_running_changed)
         runner.cooldown_changed.connect(self._on_cooldown_changed)
         runner.alert.connect(lambda level, text: self.alert.show_message("alert", level, text))
-        bridge.state_changed.connect(self._set_bridge_status)
+        backend.state_changed.connect(self._set_backend_status)
 
         self._tick = QTimer(self)
         self._tick.setInterval(1000)
@@ -313,22 +315,15 @@ class VideoGenerationPage(QWidget):
         self.alert = AlertBanner()
         layout.addWidget(self.alert)
 
-        bridge_row = QHBoxLayout()
-        bridge_row.setSpacing(6)
-        self.bridge_dot = QLabel("●")
-        bridge_row.addStretch(1)
-        bridge_row.addWidget(self.bridge_dot)
-        self.bridge_label = QLabel("")
-        self.bridge_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
-        bridge_row.addWidget(self.bridge_label)
-        self.tool_btn = QPushButton("Đổi URL tool")
-        self.tool_btn.setStyleSheet(
-            "QPushButton { background:transparent; border:0; color:#8b9ab3; font-size:11px; text-decoration:underline; }"
-            "QPushButton:hover { color:#c4b5fd; }"
-        )
-        self.tool_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.tool_btn.clicked.connect(self._edit_tool_url)
-        bridge_row.addWidget(self.tool_btn)
+        backend_row = QHBoxLayout()
+        backend_row.setSpacing(6)
+        self.backend_dot = QLabel("●")
+        backend_row.addStretch(1)
+        backend_row.addWidget(self.backend_dot)
+        self.backend_label = QLabel("")
+        self.backend_label.setWordWrap(True)
+        self.backend_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
+        backend_row.addWidget(self.backend_label)
         self.options_btn = QToolButton()
         self.options_btn.setText("Tùy chọn")
         self.options_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -345,16 +340,16 @@ class VideoGenerationPage(QWidget):
             action.toggled.connect(lambda checked, name=name: self._on_feature_toggled(name, checked))
             self.feature_actions[name] = action
         self.mock_action = None
-        if hasattr(self.bridge, "set_mock"):
+        if self._supports_mock():
             options_menu.addSeparator()
             self.mock_action = options_menu.addAction(MOCK_LABEL)
             self.mock_action.setCheckable(True)
             self.mock_action.setChecked(self._is_mock())
             self.mock_action.toggled.connect(self._on_mock_toggled)
         self.options_btn.setMenu(options_menu)
-        bridge_row.addWidget(self.options_btn)
-        bridge_row.addStretch(1)
-        layout.addLayout(bridge_row)
+        backend_row.addWidget(self.options_btn)
+        backend_row.addStretch(1)
+        layout.addLayout(backend_row)
 
         actions = QHBoxLayout()
         actions.setSpacing(10)
@@ -551,22 +546,10 @@ class VideoGenerationPage(QWidget):
         # Nhập "từ" lớn hơn "đến" thì hiển thị lại theo giá trị đã sắp xếp.
         self.delay_min_spin.setValue(self.settings.delay_min)
         self.delay_max_spin.setValue(self.settings.delay_max)
-        save_generation_settings(self.settings, self.tool_url)
+        save_generation_settings(self.settings)
         # Khoảng nghỉ đổi được cả khi đang chạy, áp dụng từ lần nghỉ kế tiếp.
         self.runner.update_delay(self.settings.delay_min, self.settings.delay_max)
         self._update_credit()
-
-    def _edit_tool_url(self) -> None:
-        url, ok = QInputDialog.getText(self, "URL tool YTS Bridge", "URL tool (mode=VIEW):", QLineEdit.EchoMode.Normal, self.tool_url)
-        if not ok or not url.strip():
-            return
-        problem = tool_url_problem(url)
-        if problem:
-            QMessageBox.warning(self, "URL tool chưa đúng", problem)
-            return
-        self.tool_url = url.strip()
-        save_generation_settings(self.settings, self.tool_url)
-        self.runner.record("INFO", f"Đã đổi URL tool YTS Bridge: {self.tool_url}")
 
     def _on_feature_toggled(self, name: str, checked: bool) -> None:
         values = dict(vars(self.features))
@@ -577,8 +560,11 @@ class VideoGenerationPage(QWidget):
         label = dict(FEATURE_LABELS)[name]
         self.runner.record("INFO", f"{'Bật' if checked else 'Tắt'}: {label}.")
 
+    def _supports_mock(self) -> bool:
+        return bool(getattr(self.backend, "supports_mock", False))
+
     def _is_mock(self) -> bool:
-        return bool(getattr(self.bridge, "is_mock", False))
+        return bool(getattr(self.backend, "is_mock", False))
 
     def _on_mock_toggled(self, checked: bool) -> None:
         if checked == self._is_mock():
@@ -596,8 +582,8 @@ class VideoGenerationPage(QWidget):
             if answer != QMessageBox.StandardButton.Yes:
                 self._set_mock_checked(False)
                 return
-        self.bridge.set_mock(checked)
-        self.features = GenerationFeatures(**{**vars(self.features), "mock_bridge": checked})
+        self.backend.set_mock(checked)
+        self.features = GenerationFeatures(**{**vars(self.features), "mock_backend": checked})
         save_generation_features(self.features)
         self.runner.set_options(self.features)
         self.runner.record("WARN" if checked else "INFO", f"{'Bật' if checked else 'Tắt'}: {MOCK_LABEL}.")
@@ -686,13 +672,12 @@ class VideoGenerationPage(QWidget):
             self.alert.dismiss()
             return
         self.settings = saved["settings"]
-        self.tool_url = str(saved.get("tool_url") or self.tool_url)
         self._apply_settings_to_controls()
-        if not self._confirm_credit(len(jobs), "Khôi phục hàng đợi"):
+        if not self._backend_usable() or not self._confirm_credit(len(jobs), "Khôi phục hàng đợi"):
             return
-        save_generation_settings(self.settings, self.tool_url)
+        save_generation_settings(self.settings)
         self.alert.dismiss()
-        self.runner.enqueue(jobs, self.settings, self.tool_url, probe_first=bool(saved.get("cooling_down")))
+        self.runner.enqueue(jobs, self.settings, probe_first=bool(saved.get("cooling_down")))
 
     # ================= bảng =================
 
@@ -926,27 +911,21 @@ class VideoGenerationPage(QWidget):
             done = sum(1 for job in self.jobs if job.status == JOB_DONE)
             self.runner.record("INFO", f"VEO3: {done}/{len(self.jobs)} video đã có.")
 
-    def _set_bridge_status(self, state: str, message: str) -> None:
-        color = {
-            BRIDGE_READY: "#4ade80",
-            BRIDGE_LOADING: "#facc15",
-            BRIDGE_RECONNECTING: "#fb923c",
-            BRIDGE_UNRESPONSIVE: "#fb923c",
-            BRIDGE_ERROR: "#f87171",
-            BRIDGE_NOT_LOGGED_IN: "#f87171",
-        }.get(state, "#6f7c91")
+    def _set_backend_status(self, state: str, message: str) -> None:
+        color = BACKEND_COLORS.get(state, "#6f7c91")
         if self._is_mock():
             color = "#f59e0b"
             message = f"CHẾ ĐỘ TEST · {message}"
-        self.bridge_dot.setStyleSheet(f"background:transparent; color:{color}; font-size:10px;")
-        self.bridge_label.setText(message or "YTS Bridge chưa kết nối")
-        self.bridge_label.setToolTip(message)
-        if state == BRIDGE_NOT_LOGGED_IN:
+        self.backend_dot.setStyleSheet(f"background:transparent; color:{color}; font-size:10px;")
+        self.backend_label.setText(message or "Chưa kết nối cơ chế tạo video")
+        self.backend_label.setToolTip(message)
+        self._sync_controls()
+        if state == BACKEND_NOT_LOGGED_IN:
             self.alert.show_message(
                 "login", "ERROR", "Chưa đăng nhập Google Flow trong app. Đăng nhập rồi bấm Bắt đầu tạo lại.",
                 [("Mở Flow", self.open_flow_requested.emit)],
             )
-        elif state == BRIDGE_READY:
+        elif state == BACKEND_READY:
             self.alert.hide_kind("login")
 
     # ================= lệnh =================
@@ -960,6 +939,13 @@ class VideoGenerationPage(QWidget):
         credits = estimate_credits(count, self.settings)
         self.credit_label.setText(f"{count} video · ước tính {credits} credit" if self.jobs else "")
         self._sync_controls()
+
+    def _backend_usable(self) -> bool:
+        """Có cơ chế tạo video không; không có thì báo người dùng và không gửi gì."""
+        if self.backend.can_generate:
+            return True
+        QMessageBox.information(self, "Chưa tạo được video", self.backend.message)
+        return False
 
     def _confirm_credit(self, count: int, title: str, warning: str = "") -> bool:
         if self._is_mock():
@@ -986,31 +972,31 @@ class VideoGenerationPage(QWidget):
         # Ô "nghỉ" vừa gõ mà chưa rời ô thì chưa lưu: đọc lại toàn bộ ô cấu hình trước khi chạy.
         self._on_config_changed()
         jobs = self._pending_jobs()
-        if not jobs or not self._confirm_credit(len(jobs), "Bắt đầu tạo video"):
+        if not jobs or not self._backend_usable() or not self._confirm_credit(len(jobs), "Bắt đầu tạo video"):
             return
-        save_generation_settings(self.settings, self.tool_url)
-        self.runner.enqueue(jobs, self.settings, self.tool_url)
+        save_generation_settings(self.settings)
+        self.runner.enqueue(jobs, self.settings)
 
     def _retry_job(self, job: VideoJob) -> None:
-        if job.is_active or self.runner.is_queued(job):
+        if job.is_active or self.runner.is_queued(job) or not self._backend_usable():
             return
         warning = ""
         if job.error in (LOST_JOB_MESSAGE, RESUBMIT_BLOCKED_MESSAGE) or job.error.startswith("Quá thời gian"):
             warning = (
-                f"{job.asset_id} đã được gửi lên Flow trước đó và app chưa nhận được video. "
+                f"{job.asset_id} đã được gửi đi trước đó và app chưa nhận được video. "
                 "Hãy kiểm tra Gallery Flow trước; tạo lại có thể tốn credit hai lần."
             )
         if not self._confirm_credit(1, f"Tạo lại {job.asset_id}", warning):
             return
-        self.runner.enqueue([job], self.settings, self.tool_url, allow_resubmit=True)
+        self.runner.enqueue([job], self.settings, allow_resubmit=True)
 
     def _regenerate_selected(self) -> None:
         cards = [card for card in self.cards.values() if card.is_selected()]
-        if not cards or not self._confirm_credit(len(cards), "Tạo lại video đã chọn"):
+        if not cards or not self._backend_usable() or not self._confirm_credit(len(cards), "Tạo lại video đã chọn"):
             return
         for card in cards:
             card.set_selected(False)
-        self.runner.enqueue([card.job for card in cards], self.settings, self.tool_url, allow_resubmit=True)
+        self.runner.enqueue([card.job for card in cards], self.settings, allow_resubmit=True)
         self._update_selection()
 
     def _stop(self) -> None:
@@ -1031,16 +1017,18 @@ class VideoGenerationPage(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(job.path))
 
     def _sync_controls(self) -> None:
+        if not hasattr(self, "start_btn"):
+            return
         running = self.runner.running
         has_pending = bool(self.jobs) and bool(self._pending_jobs())
-        self.start_btn.setEnabled(not running and has_pending)
+        self.start_btn.setEnabled(not running and has_pending and bool(self.backend.can_generate))
         if running and self.runner.cooling_down:
             self.start_btn.setText("Đang tạm nghỉ...")
         else:
             self.start_btn.setText("Đang tạo..." if running else "Bắt đầu tạo")
         self.stop_btn.setEnabled(running and not self.runner.stopping)
         self.stop_btn.setText("Đang dừng..." if self.runner.stopping else "Dừng")
-        for widget in (self.csv_btn, self.model_combo, self.tool_btn):
+        for widget in (self.csv_btn, self.model_combo):
             widget.setEnabled(not running)
         spec = model_spec(self.settings.model)
         for dur, button in self.duration_buttons.items():

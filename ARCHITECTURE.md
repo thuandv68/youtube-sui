@@ -17,11 +17,12 @@
         storage/                 asset library, thumbnail persistence
         ai/                      AI scoring dành riêng cho footage
         ui/                      queue controller, footage card
-      generation/                tạo video VEO3 qua Flow (domain/project/application/ui)
+      generation/                tạo video VEO3 (chưa có cơ chế, có chế độ test) và qua Muse
       video_builder/             feature dựng video trong tương lai
     providers/
       stock/                     Envato, Pexels, Pixabay
-      google_flow/               tích hợp Google Flow (hiện có login)
+      google_flow/               đăng nhập Google Flow (YTS Bridge đã gỡ)
+      muse/                      điều khiển chat muse.ai qua DOM
     infrastructure/
       browser/                   browser controller dùng chung
       downloads/                 transfer, archive, rename, download log
@@ -55,9 +56,13 @@ features/footage/ sở hữu SearchInputRow, StockCandidate, search/download wor
 
 ### Generation
 
-features/generation/ sở hữu VideoJob/VideoSettings, đọc dòng veo3 từ CSV, VideoRunner (hàng đợi 1 luồng, nghỉ ngẫu nhiên, tải về, ghi CSV, recovery inflight) và trang "Tạo video VEO3". Nó gọi Flow SDK qua providers/google_flow/bridge_client.py (tool "YTS Bridge" chạy trong Flow, trang ẩn dùng chung profile Google Flow). Ghi provider/path dùng lại features/footage/project/beat_csv_writer.py (contract CSV chung). Thiết kế: features/generation/docs/VIDEO_GENERATION.md mục 8.
+features/generation/ sở hữu VideoJob/VideoSettings, đọc dòng veo3 từ CSV, VideoRunner (hàng đợi 1 luồng, nghỉ ngẫu nhiên, tải về, ghi CSV, recovery inflight, tự nghỉ) và trang "Tạo video VEO3". Ghi provider/path dùng lại features/footage/project/beat_csv_writer.py (contract CSV chung). Thiết kế: features/generation/docs/VIDEO_GENERATION.md.
 
-Hiện providers/google_flow/ chỉ còn phần đăng nhập Google Flow (profile browser riêng, kiểm tra login).
+Runner gọi cơ chế tạo video qua cổng VideoBackend (application/video_backend.py). Cơ chế YTS Bridge đã gỡ ngày 2026-10-01; hiện ui/main_window.py nối `SwitchableVideoBackend(UnavailableBackend, mock_factory=MockVideoBackend)`, nên nút tạo bị khóa và chỉ "Chế độ test" chạy được. Backend giả lập nằm ở features/generation/testing/ và không được luồng chính import trực tiếp. Cơ chế mới sẽ là một adapter trong providers/ thực hiện VideoBackend, thay cho UnavailableBackend.
+
+providers/google_flow/ hiện chỉ còn phần đăng nhập Google Flow; profile browser riêng và script kiểm tra login vẫn nằm trong ui/main_window.py.
+
+Feature này còn có MuseRunner (application/muse_runner.py) và trang "Tạo video Muse" (ui/muse_page.py). Hai thành phần này cũng đọc các dòng veo3 của CSV nhưng tạo video bằng cách điều khiển chat muse.ai qua providers/muse/ (muse_client.py, dom_scripts.py). Rule thuần (tiền tố "Tạo video 16:9", quy tắc của đoạn chat, timeout) nằm ở domain/muse.py. Muse chỉ hydrate khi trang đang hiển thị, nên trang điều khiển chạy trong một cửa sổ tool không viền đặt ngoài màn hình. Cứ 12 video thì mở đoạn chat mới. Video ghi ra footage/<asset_id>.mp4 với provider=muse. Dòng nào đã có file thì bỏ qua, nên VEO3 và Muse không tạo trùng.
 
 ### Video builder
 
@@ -75,12 +80,13 @@ features/video_builder/ nhận asset từ CSV hoặc media manifest, sở hữu 
 
 Sidebar thuộc app shell. Mỗi feature cung cấp page/widget/controller riêng. Main window chỉ khởi tạo dependency, đăng ký page, nối signal cấp ứng dụng và quản lý shutdown.
 
-Code nghiệp vụ mới không được thêm vào ui/main_window.py. File này còn logic footage cũ và sẽ được tách dần theo behavior test, không rewrite big-bang.
+Code nghiệp vụ mới không được thêm vào ui/main_window.py. File này còn logic footage cũ, phần đăng nhập Google Flow và phần đăng nhập Muse (browser, trang "Đăng nhập Muse", kiểm tra login). Các phần này sẽ được tách dần theo behavior test, không rewrite big-bang.
 
 ## Provider rules
 
 - providers/stock/ tích hợp nguồn stock.
-- providers/google_flow/ tích hợp session và tạo media của Google Flow.
+- providers/google_flow/ tích hợp session (và sau này cơ chế tạo media) của Google Flow.
+- providers/muse/ điều khiển chat muse.ai qua DOM. Muse không có SDK/bridge, nên client chỉ biết DOM; hàng đợi/CSV thuộc feature generation.
 - Provider trả result có cấu trúc; JavaScript DOM trả ok, code, message, data và debug.
 - Page samples là test fixtures, không tham gia runtime.
 - Không dùng class Angular sinh động làm selector chính.
@@ -89,13 +95,13 @@ Code nghiệp vụ mới không được thêm vào ui/main_window.py. File này
 
 Cấu trúc thư mục đã đúng hướng nhưng dependency chưa hoàn toàn đạt trạng thái đích:
 
-1. `ui/main_window.py` vẫn chứa nhiều state/orchestration footage và cả script kiểm tra login Google Flow. Cần tách lần lượt FootagePage, LoginPage, Google Flow session adapter và application controller dựa trên behavior test.
+1. `ui/main_window.py` vẫn chứa nhiều state/orchestration footage, script kiểm tra login Google Flow và phần browser/trang đăng nhập/kiểm tra login Muse. Cần tách lần lượt FootagePage, LoginPage, session adapter của Google Flow và Muse, và application controller dựa trên behavior test.
 2. app/settings_service.py đang import catalog AI và default của stock provider. Cần tách AppSettings thành cấu hình app chung và cấu hình theo feature/provider, sau đó compose ở bootstrap.
 3. infrastructure/browser và infrastructure/proxy đang nhận AppSettings. Cần thay bằng BrowserConfig và ProxyConfig nhỏ, không phụ thuộc application settings.
 4. Stock provider đang map trực tiếp sang model StockCandidate của footage. Điều này chấp nhận được khi provider chỉ phục vụ footage; nếu provider được tái sử dụng, cần provider DTO/port trung lập.
 5. features/footage/application/download_utils.py còn hiểu StockCandidate. Trước khi generation dùng download chung, cần đưa download request/result thuần xuống infrastructure.
 
-Đây là roadmap refactor theo boundary, không phải lý do để rewrite toàn bộ cùng lúc. Mọi bước phải giữ test xanh và dữ liệu runtime tương thích.
+Đây là roadmap refactor theo boundary, không phải lý do để rewrite toàn bộ cùng lúc. Mọi bước phải giữ behavior và dữ liệu runtime tương thích. Repo hiện không có test tự động (tests/ đã xóa 2026-09-28), nên mỗi bước cần kiểm tra bằng smoke test hoặc chạy thật.
 
 ## Change strategy
 
