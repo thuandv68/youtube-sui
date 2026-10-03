@@ -39,6 +39,7 @@ from features.footage.domain.models import (
     SearchInputRow,
 )
 from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, normalize_source_provider
+from ui.widgets.follow_scroll import follow_table_row
 
 
 PHASE_IDLE = "idle"
@@ -175,10 +176,7 @@ class QueueTableController:
         table_row = self.row_table_map.get(row_id)
         if table_row is None:
             return
-        item = self.table.item(table_row, 0) or self.table.item(table_row, STATUS_COLUMN)
-        if not item:
-            return
-        self.table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+        follow_table_row(self.table, table_row)
 
     # --- Nhãn / màu ---
 

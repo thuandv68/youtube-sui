@@ -32,6 +32,7 @@ from features.generation.ui.video_card import FrameGrabber, VideoCard
 from features.generation.ui.video_page import BAR_COLOR, BUTTON_STYLE, PANEL_BG, STATUS_TEXT, AlertBanner, _icon
 from providers.muse.muse_client import MUSE_ERROR, MUSE_LOADING, MUSE_NOT_LOGGED_IN, MUSE_READY
 from ui.widgets.csv_dialog import choose_csv_file
+from ui.widgets.follow_scroll import follow_scroll_widget, follow_table_row
 
 
 class MuseVideoPage(QWidget):
@@ -50,6 +51,8 @@ class MuseVideoPage(QWidget):
         self.csv_path: Path | None = None
         self.cards: dict[str, VideoCard] = {}
         self._row_widgets: dict[str, tuple[QProgressBar, QLabel, QPushButton]] = {}
+        # Dòng gần nhất đã cuộn theo, để mỗi job chỉ kích hoạt cuộn một lần khi bắt đầu tạo.
+        self._followed_key: str | None = None
         self.grabber = FrameGrabber(self)
         self._build()
         self._set_client_status(client.state, client.message)
@@ -272,6 +275,7 @@ class MuseVideoPage(QWidget):
         self.csv_path = Path(path).resolve()
         self.csv_edit.setText(str(self.csv_path))
         self.jobs = jobs
+        self._followed_key = None
         self.runner.set_project(self.csv_path)
         done = sum(1 for job in jobs if job.status == JOB_DONE)
         self.runner.record("INFO", f"CSV Muse: {len(jobs)} dòng veo3, {done} đã xong, {len(self._pending_jobs())} chưa tạo.")
@@ -390,6 +394,7 @@ class MuseVideoPage(QWidget):
             card.setParent(None)
             card.deleteLater()
         self.cards.clear()
+        self.grid_host.setMinimumHeight(0)
         self._relayout_cards()
         self._update_selection()
 
@@ -452,12 +457,23 @@ class MuseVideoPage(QWidget):
         key = self._row_key(job)
         if job.status != JOB_PENDING or key in self.cards:
             new_card = key not in self.cards
-            self._ensure_card(job).refresh()
+            card = self._ensure_card(job)
+            card.refresh()
             if new_card:
                 self._relayout_cards()
+                QTimer.singleShot(0, lambda card=card: follow_scroll_widget(self.scroll, card, self.grid.verticalSpacing(), extend=True))
+        if job.status == JOB_GENERATING and key != self._followed_key:
+            self._followed_key = key
+            self._follow_row(job)
         self._update_summary()
         self._update_selection()
         self._sync_controls()
+
+    def _follow_row(self, job: VideoJob) -> None:
+        for row, item in enumerate(self.jobs):
+            if item is job:
+                follow_table_row(self.table, row)
+                return
 
     def _refresh_active(self) -> None:
         if not self.runner.running:

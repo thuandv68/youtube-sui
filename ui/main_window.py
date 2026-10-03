@@ -75,6 +75,7 @@ from ui.pages.settings_page import SettingsPage
 from features.footage.ui.queue_table import QueueTableController
 from ui.theme import APP_STYLE_SHEET, SECTION_TITLE_STYLE
 from ui.widgets.csv_dialog import choose_csv_file
+from ui.widgets.follow_scroll import follow_scroll_widget
 from features.footage.ui.footage_card import FootageCard
 from features.generation.application.switchable_backend import SwitchableVideoBackend
 from features.generation.application.google_flow_video_backend import GoogleFlowVideoBackend
@@ -238,6 +239,7 @@ class MainWindow(QMainWindow):
         # Muse: tab đăng nhập là browser nhúng; tạo video chạy trên trang ẩn cùng profile, điều khiển qua DOM.
         self.muse_browser_view = QWebEngineView()
         self.muse_browser = BrowserController(self.muse_browser_view, muse_profile_dir(), profile_name="FootageFinderMuseProfile")
+        self.muse_browser.set_zoom_factor(1.0)  # Tab đăng nhập Muse hiển thị 100%, không theo zoom Envato.
         apply_chrome_identity(self.muse_browser.profile)
         self.muse_client = MuseClient(self.muse_browser.profile, self)
         self.muse_runner = MuseRunner(self.muse_client, self)
@@ -1468,7 +1470,7 @@ class MainWindow(QMainWindow):
 
 
     def _scroll_result_to_card(self, card: FootageCard) -> None:
-        QTimer.singleShot(0, lambda card=card: self.grid_scroll.ensureWidgetVisible(card, 12, 12))
+        QTimer.singleShot(0, lambda card=card: follow_scroll_widget(self.grid_scroll, card, self.grid_layout.verticalSpacing()))
 
     def _build_placeholder_cards_from_rows(self) -> None:
         for row in self.rows:
