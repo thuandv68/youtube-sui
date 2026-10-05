@@ -1,7 +1,6 @@
-"""Cấu hình link API video của người dùng, đọc từ `data/google_flow_api.json`.
+"""Cấu hình link API video, đọc từ `data/google_flow_api.json`.
 
-File được tự tạo với giá trị mặc định ở lần chạy đầu. Khi deploy API lên máy chủ chỉ cần sửa
-file này rồi mở lại app. Biến môi trường `FLOW_API_BASE_URL`, `FLOW_BATCHEXECUTE_PATH`,
+File được tự tạo với giá trị mặc định ở lần chạy đầu. Biến môi trường `FLOW_API_BASE_URL`, `FLOW_BATCHEXECUTE_PATH`,
 `FLOW_ASSET_ALLOWED_HOSTS` (nếu đặt) ghi đè giá trị trong file.
 """
 
@@ -21,7 +20,7 @@ DEFAULT_ASSET_ALLOWED_HOSTS = ("flow-content.google",)
 
 @dataclass(frozen=True)
 class GoogleFlowApiConfig:
-    # Gốc API của người dùng, ví dụ "https://api.example.com/".
+    # Gốc API, ví dụ "https://api.example.com/".
     base_url: str = DEFAULT_API_BASE_URL
     # Path endpoint RPC, nối sau base_url.
     batchexecute_path: str = DEFAULT_BATCHEXECUTE_PATH

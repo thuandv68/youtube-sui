@@ -1,6 +1,6 @@
-"""Client workflow video cho API service của chính người dùng.
+"""Client workflow video cho API service.
 
-Client này không gọi endpoint Google Flow. Các request dạng RPC của nó gửi tới
+Các request dạng RPC của nó gửi tới
 base URL do người dùng cấu hình, nơi triển khai contract đã ghi trong research.
 """
 
@@ -95,7 +95,7 @@ class _AllowedAssetRedirect(HTTPRedirectHandler):
 
 
 class GoogleFlowVideoWorkflow:
-    """Gọi API video của người dùng và các URL media đã ký của API đó."""
+    """Gọi API video và các URL media đã ký của API đó."""
 
     def __init__(
         self,
@@ -126,7 +126,7 @@ class GoogleFlowVideoWorkflow:
             pass
 
     def _call_rpc(self, rpc_id: str, project_id: str, payload: object) -> str:
-        """Gửi một RPC tới API của người dùng, trả chuỗi JSON kết quả của rpc_id."""
+        """Gửi một RPC tới API , trả chuỗi JSON kết quả của rpc_id."""
         http_request = make_request(
             base_url=self.base_url,
             project_id=project_id,
@@ -159,10 +159,10 @@ class GoogleFlowVideoWorkflow:
         request: VideoGenerationRequest,
         recaptcha_token: str | Future[str],
     ) -> VideoGenerationResult:
-        """Tạo video qua API của người dùng đã cấu hình.
+        """Tạo video qua API  đã cấu hình.
 
         Luồng: chờ token được truyền trực tiếp hoặc lấy qua trao đổi WebSocket
-        ``captcha_request``/``captcha_response`` với extension của người dùng, dựng
+        ``captcha_request``/``captcha_response`` với extension , dựng
         payload tương thích YhhmEf, POST tới ``base_url`` rồi parse task/media ID.
         Method này không gửi request nào tới endpoint API của Google Flow.
 
@@ -236,7 +236,7 @@ class GoogleFlowVideoWorkflow:
         action: str = "IMAGE_GENERATION",
         token_timeout: float = 30.0,
     ) -> Future[VideoGenerationResult]:
-        """Lấy reCAPTCHA qua WebSocket client của người dùng, rồi gọi API của người dùng.
+        """Lấy reCAPTCHA qua WebSocket client , rồi gọi API .
 
         Truyền ``VideoGenerationRequest`` gồm prompt, project ID, model key,
         aspect ratio (1=9:16, 2=16:9) và count (tùy chọn). ``token_provider``
@@ -258,7 +258,7 @@ class GoogleFlowVideoWorkflow:
         project_id: str,
         media_ids: tuple[str, ...],
     ) -> tuple[VideoProgress, ...]:
-        """Poll trạng thái media từ API của người dùng; thao tác này không xin token."""
+        """Poll trạng thái media từ API ;"""
         if not project_id.strip():
             raise ValueError("project_id không được rỗng")
         payload = make_progress_payload(media_ids)
