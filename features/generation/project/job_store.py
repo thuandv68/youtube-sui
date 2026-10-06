@@ -11,6 +11,7 @@ from pathlib import Path
 
 from app.paths import recovery_dir, user_data_dir
 from features.generation.domain.models import GenerationFeatures, VideoSettings
+from features.generation.domain.muse import MUSE_BATCH_DEFAULT, MUSE_BATCH_MAX, MUSE_BATCH_MIN
 
 QUEUE_FILE_VERSION = 1
 # Khóa không được làm mới quá lâu → coi như phiên giữ khóa đã chết (crash, tắt máy).
@@ -50,6 +51,24 @@ def load_generation_features() -> GenerationFeatures:
 def save_generation_features(features: GenerationFeatures) -> None:
     payload = _read_settings_file()
     payload["features"] = asdict(features)
+    _write_json_atomic(settings_path(), payload)
+
+
+def load_muse_batch_size() -> int:
+    """Số prompt mỗi tin Muse người dùng chọn lần trước (khóa `muse` trong generation_settings.json)."""
+    muse = _read_settings_file().get("muse")
+    try:
+        size = int(muse.get("batch_size")) if isinstance(muse, dict) else MUSE_BATCH_DEFAULT
+    except (TypeError, ValueError):
+        size = MUSE_BATCH_DEFAULT
+    return max(MUSE_BATCH_MIN, min(MUSE_BATCH_MAX, size))
+
+
+def save_muse_batch_size(size: int) -> None:
+    payload = _read_settings_file()
+    muse = payload.get("muse") if isinstance(payload.get("muse"), dict) else {}
+    muse["batch_size"] = max(MUSE_BATCH_MIN, min(MUSE_BATCH_MAX, int(size)))
+    payload["muse"] = muse
     _write_json_atomic(settings_path(), payload)
 
 

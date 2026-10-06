@@ -56,6 +56,15 @@ class _MusePage(QWebEnginePage):
         if level == QWebEnginePage.JavaScriptConsoleMessageLevel.ErrorMessageLevel:
             self._on_console(f"lỗi console: {message} ({str(source_id)[:120]}:{line_number})")
 
+    # Trang điều khiển nằm ngoài màn hình: hộp thoại JS (vd. "Rời trang?" khi còn tin chưa gửi xong)
+    # không ai bấm được và chặn trang. Tự trả lời, chỉ ghi log.
+    def javaScriptAlert(self, security_origin, message) -> None:  # noqa: N802
+        self._on_console(f"hộp thoại alert: {message[:200]}")
+
+    def javaScriptConfirm(self, security_origin, message) -> bool:  # noqa: N802
+        self._on_console(f"hộp thoại confirm (tự đồng ý): {message[:200]}")
+        return True
+
 
 class MuseClient(QObject):
     """Các thao tác DOM trên chat Muse; mọi kết quả trả qua callback."""

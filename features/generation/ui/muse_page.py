@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QVBoxLayout,
@@ -27,9 +28,11 @@ from PySide6.QtWidgets import (
 
 from features.generation.application.muse_runner import MuseRunner
 from features.generation.domain.models import JOB_DONE, JOB_DOWNLOADING, JOB_ERROR, JOB_GENERATING, JOB_PENDING, VideoJob
+from features.generation.domain.muse import MUSE_BATCH_MAX, MUSE_BATCH_MIN, MUSE_BATCH_RECOMMENDED_MAX
 from features.generation.project.csv_loader import VideoCsvError, load_veo3_jobs, output_dir_for_csv
+from features.generation.project.job_store import load_muse_batch_size, save_muse_batch_size
 from features.generation.ui.video_card import FrameGrabber, VideoCard
-from features.generation.ui.video_page import BAR_COLOR, BUTTON_STYLE, PANEL_BG, STATUS_TEXT, AlertBanner, _icon
+from features.generation.ui.video_page import BAR_COLOR, BUTTON_STYLE, FIELD_STYLE, LABEL_STYLE, PANEL_BG, STATUS_TEXT, AlertBanner, _icon
 from providers.muse.muse_client import MUSE_ERROR, MUSE_LOADING, MUSE_NOT_LOGGED_IN, MUSE_READY
 from ui.widgets.csv_dialog import choose_csv_file
 from ui.widgets.follow_scroll import follow_scroll_widget, follow_table_row
@@ -170,6 +173,33 @@ class MuseVideoPage(QWidget):
         status_row.addWidget(self.status_label)
         status_row.addStretch(1)
         layout.addLayout(status_row)
+
+        # Số prompt gửi trong một tin Muse; 1 = mỗi tin 1 video như trước.
+        batch_row = QHBoxLayout()
+        batch_row.setSpacing(8)
+        batch_label = QLabel("Số prompt mỗi tin")
+        batch_label.setStyleSheet(LABEL_STYLE + " font-size:12px;")
+        batch_label.setToolTip("Gửi nhiều prompt trong một tin, Muse trả cả batch một lần. Chọn 1 để gửi mỗi tin 1 video.")
+        batch_row.addWidget(batch_label)
+        batch_row.addStretch(1)
+        self.batch_spin = QSpinBox()
+        self.batch_spin.setRange(MUSE_BATCH_MIN, MUSE_BATCH_MAX)
+        self.runner.set_batch_size(load_muse_batch_size())
+        self.batch_spin.setValue(self.runner.batch_size)
+        self.batch_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.batch_spin.setFixedWidth(64)
+        self.batch_spin.setStyleSheet("QSpinBox { " + FIELD_STYLE + " }")
+        self.batch_spin.valueChanged.connect(self._on_batch_size_changed)
+        batch_row.addWidget(self.batch_spin)
+        layout.addLayout(batch_row)
+        self.batch_hint = QLabel(
+            f"Muse khuyên tối đa {MUSE_BATCH_RECOMMENDED_MAX} prompt/tin: batch lớn chờ lâu hơn, "
+            "Muse gặp sự cố thì lỗi cả batch."
+        )
+        self.batch_hint.setWordWrap(True)
+        self.batch_hint.setStyleSheet("background:transparent; color:#facc15; font-size:11px;")
+        layout.addWidget(self.batch_hint)
+        self._sync_batch_hint()
 
         actions = QHBoxLayout()
         actions.setSpacing(10)
@@ -524,12 +554,26 @@ class MuseVideoPage(QWidget):
             return
         answer = QMessageBox.question(
             self, "Bắt đầu tạo video Muse",
-            f"Gửi lần lượt {len(jobs)} prompt lên Muse (mỗi tin 1 video 16:9). Tiếp tục?",
+            self._start_question(len(jobs)),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.runner.enqueue(jobs)
+
+    def _on_batch_size_changed(self, size: int) -> None:
+        self.runner.set_batch_size(size)
+        save_muse_batch_size(self.runner.batch_size)
+        self._sync_batch_hint()
+
+    def _sync_batch_hint(self) -> None:
+        self.batch_hint.setVisible(self.runner.batch_size > MUSE_BATCH_RECOMMENDED_MAX)
+
+    def _start_question(self, count: int) -> str:
+        size = self.runner.batch_size
+        if size <= 1:
+            return f"Gửi lần lượt {count} prompt lên Muse (mỗi tin 1 video 16:9). Tiếp tục?"
+        return f"Gửi {count} prompt lên Muse, mỗi tin tối đa {size} prompt (mỗi prompt 1 video 16:9). Tiếp tục?"
 
     def _retry_job(self, job: VideoJob) -> None:
         if job.is_active or self.runner.is_queued(job):

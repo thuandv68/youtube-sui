@@ -118,34 +118,65 @@ return reply(true, "count", "", { count: userMatches(key).length, composer_value
 
 
 def poll_js(key: str) -> str:
-    """Trạng thái lượt trả lời của tin người dùng mới nhất khớp khóa: video, chữ, đang bận."""
+    """Lượt trả lời của tin người dùng mới nhất khớp khóa: chữ và video theo đúng thứ tự trên trang.
+
+    `seq` xen kẽ {text} và {video: chỉ số, label, has_src}; chỉ số video theo thứ tự
+    giống start_download_js. Muse đang làm việc (busy) khi có tin "Assistant đang nhập"
+    (data-testid=hatch-chat-typing-indicator) hoặc dòng trạng thái dưới avatar ghi "Đang tạo video".
+    """
     return _wrap(f"const key = {json.dumps(key)};\n" + r"""
 const matches = userMatches(key);
 if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
 const anchor = matches[matches.length - 1];
 const items = replyOf(anchor);
+const seq = [];
 const videos = [];
 const texts = [];
 let busy = false;
 for (const m of items) {
+  if (m.dataset.testid === "hatch-chat-typing-indicator") { busy = true; continue; }
   if (m.querySelector('[aria-busy="true"]') || m.getAttribute("aria-busy") === "true") busy = true;
-  const wrappers = m.querySelectorAll("[data-hatch-video-wrapper]");
-  for (const w of wrappers) {
-    const v = w.querySelector("video");
-    videos.push({
-      label: clean(w.getAttribute("aria-label")).slice(0, 200),
-      has_src: Boolean(v && (v.currentSrc || v.src)),
-      ready_state: v ? v.readyState : -1,
-    });
-  }
-  if (!wrappers.length) {
-    const t = bodyText(m).replace(/^Tin nhắn của Assistant:\s*/i, "");
-    if (t) texts.push(t.slice(0, 400));
-  }
+  let buf = "";
+  const flush = () => {
+    const t = clean(buf).replace(/^Tin nhắn của Assistant:\s*/i, "");
+    if (t) { seq.push({ text: t.slice(0, 600) }); texts.push(t.slice(0, 400)); }
+    buf = "";
+  };
+  const walk = (node) => {
+    for (const c of node.childNodes) {
+      if (c.nodeType === 3) buf += c.textContent;
+      else if (c.nodeType === 1) {
+        if (c.hasAttribute("data-message-accessibility-surrogate")) continue;
+        if (c.hasAttribute("data-hatch-video-wrapper")) {
+          flush();
+          const v = c.querySelector("video");
+          const video = {
+            video: videos.length,
+            label: clean(c.getAttribute("aria-label")).slice(0, 200),
+            has_src: Boolean(v && (v.currentSrc || v.src)),
+            ready_state: v ? v.readyState : -1,
+          };
+          videos.push(video);
+          seq.push(video);
+        } else {
+          if (/^(P|DIV|LI|BR|H\d)$/.test(c.tagName)) buf += " ";
+          walk(c);
+        }
+      }
+    }
+  };
+  walk(m);
+  flush();
 }
-const slot = document.querySelector("[data-hatch-composer-action-slot]");
-const actions = slot ? [...slot.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") || clean(b.textContent)) : [];
-return reply(true, "poll", "", { videos, texts, busy, reply_count: items.length, composer_actions: actions });
+const nav = document.querySelector('[data-hatch-avatar-stage="chat-nav"]');
+const status = nav ? clean(nav.innerText) : "";
+if (/đang tạo/i.test(status)) busy = true;
+// Tin hiện trong chat ngay khi bấm Gửi (optimistic); "Vẫn đang gửi" dưới tin = server chưa nhận.
+const anchorTail = clean((anchor.nextElementSibling || {}).innerText || "") + " " + clean(anchor.innerText).slice(-80);
+const sending = /vẫn đang gửi|đang gửi/i.test(anchorTail) || /vẫn đang gửi/i.test(clean(document.body.innerText).slice(-3000));
+return reply(true, "poll", "", {
+  seq, videos, texts, busy, sending, status: status.slice(0, 80), reply_count: items.length, path: location.pathname,
+});
 """)
 
 
