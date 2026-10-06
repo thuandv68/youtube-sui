@@ -165,6 +165,9 @@ class JobRunner(QObject):
         self._ai_worker: AISelectionWorker | None = None
         self._ai_worker_mode = ""
         self._provider_search_worker: ProviderSearchWorker | None = None
+        # Giữ tham chiếu mọi QThread đến khi `finished`: QThread mất tham chiếu Python khi còn chạy thì
+        # Qt gọi qFatal("Destroyed while thread is still running") và app thoát không báo lỗi.
+        self._live_workers: set[QThread] = set()
         self._reselect_old_candidate: StockCandidate | None = None
         self._ai_usage = AIUsageTracker()
         self.browser.load_finished.connect(self._on_page_loaded)
@@ -399,10 +402,25 @@ class JobRunner(QObject):
         worker.search_succeeded.connect(self._handle_provider_search_success)
         worker.search_failed.connect(self._handle_provider_search_failed)
         worker.finished.connect(self._cleanup_provider_search_worker)
+        self._live_workers.add(worker)
         self._provider_search_worker = worker
         worker.start()
 
+    def _from_stale_worker(self, current: QThread | None, sender: QObject | None = None) -> bool:
+        """Tín hiệu đến từ worker đã bị thay bằng worker mới (vd. chọn lại candidate ngay sau khi AI chọn)."""
+        sender = sender if sender is not None else self.sender()
+        return isinstance(sender, QThread) and sender is not current
+
+    def _retire_finished_worker(self, current: QThread | None) -> bool:
+        """Slot `finished`: thả tham chiếu giữ worker; True nếu đó là worker hiện tại (được phép dọn state)."""
+        # Giữ biến cục bộ: discard có thể bỏ tham chiếu cuối, sau đó self.sender() trả None.
+        worker = self.sender()
+        self._live_workers.discard(worker)
+        return not self._from_stale_worker(current, worker)
+
     def _handle_provider_search_success(self, candidates: object) -> None:
+        if self._from_stale_worker(self._provider_search_worker):
+            return
         if not self.running or self.current_index < 0 or self.current_index >= len(self.rows):
             return
 
@@ -431,6 +449,8 @@ class JobRunner(QObject):
         self._process_next_query()
 
     def _handle_provider_search_failed(self, error: str) -> None:
+        if self._from_stale_worker(self._provider_search_worker):
+            return
         if not self.running or self.current_index < 0 or self.current_index >= len(self.rows):
             return
         row = self.rows[self.current_index]
@@ -441,6 +461,8 @@ class JobRunner(QObject):
         self._finalize_current_row(row)
 
     def _cleanup_provider_search_worker(self) -> None:
+        if not self._retire_finished_worker(self._provider_search_worker):
+            return
         self._provider_search_worker = None
 
     def _stop_provider_search_worker(self) -> None:
@@ -743,9 +765,12 @@ class JobRunner(QObject):
         self._ai_worker.selection_succeeded.connect(self._handle_ai_selection_success)
         self._ai_worker.selection_failed.connect(self._handle_ai_selection_failed)
         self._ai_worker.finished.connect(self._cleanup_ai_worker)
+        self._live_workers.add(self._ai_worker)
         self._ai_worker.start()
 
     def _handle_ai_selection_success(self, selection: SelectionResult) -> None:
+        if self._from_stale_worker(self._ai_worker):
+            return
         self._update_codex_session_id(selection)
         if self._ai_worker_mode == "reselect":
             self._handle_reselection_success(selection)
@@ -763,6 +788,8 @@ class JobRunner(QObject):
         self._finalize_current_row(row)
 
     def _handle_ai_selection_failed(self, error: str) -> None:
+        if self._from_stale_worker(self._ai_worker):
+            return
         if self._ai_worker_mode == "reselect":
             old_candidate = self._reselect_old_candidate
             if old_candidate:
@@ -782,6 +809,9 @@ class JobRunner(QObject):
         self.run_finished.emit()
 
     def _cleanup_ai_worker(self) -> None:
+        # Worker cũ kết thúc sau khi đã có worker chọn lại: không được bỏ tham chiếu worker mới đang chạy.
+        if not self._retire_finished_worker(self._ai_worker):
+            return
         self._ai_worker = None
         self._ai_worker_mode = ""
         self._reselect_old_candidate = None
@@ -860,6 +890,7 @@ class JobRunner(QObject):
         self._ai_worker.selection_succeeded.connect(self._handle_ai_selection_success)
         self._ai_worker.selection_failed.connect(self._handle_ai_selection_failed)
         self._ai_worker.finished.connect(self._cleanup_ai_worker)
+        self._live_workers.add(self._ai_worker)
         self._ai_worker.start()
 
     def _handle_reselection_success(self, selection: SelectionResult) -> None:
