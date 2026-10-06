@@ -83,6 +83,10 @@ class _ExtensionWebSocketWorker(QThread):
             return
         future.add_done_callback(self._on_ping_finished)
 
+    def auth_snapshot(self) -> dict[str, str]:
+        server = self._server
+        return server.auth_snapshot() if server is not None else {}
+
     def request_captcha_token(
         self,
         action: str = "IMAGE_GENERATION",
@@ -159,6 +163,9 @@ class FlowExtensionWebSocketService(QObject):
 
     def ping(self, timeout: float = 5.0) -> None:
         self._worker.request_ping(timeout)
+
+    def auth_snapshot(self) -> dict[str, str]:
+        return self._worker.auth_snapshot()
 
     def request_captcha_token(
         self,

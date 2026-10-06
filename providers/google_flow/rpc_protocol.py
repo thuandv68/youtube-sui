@@ -9,7 +9,7 @@ RPC_ID_CREDITS = "nzlxg"
 RPC_ID_CREATE_VIDEO = "YhhmEf"
 RPC_ID_MEDIA_STATUS = "jwpduf"
 RPC_ID_MEDIA_DETAILS = "as29s"
-FRONTEND_VERSION = "boq_labs-ai-sandbox-frontend_20260929.10_p0"
+FRONTEND_VERSION = "boq_labs-ai-sandbox-frontend_20261002.00_p0"
 
 
 def make_video_payload(
@@ -27,6 +27,10 @@ def make_video_payload(
     if count < 1:
         raise ValueError("count phải từ 1 trở lên")
 
+    # Khớp đúng payload YhhmEf trình duyệt gửi (bắt được từ Flow web, 2026-10):
+    # phần tử video chỉ gồm 5 trường (prompt, model, aspect, null, [,,,,UUID,UUID]),
+    # KHÔNG kèm trường duration/mode cũ; phần tử cuối là [UUID, 1]. Payload lạ (thừa
+    # trường hoặc sai cờ) khiến Flow trả PUBLIC_ERROR_UNUSUAL_ACTIVITY.
     videos = [
         [
             [None, None, [[[prompt]]]],
@@ -34,16 +38,13 @@ def make_video_payload(
             aspect_ratio,
             None,
             [None, None, None, None, str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()],
-            None,
-            None,
-            [4],
         ]
         for _ in range(count)
     ]
     return [
         videos,
         [None, 22, None, None, None, project_id, None, None, None, None, [recaptcha_token, 1]],
-        [str(uuid.uuid4()).upper(), 2],
+        [str(uuid.uuid4()).upper(), 1],
     ]
 
 

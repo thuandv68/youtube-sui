@@ -6,16 +6,18 @@ base URL do người dùng cấu hình, nơi triển khai contract đã ghi tron
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import RLock
 from pathlib import Path
 from typing import Callable, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 
 from providers.google_flow.api_config import GoogleFlowApiConfig, load_api_config
@@ -114,6 +116,7 @@ class GoogleFlowVideoWorkflow:
         self.session_id = session_id or os.environ.get("FLOW_SESSION_ID", "")
         self.xsrf_token = xsrf_token or os.environ.get("FLOW_XSRF_TOKEN", "")
         self.cookie = cookie or os.environ.get("FLOW_COOKIE", "")
+        self._auth_lock = RLock()
         self.timeout = timeout
         self.asset_allowed_hosts = frozenset(asset_allowed_hosts or config.asset_allowed_hosts)
         # Nhận dòng log kỹ thuật (có thể gọi từ worker thread). Không bao giờ ghi token/cookie/chữ ký URL.
@@ -125,18 +128,71 @@ class GoogleFlowVideoWorkflow:
         except Exception:  # noqa: BLE001 - log hỏng không được làm hỏng request
             pass
 
+    def update_auth(
+        self,
+        *,
+        session_id: str | None = None,
+        xsrf_token: str | None = None,
+        cookie: str | None = None,
+    ) -> bool:
+        """Cập nhật auth từ extension; không log giá trị nhạy cảm."""
+        changed = False
+        with self._auth_lock:
+            if session_id and session_id != self.session_id:
+                self.session_id = session_id
+                changed = True
+            if xsrf_token and xsrf_token != self.xsrf_token:
+                self.xsrf_token = xsrf_token
+                changed = True
+            if cookie and cookie != self.cookie:
+                self.cookie = cookie
+                changed = True
+        return changed
+
+    def auth_summary(self) -> str:
+        with self._auth_lock:
+            return (
+                f"session={len(self.session_id)} chars "
+                f"xsrf={len(self.xsrf_token)} chars "
+                f"cookie={len(self.cookie)} chars"
+            )
+
+    def _update_auth_from_provider(self, provider: object | None) -> None:
+        snapshot_fn = getattr(provider, "auth_snapshot", None)
+        if not callable(snapshot_fn):
+            return
+        snapshot = snapshot_fn()
+        if not isinstance(snapshot, dict):
+            return
+        changed = self.update_auth(
+            session_id=_text(snapshot.get("session_id")),
+            xsrf_token=_text(snapshot.get("xsrf_token")),
+            cookie=_text(snapshot.get("cookie")),
+        )
+        if changed:
+            self._event(f"cập nhật auth từ socket ({self.auth_summary()})")
+
     def _call_rpc(self, rpc_id: str, project_id: str, payload: object) -> str:
         """Gửi một RPC tới API , trả chuỗi JSON kết quả của rpc_id."""
+        with self._auth_lock:
+            session_id = self.session_id
+            xsrf_token = self.xsrf_token
+            cookie = self.cookie
+        self._event(
+            f"{rpc_id}: auth session={len(session_id)} chars "
+            f"xsrf={len(xsrf_token)} chars cookie={len(cookie)} chars"
+        )
         http_request = make_request(
             base_url=self.base_url,
             project_id=project_id,
-            session_id=self.session_id,
-            xsrf_token=self.xsrf_token,
+            session_id=session_id,
+            xsrf_token=xsrf_token,
             rpc_id=rpc_id,
             payload=payload,
-            cookie=self.cookie,
+            cookie=cookie,
             path=self.batchexecute_path,
         )
+        self._event(f"{rpc_id}: request {_request_debug_summary(http_request)}")
         started = time.monotonic()
         try:
             response_text = send_request(http_request, timeout=self.timeout)
@@ -148,6 +204,10 @@ class GoogleFlowVideoWorkflow:
             self._event(f"{rpc_id}: lỗi kết nối sau {_ms(started)}ms · {error!r}")
             raise
         self._event(f"{rpc_id}: HTTP 200 sau {_ms(started)}ms · {len(response_text)} ký tự")
+        flow_error = _flow_error_code(response_text)
+        if flow_error:
+            self._event(f"{rpc_id}: Flow từ chối · {flow_error}")
+            raise RuntimeError(_flow_error_message(flow_error))
         rpc_result = find_rpc_result(parse_response(response_text), rpc_id)
         if rpc_result is None:
             self._event(f"{rpc_id}: response không có kết quả · {_snippet(response_text)}")
@@ -158,6 +218,7 @@ class GoogleFlowVideoWorkflow:
         self,
         request: VideoGenerationRequest,
         recaptcha_token: str | Future[str],
+        auth_provider: object | None = None,
     ) -> VideoGenerationResult:
         """Tạo video qua API  đã cấu hình.
 
@@ -193,6 +254,7 @@ class GoogleFlowVideoWorkflow:
                 self._event(f"không lấy được token sau {_ms(started)}ms: {error!r}")
                 raise
             self._event(f"nhận token sau {_ms(started)}ms ({len(recaptcha_token)} ký tự)")
+        self._update_auth_from_provider(auth_provider)
         if not recaptcha_token.strip():
             raise ValueError("recaptcha_token không được rỗng")
 
@@ -211,14 +273,17 @@ class GoogleFlowVideoWorkflow:
         rpc_result = self._call_rpc(RPC_ID_CREATE_VIDEO, request.project_id, payload)
         result = json.loads(rpc_result)
         if not isinstance(result, list) or len(result) < 4 or not isinstance(result[3], list):
+            self._event(f"{RPC_ID_CREATE_VIDEO}: response shape lạ · {_snippet(rpc_result)}")
             raise ValueError("Kết quả YhhmEf có dạng không như mong đợi")
 
+        # result[3] mỗi mục: [taskId, projectId, mediaId, ...] (xác nhận từ response thật của
+        # Flow web, 2026-10). taskId ở [0], mediaId ở [2].
         task_ids: list[str] = []
         media_ids: list[str] = []
         for item in result[3]:
             if not isinstance(item, list) or len(item) < 3:
                 continue
-            media_id, task_id = item[0], item[2]
+            task_id, media_id = item[0], item[2]
             if isinstance(media_id, str) and isinstance(task_id, str):
                 media_ids.append(media_id)
                 task_ids.append(task_id)
@@ -233,7 +298,7 @@ class GoogleFlowVideoWorkflow:
         request: VideoGenerationRequest,
         token_provider: CaptchaTokenProvider,
         *,
-        action: str = "IMAGE_GENERATION",
+        action: str = "VIDEO_GENERATION",
         token_timeout: float = 30.0,
     ) -> Future[VideoGenerationResult]:
         """Lấy reCAPTCHA qua WebSocket client , rồi gọi API .
@@ -249,7 +314,7 @@ class GoogleFlowVideoWorkflow:
         """
         token_future = token_provider.request_captcha_token(action, token_timeout)
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-create")
-        result_future = executor.submit(self.create_video, request, token_future)
+        result_future = executor.submit(self.create_video, request, token_future, token_provider)
         result_future.add_done_callback(lambda _result: executor.shutdown(wait=False))
         return result_future
 
@@ -390,6 +455,68 @@ class GoogleFlowVideoWorkflow:
         raise NotImplementedError("Chưa triển khai routing message của extension.")
 
 
+def _request_debug_summary(request: UrlRequest) -> str:
+    query = parse_qs(urlsplit(request.full_url).query)
+    body = request.data.decode("utf-8", errors="replace") if request.data else ""
+    form = parse_qs(body)
+    f_req = form.get("f.req", [""])[0]
+    at = form.get("at", [""])[0]
+    cookie = request.get_header("Cookie", "") or ""
+    cookie_names = _cookie_names(cookie)
+    core = {
+        "1PSID": "__Secure-1PSID" in cookie_names,
+        "1PSIDTS": "__Secure-1PSIDTS" in cookie_names,
+        "3PSID": "__Secure-3PSID" in cookie_names,
+        "3PSIDTS": "__Secure-3PSIDTS" in cookie_names,
+        "SSID": "SSID" in cookie_names,
+        "SAPISID": "SAPISID" in cookie_names,
+        "1PAPISID": "__Secure-1PAPISID" in cookie_names,
+        "3PAPISID": "__Secure-3PAPISID" in cookie_names,
+        "NID": "NID" in cookie_names,
+    }
+    f_req_hash = hashlib.sha256(f_req.encode("utf-8")).hexdigest()[:12] if f_req else "-"
+    return (
+        f"rpcids={_one(query, 'rpcids')} source={_one(query, 'source-path')} "
+        f"bl={_one(query, 'bl')} reqid={_one(query, '_reqid')} rt={_one(query, 'rt')} "
+        f"sid_len={len(_one(query, 'f.sid'))} at_len={len(at)} "
+        f"f_req_len={len(f_req)} f_req_sha12={f_req_hash} body_len={len(body)} "
+        f"cookie_len={len(cookie)} cookie_count={len(cookie_names)} cookie_core={core} "
+        f"cookie_names={sorted(cookie_names)} "
+        f"origin={bool(request.get_header('Origin'))} referer={bool(request.get_header('Referer'))} "
+        f"x_origin={bool(request.get_header('X-origin') or request.get_header('X-Origin'))} "
+        f"x_same_domain={request.get_header('X-same-domain') or request.get_header('X-Same-Domain') or '-'} "
+        f"authorization={_authorization_schemes(request)} "
+        f"ua_len={len(request.get_header('User-agent') or request.get_header('User-Agent') or '')}"
+    )
+
+
+def _authorization_schemes(request: UrlRequest) -> str:
+    """Chỉ trả tên scheme trong header Authorization (không lộ hash/chữ ký)."""
+    value = request.get_header("Authorization") or request.get_header("authorization") or ""
+    if not value:
+        return "-"
+    schemes = [token for token in value.split() if "_" not in token]
+    return "+".join(schemes) if schemes else "set"
+
+
+def _one(values: dict[str, list[str]], key: str) -> str:
+    items = values.get(key) or []
+    return items[0] if items else ""
+
+
+def _cookie_names(cookie: str) -> set[str]:
+    names: set[str] = set()
+    for part in cookie.split(";"):
+        name = part.strip().split("=", 1)[0].strip()
+        if name:
+            names.add(name)
+    return names
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
 
@@ -404,3 +531,25 @@ def _read_error_body(error: HTTPError) -> str:
         return _snippet(error.read().decode("utf-8", errors="replace"))
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _flow_error_code(response_text: str) -> str:
+    """Trích mã lỗi Flow dạng PUBLIC_ERROR_* từ response batchexecute (HTTP 200 nhưng lỗi)."""
+    marker = "PUBLIC_ERROR_"
+    i = response_text.find(marker)
+    if i == -1:
+        return ""
+    j = i + len(marker)
+    while j < len(response_text) and (response_text[j].isalnum() or response_text[j] == "_"):
+        j += 1
+    return response_text[i:j]
+
+
+def _flow_error_message(code: str) -> str:
+    if code == "PUBLIC_ERROR_UNUSUAL_ACTIVITY":
+        return (
+            "Google chặn yêu cầu tạo video vì nghi hoạt động tự động "
+            "(reCAPTCHA: PUBLIC_ERROR_UNUSUAL_ACTIVITY). Token reCAPTCHA do extension sinh "
+            "không được chấp nhận cho YhhmEf. Cần tạo video qua thao tác UI thật trên Flow."
+        )
+    return f"Flow từ chối yêu cầu ({code})."

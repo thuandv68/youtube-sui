@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from threading import RLock
 from uuid import uuid4
 
 from websockets.asyncio.server import Server, ServerConnection, serve
@@ -26,6 +27,8 @@ class FlowExtensionWebSocketServer:
         self._on_connection_changed: Callable[[bool], None] = lambda _connected: None
         self._pending_ping: asyncio.Future[None] | None = None
         self._pending_captcha: dict[str, asyncio.Future[str]] = {}
+        self._auth_snapshot: dict[str, str] = {}
+        self._auth_lock = RLock()
         self._ping_lock = asyncio.Lock()
         self._server: Server | None = None
         self._stop_event: asyncio.Event | None = None
@@ -115,6 +118,30 @@ class FlowExtensionWebSocketServer:
                 if self._pending_ping is waiter:
                     self._pending_ping = None
 
+    def auth_snapshot(self) -> dict[str, str]:
+        """Trả bản sao auth mới nhất extension gửi xuống; không log/biến đổi giá trị."""
+        with self._auth_lock:
+            return dict(self._auth_snapshot)
+
+    def _update_auth_snapshot(self, message: object) -> None:
+        if not isinstance(message, dict):
+            return
+        auth = message.get("auth")
+        if not isinstance(auth, dict):
+            auth = message if message.get("type") == "auth" else {}
+        session_id = _text(auth.get("session_id") or auth.get("f.sid") or auth.get("sid"))
+        xsrf_token = _text(auth.get("xsrf_token") or auth.get("at") or auth.get("xsrf"))
+        cookie = _cookie_text(auth.get("cookie") or auth.get("cookies") or auth.get("cookie_header"))
+        if not (session_id or xsrf_token or cookie):
+            return
+        with self._auth_lock:
+            if session_id:
+                self._auth_snapshot["session_id"] = session_id
+            if xsrf_token:
+                self._auth_snapshot["xsrf_token"] = xsrf_token
+            if cookie:
+                self._auth_snapshot["cookie"] = cookie
+
     async def request_captcha_token(
         self,
         action: str = "IMAGE_GENERATION",
@@ -183,6 +210,7 @@ class FlowExtensionWebSocketServer:
                 except json.JSONDecodeError:
                     data = message
 
+                self._update_auth_snapshot(data)
                 if isinstance(data, dict) and data.get("type") == "pong":
                     waiter = self._pending_ping
                     if waiter is not None and not waiter.done():
@@ -213,3 +241,23 @@ async def serve_extension_messages(
 ) -> None:
     server = FlowExtensionWebSocketServer(host, port)
     await server.serve_forever(on_message, on_started, on_connection_changed)
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _cookie_text(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        pairs = []
+        for key, item in value.items():
+            name = str(key).strip()
+            text = str(item).strip()
+            if name and text:
+                pairs.append(f"{name}={text}")
+        return "; ".join(pairs)
+    if isinstance(value, list):
+        return "; ".join(str(item).strip() for item in value if str(item).strip())
+    return ""

@@ -32,6 +32,10 @@ from providers.google_flow.extension_websocket_service import FlowExtensionWebSo
 from providers.google_flow.video_workflow import GoogleFlowVideoWorkflow, VideoGenerationRequest
 
 
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 MODEL_KEYS = {"Veo 3.1 - Lite": "veo_3_1_t2v_lite"}
 ASPECT_RATIO_KEYS = {"9:16": 1, "16:9": 2}
 # Tải video lỗi liên tiếp quá số lần này thì báo job lỗi (thay vì làm hỏng mọi lần poll).
@@ -166,7 +170,19 @@ class GoogleFlowVideoBackend(QObject):
         self._refresh_state()
 
     def _on_extension_message(self, message: object) -> None:
-        if not isinstance(message, dict) or message.get("type") != "status":
+        if not isinstance(message, dict):
+            return
+        message_type = message.get("type")
+        if message_type == "auth":
+            changed = self.workflow.update_auth(
+                session_id=_text(message.get("session_id")),
+                xsrf_token=_text(message.get("xsrf_token")),
+                cookie=_text(message.get("cookie")),
+            )
+            if changed:
+                self._log(f"auth từ extension: {self.workflow.auth_summary()}")
+            return
+        if message_type != "status":
             return
         previous = self._project_id
         if not message.get("labsProjectOpen"):
