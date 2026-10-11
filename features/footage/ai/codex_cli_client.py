@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import uuid
 from pathlib import Path
 
@@ -30,8 +31,29 @@ DEFAULT_CODEX_EXEC_TIMEOUT_MS = 120_000
 
 
 def resolve_codex_cli_path() -> str | None:
-    """Tìm đường dẫn thực thi `codex` trong PATH."""
-    return shutil.which("codex")
+    """Tìm `codex` trong PATH hoặc bản đi kèm extension OpenAI trên macOS.
+
+    App mở từ Finder thường không nhận PATH của terminal, trong khi VS Code/Codex
+    vẫn đã được cài. Cho phép override rõ ràng bằng CODEX_CLI trước khi fallback.
+    """
+    override = str(os.environ.get("CODEX_CLI") or "").strip()
+    if override and Path(override).is_file():
+        return override
+
+    on_path = shutil.which("codex")
+    if on_path:
+        return on_path
+
+    if sys.platform == "darwin":
+        architecture_names = ("macos-aarch64", "macos-x86_64")
+        extension_root = Path.home() / ".vscode" / "extensions"
+        candidates: list[Path] = []
+        for architecture in architecture_names:
+            candidates.extend(extension_root.glob(f"openai.chatgpt-*/bin/{architecture}/codex"))
+        for candidate in sorted(candidates, reverse=True):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
 
 
 def codex_home_dir() -> Path:

@@ -64,7 +64,9 @@ class BrowserController(QObject):
         return self.zoom_factor
 
     def _on_load_finished(self, ok: bool) -> None:
-        self.view.setZoomFactor(self.zoom_factor)
+        # QWebEngineView giữ zoom qua navigation. Gọi setZoomFactor đồng bộ ngay
+        # trong loadFinished có thể làm QtWebEngine segfault trên macOS khi renderer
+        # vừa hoàn tất commit frame đầu tiên.
         self.load_finished.emit(ok)
 
     def _on_proxy_authentication_required(self, request_url, authenticator, proxy_host: str) -> None:

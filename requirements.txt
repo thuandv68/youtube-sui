@@ -1,2 +1,3 @@
-PySide6>=6.7
+PySide6==6.10.1; sys_platform == "darwin"
+PySide6>=6.7,<6.12; sys_platform != "darwin"
 websockets>=14,<16

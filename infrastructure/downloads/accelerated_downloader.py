@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import shutil
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -277,11 +278,16 @@ class AcceleratedDownloader(QObject):
 
 def resolve_aria2c_path() -> Path | None:
     """Tìm aria2c trong PATH hoặc cạnh app."""
+    executable_name = "aria2c.exe" if sys.platform == "win32" else "aria2c"
     candidates = [
         shutil.which("aria2c"),
-        str(portable_root() / "bin" / "aria2c.exe"),
-        str(portable_root() / "aria2c.exe"),
+        str(portable_root() / "bin" / executable_name),
+        str(portable_root() / executable_name),
     ]
+    if sys.platform == "darwin":
+        # Finder không luôn kế thừa PATH của shell, nên kiểm tra cả hai prefix
+        # Homebrew phổ biến (Apple Silicon và Intel).
+        candidates.extend(("/opt/homebrew/bin/aria2c", "/usr/local/bin/aria2c"))
     for candidate in candidates:
         if not candidate:
             continue

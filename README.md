@@ -152,6 +152,32 @@ khi nào cần mở file nào.
 
 ## Chạy Dev
 
+### macOS
+
+Yêu cầu: macOS 12+ và Python 3.10–3.13 (khuyến nghị Python 3.13). Lần đầu chạy:
+
+```bash
+cd youtube-suite
+./setup_macos.sh
+./run_macos.command
+```
+
+Sau khi setup, có thể double-click `run_macos.command` trong Finder. Launcher tự thêm
+Homebrew vào PATH để Qt tìm được `aria2c` khi app được mở ngoài Terminal. `aria2` là
+tùy chọn vì app có downloader tích hợp; để tải nhanh hơn:
+
+```bash
+brew install aria2
+```
+
+Nếu macOS chặn launcher tải từ nơi khác, mở Terminal tại thư mục app và chạy:
+
+```bash
+chmod +x setup_macos.sh run_macos.command
+```
+
+### Python trực tiếp
+
 ```bash
 pip install -r requirements.txt
 python main.py

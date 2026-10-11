@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QEasingCurve, QObject, QPropertyAnimation, QSize, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
@@ -156,16 +157,6 @@ SEARCH_PROGRESS_DONE_STATUSES = {
 }
 
 
-class _ButtonPointerCursorFilter(QObject):
-    def eventFilter(self, watched, event) -> bool:
-        if isinstance(watched, QPushButton):
-            if event.type() == QEvent.Type.Enter and watched.isEnabled():
-                watched.setCursor(Qt.CursorShape.PointingHandCursor)
-            elif event.type() == QEvent.Type.Leave:
-                watched.unsetCursor()
-        return False
-
-
 class MainWindow(QMainWindow):
     """Cửa sổ chính: ưu tiên queue, browser Envato, result grid và log."""
 
@@ -254,22 +245,29 @@ class MainWindow(QMainWindow):
         self.google_flow_browser.load_finished.connect(self._maybe_check_google_flow_login_after_load)
 
         self._build_ui()
+        # Không cài Python event filter ở cấp QApplication. Trên macOS, filter
+        # toàn cục nhận cả event từ các QQuickItem nội bộ của QtWebEngine và có
+        # thể làm PySide truy cập QObject đã bị huỷ (EXC_BAD_ACCESS). Các nút
+        # hiện có chỉ cần con trỏ được đặt trực tiếp.
+        for button in self.findChildren(QPushButton):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.google_flow_extension_ws.listening_changed.connect(self._on_google_flow_ws_listening_changed)
         self.google_flow_extension_ws.client_connection_changed.connect(self._on_google_flow_ws_client_changed)
         self.google_flow_extension_ws.ping_finished.connect(self._on_google_flow_ws_ping_finished)
         self.google_flow_extension_ws.start()
         app = QApplication.instance()
         if app is not None:
-            self._button_cursor_filter = _ButtonPointerCursorFilter(self)
-            app.installEventFilter(self._button_cursor_filter)
             app.aboutToQuit.connect(self.google_flow_extension_ws.stop)
             app.aboutToQuit.connect(self.google_flow_video_backend.shutdown)
         self._append_log("INFO", f"Proxy phiên hiện tại: {proxy_summary(self.settings)}.")
         self._set_login_state(LOGIN_NOT_CHECKED)
         self._set_google_flow_login_state(LOGIN_NOT_CHECKED)
-        self._pending_login_check_after_load = True
-        self._set_login_state(LOGIN_CHECKING)
-        self.browser.load_url(ENVATO_HOME_URL)
+        # QtWebEngine trên macOS không ổn định nếu trang renderer nặng được tải trong
+        # QStackedWidget còn đang ẩn. Chỉ tải Envato sau khi user mở đúng trang đó.
+        if sys.platform != "darwin":
+            self._pending_login_check_after_load = True
+            self._set_login_state(LOGIN_CHECKING)
+            self.browser.load_url(ENVATO_HOME_URL)
         if initial_csv:
             csv_path = str(Path(initial_csv).resolve())
             self.csv_path_edit.setText(csv_path)
@@ -344,6 +342,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "envato_page_btn"):
             self.envato_page_btn.setChecked(True)
         if load_home and "envato.com" not in self.browser.current_url():
+            self._pending_login_check_after_load = True
+            self._set_login_state(LOGIN_CHECKING)
+            # Đợi native WebView được gắn/hiện xong sau setCurrentIndex rồi mới
+            # khởi động renderer. Gọi load() trong cùng callback làm macOS crash.
+            QTimer.singleShot(250, self._load_envato_home_if_needed)
+
+    def _load_envato_home_if_needed(self) -> None:
+        if "envato.com" not in self.browser.current_url():
             self.browser.load_url(ENVATO_HOME_URL)
 
     def _show_google_flow_page(self, checked: bool = False, load_home: bool = True) -> None:
@@ -2033,7 +2039,12 @@ class MainWindow(QMainWindow):
             self._set_login_state(LOGIN_NOT_LOGGED_IN)
             self._append_log("WARN", "Không load được Envato để kiểm tra login.")
             return
-        self.browser.run_javascript(CHECK_LOGIN_SCRIPT, self._handle_login_check_result)
+        # Trên macOS, gọi runJavaScript ngay trong loadFinished có thể đụng lúc
+        # Chromium đang commit frame đầu tiên và làm QtWebEngine segfault.
+        QTimer.singleShot(
+            800,
+            lambda: self.browser.run_javascript(CHECK_LOGIN_SCRIPT, self._handle_login_check_result),
+        )
 
     def _handle_login_check_result(self, raw_result: object) -> None:
         try:
@@ -2105,7 +2116,12 @@ class MainWindow(QMainWindow):
             self._set_google_flow_login_state(LOGIN_NOT_LOGGED_IN)
             self._append_log("WARN", "Không load được Google Flow để kiểm tra login.")
             return
-        self.google_flow_browser.run_javascript(GOOGLE_FLOW_CHECK_LOGIN_SCRIPT, self._handle_google_flow_login_check_result)
+        QTimer.singleShot(
+            800,
+            lambda: self.google_flow_browser.run_javascript(
+                GOOGLE_FLOW_CHECK_LOGIN_SCRIPT, self._handle_google_flow_login_check_result
+            ),
+        )
 
     def _handle_google_flow_login_check_result(self, raw_result: object) -> None:
         try:

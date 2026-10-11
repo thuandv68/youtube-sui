@@ -19,8 +19,16 @@ def portable_root() -> Path:
 
 
 def user_data_dir() -> Path:
-    """Thư mục dữ liệu bền vững đặt local trong app để tool portable hơn."""
-    path = portable_root() / "data"
+    """Thư mục dữ liệu bền vững.
+
+    Khi chạy source vẫn giữ data cạnh project để tương thích workflow hiện tại.
+    Bản đóng gói macOS phải ghi vào Application Support vì `.app` có thể nằm trong
+    thư mục chỉ đọc hoặc bị thay thế khi nâng cấp.
+    """
+    if getattr(sys, "frozen", False) and sys.platform == "darwin":
+        path = Path.home() / "Library" / "Application Support" / "Footage Finder AI"
+    else:
+        path = portable_root() / "data"
     path.mkdir(parents=True, exist_ok=True)
     return path
 

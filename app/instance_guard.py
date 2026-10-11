@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -43,10 +44,23 @@ def _kernel32():
     return kernel32
 
 
-def _process_creation_time(pid: int) -> int | None:
+def _process_creation_time(pid: int) -> int | str | None:
     """Thời điểm tạo process còn sống; None nếu process không tồn tại hoặc đã thoát."""
     if sys.platform != "win32":
-        return None
+        # macOS/BSD `ps` hỗ trợ lstart ổn định trong suốt vòng đời process. Lưu cả
+        # chuỗi này cùng PID để không gửi signal nhầm nếu hệ điều hành tái sử dụng PID.
+        try:
+            result = subprocess.run(
+                ["ps", "-o", "lstart=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        created = result.stdout.strip()
+        return created or None
     kernel32 = _kernel32()
     handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
@@ -78,17 +92,28 @@ def kill_previous_instance() -> bool:
     if _process_creation_time(pid) != created:
         return False
 
-    # /T kill luôn process con (QtWebEngineProcess); launcher của venv tự thoát theo.
-    subprocess.run(
-        ["taskkill", "/PID", str(pid), "/T", "/F"],
-        capture_output=True,
-        creationflags=_CREATE_NO_WINDOW,
-        timeout=KILL_WAIT_SECONDS,
-        check=False,
-    )
+    if sys.platform == "win32":
+        # /T kill luôn process con (QtWebEngineProcess); launcher của venv tự thoát theo.
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            creationflags=_CREATE_NO_WINDOW,
+            timeout=KILL_WAIT_SECONDS,
+            check=False,
+        )
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return False
     deadline = time.monotonic() + KILL_WAIT_SECONDS
     while time.monotonic() < deadline and _process_creation_time(pid) == created:
         time.sleep(0.1)
+    if sys.platform != "win32" and _process_creation_time(pid) == created:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     return True
 
 
