@@ -17,10 +17,11 @@ import time
 import uuid
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from providers.muse import dom_scripts
 
@@ -43,6 +44,9 @@ SUBMIT_ATTEMPTS = 6
 SUBMIT_RETRY_MS = 1500
 DOWNLOAD_TIMEOUT_SEC = 120
 CHUNK_CHARS = 1024 * 1024
+USAGE_TIMEOUT_SEC = 8
+SINGLE_BAR_CONFIRM_MS = 1500
+CLOSE_ATTEMPTS = 3
 
 ResultCallback = Callable[[dict[str, Any] | None, str], None]
 
@@ -83,10 +87,8 @@ class MuseClient(QObject):
         self.view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         # Không giữ app sống sau khi đóng cửa sổ chính.
         self.view.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.view.setPage(self.page)
+        self._attach_page(self.page)
         self.view.resize(1280, 800)
-        self.page.loadFinished.connect(lambda ok: self.diag.emit(f"tải trang xong ok={ok} url={self.page.url().toString()}"))
-        self.page.renderProcessTerminated.connect(self._on_render_terminated)
         self.state = MUSE_IDLE
         self.message = ""
         self._ready_waiters: list[Callable[[bool, str], None]] = []
@@ -98,6 +100,25 @@ class MuseClient(QObject):
         self._ready_timer = QTimer(self)
         self._ready_timer.setSingleShot(True)
         self._ready_timer.timeout.connect(self._probe_ready)
+
+    def _attach_page(self, page: QWebEnginePage) -> None:
+        self.view.setPage(page)
+        page.loadFinished.connect(lambda ok: self.diag.emit(f"tải trang xong ok={ok} url={page.url().toString()}"))
+        page.renderProcessTerminated.connect(self._on_render_terminated)
+
+    def set_profile(self, profile: QWebEngineProfile) -> None:
+        """Đổi tài khoản Muse: trang điều khiển mới dùng profile của tài khoản đó, mở lại từ đầu."""
+        if self.page.profile() is profile:
+            return
+        old = self.page
+        self._ready_timer.stop()
+        self.page = _MusePage(profile, self.diag.emit, self)
+        self._attach_page(self.page)
+        old.deleteLater()
+        self.chat_url = ""
+        self._expect_path = ""
+        self._set_state(MUSE_IDLE, "")
+        self._resolve(False, "Đã đổi tài khoản Muse")
 
     # ---------- chạy script ----------
 
@@ -181,6 +202,66 @@ class MuseClient(QObject):
         """Mở lại trang chat (vd. sau khi người dùng vừa đăng nhập ở tab Đăng nhập Muse)."""
         self._set_state(MUSE_IDLE, "")
         self.page.load(QUrl(MUSE_HOME_URL))
+
+    # ---------- hạn mức ----------
+
+    def read_usage(self, callback: Callable[[list[dict[str, Any]] | None, str], None]) -> None:
+        """Đọc Cài đặt > Mức sử dụng; callback(rows, lỗi). Không tốn hạn mức (không gửi tin nào)."""
+
+        def on_ready(ok: bool, message: str) -> None:
+            if not ok:
+                callback(None, message)
+                return
+            self._press_key(Qt.Key.Key_Comma, Qt.KeyboardModifier.ControlModifier, ",")
+            poll(time.time() + USAGE_TIMEOUT_SEC, attempt=1)
+
+        def poll(deadline: float, attempt: int, single_seen: bool = False) -> None:
+            def on_usage(result: dict[str, Any] | None, error: str) -> None:
+                rows = ((result or {}).get("data") or {}).get("rows")
+                if not error and (result or {}).get("ok") and isinstance(rows, list):
+                    # Chỉ 1 thanh: tài khoản không có tokens, hoặc thanh thứ hai chưa kịp hiện; xem lại một lần.
+                    if len(rows) == 1 and not single_seen:
+                        QTimer.singleShot(SINGLE_BAR_CONFIRM_MS, lambda: poll(deadline + 2, attempt, True))
+                        return
+                    close(rows, CLOSE_ATTEMPTS)
+                    return
+                if time.time() > deadline:
+                    # Phím đầu có thể rơi vào lúc trang còn bận: bấm lại một lần trước khi bỏ cuộc,
+                    # chỉ khi hộp thoại chưa mở (bấm lúc đang mở sẽ đóng nó lại).
+                    if attempt < 2 and (result or {}).get("code") == "no_dialog":
+                        self._press_key(Qt.Key.Key_Comma, Qt.KeyboardModifier.ControlModifier, ",")
+                        poll(time.time() + USAGE_TIMEOUT_SEC, attempt + 1)
+                        return
+                    self.diag.emit(f"không đọc được hạn mức: error={error!r} result={result}")
+                    callback(None, "Không mở được Cài đặt Muse để đọc hạn mức")
+                    return
+                QTimer.singleShot(500, lambda: poll(deadline, attempt))
+
+            self.run(dom_scripts.USAGE_JS, on_usage)
+
+        def close(rows: list[dict[str, Any]], attempts_left: int) -> None:
+            self._press_key(Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier, "")
+
+            def on_check(result: dict[str, Any] | None, error: str) -> None:
+                still_open = bool(((result or {}).get("data") or {}).get("open"))
+                if still_open and attempts_left > 1:
+                    close(rows, attempts_left - 1)
+                    return
+                if still_open:
+                    self.diag.emit("hộp thoại Cài đặt Muse chưa đóng, tải lại trang chat")
+                    self.page.load(QUrl(self.chat_url or MUSE_HOME_URL))
+                    self._set_state(MUSE_IDLE, "")
+                callback(rows, "")
+
+            QTimer.singleShot(400, lambda: self.run(dom_scripts.USAGE_DIALOG_OPEN_JS, on_check))
+
+        self.ensure_ready(on_ready)
+
+    def _press_key(self, key: Qt.Key, modifiers: Qt.KeyboardModifier, text: str) -> None:
+        """Phím thật qua Qt (trang nhận như người dùng bấm); sự kiện JS giả không mở được Cài đặt Muse."""
+        target = self.view.focusProxy() or self.view
+        for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            QApplication.sendEvent(target, QKeyEvent(kind, key, modifiers, text))
 
     def _probe_ready(self) -> None:
         self.run(dom_scripts.STATE_JS, self._on_state)

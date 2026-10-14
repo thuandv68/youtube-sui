@@ -36,6 +36,7 @@ from app.paths import (
     google_flow_profile_dir,
     globe_icon_path,
     muse_profile_dir,
+    user_data_dir,
 )
 from app.run_logger import RunLogger
 from app.settings_service import AppSettings, load_settings, save_settings
@@ -82,9 +83,12 @@ from features.generation.application.google_flow_video_backend import GoogleFlow
 from features.generation.application.video_runner import VideoRunner
 from features.generation.testing.mock_backend import MockVideoBackend
 from features.generation.ui.video_page import VideoGenerationPage
+from features.generation.application.muse_accounts import MuseAccountManager
 from features.generation.application.muse_runner import MuseRunner
+from features.generation.ui.muse_accounts_panel import MuseAccountsPanel
 from features.generation.ui.muse_page import MuseVideoPage
 from providers.muse import dom_scripts as muse_dom_scripts
+from providers.muse.account_store import MuseAccountStore
 from providers.muse.muse_client import MUSE_HOME_URL, MuseClient
 from providers.google_flow.video_workflow import GoogleFlowVideoWorkflow
 
@@ -237,12 +241,20 @@ class MainWindow(QMainWindow):
         self.video_runner = VideoRunner(self.video_backend, self)
         self.video_backend.jobs_lost.connect(self.video_runner.on_backend_reset)
         # Muse: tab đăng nhập là browser nhúng; tạo video chạy trên trang ẩn cùng profile, điều khiển qua DOM.
+        # Mỗi tài khoản Muse một profile; đọc danh sách trước khi mở browser để kịp xóa profile tài khoản đã xóa.
+        self.muse_accounts_store = MuseAccountStore(user_data_dir())
         self.muse_browser_view = QWebEngineView()
         self.muse_browser = BrowserController(self.muse_browser_view, muse_profile_dir(), profile_name="FootageFinderMuseProfile")
         self.muse_browser.set_zoom_factor(1.0)  # Tab đăng nhập Muse hiển thị 100%, không theo zoom Envato.
         apply_chrome_identity(self.muse_browser.profile)
         self.muse_client = MuseClient(self.muse_browser.profile, self)
         self.muse_runner = MuseRunner(self.muse_client, self)
+        self.muse_accounts = MuseAccountManager(self.muse_accounts_store, self.muse_browser, self.muse_client, self)
+        self.muse_accounts.activate_current()
+        self.muse_accounts.log_message.connect(self._append_log)
+        self.muse_accounts.accounts_changed.connect(self._on_muse_accounts_changed)
+        self.muse_runner.account_gate = self.muse_accounts.gate
+        self.muse_runner.video_saved.connect(self.muse_accounts.count_video)
         self.muse_browser.load_finished.connect(self._maybe_check_muse_login_after_load)
         self._pending_muse_login_check_after_load = False
         self.runner = JobRunner(self.browser)
@@ -307,6 +319,7 @@ class MainWindow(QMainWindow):
         self.page_stack.addWidget(self.muse_page)
         self.muse_login_page = self._build_muse_login_page()
         self.page_stack.addWidget(self.muse_login_page)
+        self._on_muse_accounts_changed()
         content_layout.addWidget(self.page_stack, 1)
         content_layout.addWidget(self._build_log_drawer())
         root_layout.addWidget(content, 1)
@@ -790,8 +803,14 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(8, 6, 8, 6)
         layout.setSpacing(8)
 
+        self.muse_accounts_panel = MuseAccountsPanel(self.muse_accounts, lambda: self.muse_runner.running)
+        layout.addWidget(self.muse_accounts_panel)
+
         header = QHBoxLayout()
         header.setSpacing(8)
+        self.muse_browser_title = QLabel("")
+        self.muse_browser_title.setStyleSheet("background:transparent; color:#aab5c5;")
+        header.addWidget(self.muse_browser_title)
         header.addStretch(1)
         open_btn = QPushButton("Mở Muse")
         open_btn.clicked.connect(self._open_muse_home)
@@ -810,6 +829,19 @@ class MainWindow(QMainWindow):
         self._pending_muse_login_check_after_load = True
         self._set_muse_login_state(LOGIN_CHECKING)
         self.muse_browser.load_url(MUSE_HOME_URL)
+
+    def _on_muse_accounts_changed(self) -> None:
+        account = self.muse_accounts.current()
+        name = account.name if account is not None else "chưa có tài khoản"
+        if hasattr(self, "muse_browser_title"):
+            self.muse_browser_title.setText(f"Trình duyệt Muse · {name}")
+        total = len(self.muse_accounts_store.accounts)
+        if hasattr(self, "muse_page"):
+            self.muse_page.set_account_text(f"Tài khoản: {name} · {self.muse_accounts.available_count()}/{total} còn hạn mức tuần" if total else "")
+        # Vừa đổi tài khoản khi đang xem tab Đăng nhập Muse: mở Muse bằng tài khoản mới.
+        if hasattr(self, "page_stack") and self.page_stack.currentWidget() is self.muse_login_page:
+            if "muse.ai" not in self.muse_browser.current_url():
+                self._open_muse_home()
 
     def _check_muse_login(self) -> None:
         self._set_muse_login_state(LOGIN_CHECKING)
