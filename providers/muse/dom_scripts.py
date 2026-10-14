@@ -236,3 +236,24 @@ return reply(true, "chunk", "", {
 
 def release_js(token: str) -> str:
     return _wrap(f"const token = {json.dumps(token)};\ndelete store()[token];\nreturn reply(true, 'released', '');")
+
+
+# Hộp thoại Cài đặt (mở bằng phím Ctrl+, thật; sự kiện JS giả không mở được menu/hộp thoại).
+# Mục Mức sử dụng: thanh [role=progressbar] thứ nhất là Free plan (hạn mức tuần), thứ hai là Additional tokens;
+# tài khoản không có tokens chỉ có 1 thanh (kiểm chứng 2026-10-13). Hộp thoại hiện trước, mục này hiện sau một chút.
+# Không dựa vào chữ vì giao diện Muse có thể là tiếng Việt; chữ của từng dòng chỉ để đọc ngày đặt lại.
+USAGE_JS = _wrap(r"""
+const dialogs = [...document.querySelectorAll('[role="dialog"]')];
+const dialog = dialogs.find((d) => d.querySelector('[role="progressbar"]'));
+if (!dialog) return reply(false, dialogs.length ? "loading" : "no_dialog", "Chưa thấy mục Mức sử dụng", { dialogs: dialogs.length });
+const rows = [...dialog.querySelectorAll('[role="progressbar"]')].map((bar) => {
+  let row = bar;
+  while (row.parentElement && row.parentElement !== dialog && !/%/.test(row.innerText || "")) row = row.parentElement;
+  return { percent: Number(bar.getAttribute("aria-valuenow")), text: clean(row.innerText) };
+});
+return reply(rows.length > 0, rows.length ? "usage" : "loading", "", { rows });
+""")
+
+USAGE_DIALOG_OPEN_JS = _wrap(r"""
+return reply(true, "dialog", "", { open: document.querySelectorAll('[role="dialog"]').length > 0 });
+""")

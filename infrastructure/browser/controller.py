@@ -38,6 +38,18 @@ class BrowserController(QObject):
         self.view.loadFinished.connect(self._on_load_finished)
         self.view.urlChanged.connect(lambda url: self.url_changed.emit(url.toString()))
 
+    def set_profile(self, profile: QWebEngineProfile) -> None:
+        """Dùng profile khác (vd. đổi tài khoản Muse): thay trang hiển thị, trang cũ bị hủy."""
+        if self.page.profile() is profile:
+            return
+        old = self.page
+        self.profile = profile
+        self.page = QWebEnginePage(profile, self.view)
+        self.page.proxyAuthenticationRequired.connect(self._on_proxy_authentication_required)
+        self.view.setPage(self.page)
+        self.view.setZoomFactor(self.zoom_factor)
+        old.deleteLater()
+
     def load_url(self, url: str) -> None:
         self.view.setZoomFactor(self.zoom_factor)
         self.view.load(QUrl(url))

@@ -1,0 +1,273 @@
+"""Quản lý nhiều tài khoản Muse: mỗi tài khoản một QWebEngineProfile; đọc hạn mức và tự xoay khi hết hạn mức tuần.
+
+Hàng đợi Muse gọi `gate()` trước mỗi tin: đọc hạn mức tài khoản đang dùng (Cài đặt Muse, không tốn hạn mức),
+hết hạn mức tuần thì chuyển sang tài khoản khác còn hạn mức tuần (theo thứ tự ưu tiên); mọi tài khoản hết tuần
+mới dùng tokens. Sau khi chuyển luôn đọc lại hạn mức để chắc tài khoản mới dùng được.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Callable
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWebEngineCore import QWebEngineProfile
+
+from infrastructure.browser.controller import BrowserController
+from infrastructure.browser.cookie_import import CookieSpec, cookie_expiry, import_cookies
+from infrastructure.browser.identity import apply_chrome_identity
+from providers.muse.account_store import (
+    LEGACY_PROFILE,
+    STATUS_READY,
+    MuseAccount,
+    MuseAccountStore,
+    apply_usage,
+    earliest_reset,
+)
+from providers.muse.muse_client import MUSE_NOT_LOGGED_IN, MuseClient
+
+# Cookie phiên đăng nhập của Muse (Hatch); không có thì cookie dán vào không đăng nhập được.
+SESSION_COOKIE = "hatch_sess"
+
+GateCallback = Callable[[bool, str, bool], None]
+
+
+def format_day(ts: float) -> str:
+    return time.strftime("%d/%m", time.localtime(ts)) if ts else "?"
+
+
+class MuseAccountManager(QObject):
+    accounts_changed = Signal()
+    log_message = Signal(str, str)
+
+    def __init__(self, store: MuseAccountStore, browser: BrowserController, client: MuseClient, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.browser = browser
+        self.client = client
+        # Profile tạo sẵn của tab Đăng nhập Muse chính là profile cũ (muse_profile): dùng lại, không tạo trùng.
+        self._profiles: dict[str, QWebEngineProfile] = {LEGACY_PROFILE: browser.profile}
+        self.busy = False
+        # Đã báo "dùng tokens" cho tài khoản này: không báo lại mỗi tin.
+        self._tokens_notice = ""
+
+    # ---------- profile / chuyển tài khoản ----------
+
+    def profile_for(self, account: MuseAccount) -> QWebEngineProfile:
+        profile = self._profiles.get(account.profile)
+        if profile is None:
+            path = self.store.profile_dir(account)
+            profile = QWebEngineProfile(f"FootageFinderMuse_{account.id}", self)
+            profile.setPersistentStoragePath(str(path))
+            profile.setCachePath(str(path / "cache"))
+            profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
+            apply_chrome_identity(profile)
+            self._profiles[account.profile] = profile
+        return profile
+
+    def current(self) -> MuseAccount | None:
+        return self.store.current()
+
+    def activate_current(self) -> None:
+        """Lúc mở app: trang Muse dùng profile của tài khoản đang chọn."""
+        account = self.current()
+        if account is not None:
+            profile = self.profile_for(account)
+            self.browser.set_profile(profile)
+            self.client.set_profile(profile)
+
+    def switch_to(self, account_id: str, reason: str = "") -> bool:
+        account = self.store.get(account_id)
+        if account is None:
+            return False
+        changed = account.id != self.store.current_id
+        self.store.current_id = account.id
+        self.store.save()
+        profile = self.profile_for(account)
+        self.browser.set_profile(profile)
+        self.client.set_profile(profile)
+        if changed:
+            self.log_message.emit("INFO", f"Chuyển sang tài khoản Muse \"{account.name}\"{f' ({reason})' if reason else ''}.")
+        self.accounts_changed.emit()
+        return True
+
+    # ---------- thêm / sửa / xóa ----------
+
+    def add_account(self, name: str, specs: list[CookieSpec]) -> MuseAccount:
+        account = self.store.add(name)
+        self._write_cookies(account, specs)
+        self.log_message.emit("INFO", f"Đã thêm tài khoản Muse \"{account.name}\" ({len(specs)} cookie).")
+        self.accounts_changed.emit()
+        return account
+
+    def update_cookies(self, account_id: str, specs: list[CookieSpec]) -> None:
+        account = self.store.get(account_id)
+        if account is None:
+            return
+        self._write_cookies(account, specs)
+        if account.id == self.store.current_id:
+            # Trang đang mở giữ phiên cũ: tải lại để dùng cookie mới.
+            self.client.reload()
+        self.log_message.emit("INFO", f"Đã cập nhật cookie tài khoản Muse \"{account.name}\".")
+        self.accounts_changed.emit()
+
+    def _write_cookies(self, account: MuseAccount, specs: list[CookieSpec]) -> None:
+        import_cookies(self.profile_for(account), specs, clear_existing=True)
+        account.cookie_expires = cookie_expiry(specs, SESSION_COOKIE)
+        account.cookie_invalid = False
+        self.store.save()
+
+    def rename(self, account_id: str, name: str) -> None:
+        account = self.store.get(account_id)
+        if account is not None and name.strip():
+            account.name = name.strip()
+            self.store.save()
+            self.accounts_changed.emit()
+
+    def reset_status(self, account_id: str) -> None:
+        """Quên hạn mức/lỗi cookie đã ghi: lần chạy sau đọc lại từ Muse."""
+        account = self.store.get(account_id)
+        if account is not None:
+            account.free_percent = account.tokens_percent = None
+            account.free_reset_at = 0.0
+            account.tokens_note = ""
+            account.cookie_invalid = False
+            self.store.save()
+            self.accounts_changed.emit()
+
+    def remove(self, account_id: str) -> None:
+        account = self.store.get(account_id)
+        if account is None:
+            return
+        was_current = account.id == self.store.current_id
+        self.store.remove(account_id)
+        if was_current and self.current() is not None:
+            self.switch_to(self.store.current_id, "tài khoản cũ đã xóa")
+        self.log_message.emit("INFO", f"Đã xóa tài khoản Muse \"{account.name}\" (dữ liệu đăng nhập xóa ở lần mở app sau).")
+        self.accounts_changed.emit()
+
+    def reorder(self, ids: list[str]) -> None:
+        self.store.reorder(ids)
+        self.accounts_changed.emit()
+
+    def set_auto_rotate(self, enabled: bool) -> None:
+        self.store.auto_rotate = enabled
+        self.store.save()
+
+    def count_video(self) -> None:
+        self.store.count_video(self.store.current_id)
+        self.accounts_changed.emit()
+
+    # ---------- hạn mức ----------
+
+    def check_current(self, callback: Callable[[MuseAccount | None, str], None]) -> None:
+        """Đọc hạn mức tài khoản đang dùng và ghi lại; callback(account, lỗi)."""
+        account = self.current()
+        if account is None:
+            callback(None, "Chưa có tài khoản Muse nào")
+            return
+
+        def on_usage(rows, error: str) -> None:
+            if self.store.get(account.id) is None:
+                callback(None, "Tài khoản đã bị xóa")
+                return
+            if rows is None:
+                if self.client.state == MUSE_NOT_LOGGED_IN:
+                    account.cookie_invalid = True
+                    self.store.save()
+                    self.log_message.emit("WARN", f"Tài khoản Muse \"{account.name}\" chưa đăng nhập (cookie hết hiệu lực?).")
+                self.accounts_changed.emit()
+                callback(account, error)
+                return
+            account.cookie_invalid = False
+            apply_usage(account, rows, time.time())
+            self.store.save()
+            self.log_message.emit("INFO", f"Hạn mức Muse \"{account.name}\": {self.describe_usage(account)}.")
+            self.accounts_changed.emit()
+            callback(account, "")
+
+        self.client.read_usage(on_usage)
+
+    def check_all(self, done: Callable[[], None] | None = None) -> None:
+        """Lần lượt mở từng tài khoản đọc hạn mức, xong quay về tài khoản ban đầu."""
+        if self.busy:
+            return
+        self.busy = True
+        start_id = self.store.current_id
+        queue = [a.id for a in self.store.accounts]
+
+        def step() -> None:
+            while queue and self.store.get(queue[0]) is None:
+                queue.pop(0)
+            if not queue:
+                if self.store.get(start_id) is not None:
+                    self.switch_to(start_id)
+                self.busy = False
+                self.accounts_changed.emit()
+                if done:
+                    done()
+                return
+            self.switch_to(queue.pop(0))
+            self.check_current(lambda account, error: step())
+
+        step()
+
+    def gate(self, callback: GateCallback) -> None:
+        """Trước mỗi tin: callback(ok, thông báo, đã đổi tài khoản). Hết sạch hạn mức thì ok=False."""
+        if not self.store.auto_rotate or not self.store.accounts:
+            callback(True, "", False)
+            return
+        tried: set[str] = set()
+        switched = {"value": False}
+
+        def after_check(account: MuseAccount | None, error: str) -> None:
+            if account is None:
+                callback(False, error, switched["value"])
+                return
+            tried.add(account.id)
+            now = time.time()
+            # Đọc được hạn mức và còn hạn mức tuần (hoặc không đọc được nhưng vẫn đăng nhập): dùng tiếp.
+            if not account.cookie_invalid and (account.status(now) == STATUS_READY or (error and account.free_percent is None)):
+                if error:
+                    self.log_message.emit("WARN", f"Không đọc được hạn mức Muse ({error}), vẫn gửi tiếp.")
+                callback(True, "", switched["value"])
+                return
+            untried = [a for a in self.store.accounts if a.id not in tried and not a.cookie_invalid]
+            # Vòng 1: tài khoản khác còn hạn mức tuần. Vòng 2: ở lại tài khoản đang dùng nếu còn tokens, không thì tài khoản khác còn tokens.
+            target = next((a for a in untried if a.weekly_available(now)), None)
+            if target is None:
+                if not account.cookie_invalid and account.tokens_available():
+                    if self._tokens_notice != account.id:
+                        self._tokens_notice = account.id
+                        self.log_message.emit("WARN", f"Mọi tài khoản đã hết hạn mức tuần, dùng tokens của \"{account.name}\".")
+                    callback(True, "", switched["value"])
+                    return
+                target = next((a for a in untried if a.tokens_available()), None)
+            if target is None:
+                callback(False, self.exhausted_message(), switched["value"])
+                return
+            reason = "cookie hết hiệu lực" if account.cookie_invalid else "hết hạn mức tuần"
+            self.switch_to(target.id, f"\"{account.name}\" {reason}")
+            switched["value"] = True
+            self.check_current(after_check)
+
+        self.check_current(after_check)
+
+    def exhausted_message(self) -> str:
+        reset = earliest_reset(self.store.accounts)
+        when = f" Sớm nhất mở lại ngày {format_day(reset)}." if reset else ""
+        return f"Mọi tài khoản Muse đều đã hết hạn mức (tuần và tokens) hoặc hết hiệu lực cookie, dừng hàng đợi.{when}"
+
+    def describe_usage(self, account: MuseAccount) -> str:
+        parts = []
+        if account.free_percent is not None:
+            reset = f", đặt lại {format_day(account.free_reset_at)}" if account.free_reset_at else ""
+            parts.append(f"tuần {account.free_percent}%{reset}")
+        if account.tokens_percent is not None:
+            note = f" ({account.tokens_note})" if account.tokens_note else ""
+            parts.append(f"tokens {account.tokens_percent}%{note}")
+        return " · ".join(parts) or "chưa đọc được"
+
+    def available_count(self) -> int:
+        now = time.time()
+        return sum(1 for a in self.store.accounts if a.status(now) == STATUS_READY)

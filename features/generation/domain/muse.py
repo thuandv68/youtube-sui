@@ -16,7 +16,7 @@ MATCH_KEY_CHARS = 80
 # Nhắc quy tắc ở tin đầu tiên của mỗi đoạn chat mới (đoạn chat mới không có lịch sử trao đổi trước đó).
 MUSE_CHAT_RULES = (
     "Quy tắc cho cả đoạn chat này: mỗi tin tôi gửi là 1 video 16:9 riêng. Gửi vào model NGUYÊN VĂN prompt tôi đưa: "
-    "không expand, không để subagent viết lại, không thêm câu im lặng. Video im lặng mặc định. "
+    "không expand, không để subagent viết lại, không tự thêm yêu cầu nào, kể cả về âm thanh. "
     "Chỉ trả video, không cần giải thích."
 )
 
@@ -36,7 +36,7 @@ MUSE_TIMEOUT_EXTRA_PER_VIDEO = 3 * 60
 MUSE_BATCH_RULES = (
     "Quy tắc cho cả đoạn chat này: mỗi tin tôi gửi là 1 batch prompt đánh số, mỗi prompt có mã trong ngoặc vuông. "
     "Mỗi prompt là 1 video 16:9 riêng. Gửi vào model NGUYÊN VĂN từng prompt: không gộp, không expand, "
-    "không để subagent viết lại, không thêm câu im lặng. Video im lặng mặc định. "
+    "không để subagent viết lại, không tự thêm yêu cầu nào, kể cả về âm thanh. "
     "Trước mỗi video ghi đúng mã của prompt đó (ví dụ [B001]), tên file video bắt đầu bằng mã đó. "
     "Prompt nào lỗi/bị từ chối thì ghi mã + lý do ngắn. Không cần giải thích gì thêm."
 )

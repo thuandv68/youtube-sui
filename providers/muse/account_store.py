@@ -1,0 +1,237 @@
+"""Danh sách tài khoản Muse (mỗi tài khoản một profile trình duyệt) và quy tắc chọn tài khoản khi xoay vòng.
+
+Muse có 2 hạn mức (Cài đặt > Chung > Mức sử dụng, kiểm chứng 2026-10-13):
+- Free plan: hạn mức tuần, đặt lại mỗi tuần một lần ("Weekly limit resets on Oct 17").
+- Additional tokens: không hết hạn, Muse tự trừ vào đây khi hạn mức tuần đã hết.
+Quy tắc: dùng hết hạn mức tuần của mọi tài khoản trước, chỉ khi tất cả đã hết tuần mới dùng tokens.
+
+Cookie không lưu ở đây: nằm trong profile của từng tài khoản (Chromium tự làm mới cookie phiên).
+File này chỉ giữ tên, thứ tự, hạn mức đọc được lần gần nhất và bộ đếm video.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import time
+import uuid
+from dataclasses import asdict, dataclass, fields
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+ACCOUNTS_FILE_NAME = "muse_accounts.json"
+# Profile Muse trước khi có nhiều tài khoản: thành tài khoản đầu tiên, không phải đăng nhập lại.
+LEGACY_PROFILE = "muse_profile"
+PROFILES_DIR = "muse_profiles"
+# Không đọc được ngày đặt lại thì coi hạn mức tuần quay lại sau chừng này.
+WEEK_SECONDS = 7 * 24 * 3600
+
+STATUS_READY = "ready"
+STATUS_WEEKLY_OUT = "weekly_out"
+STATUS_ALL_OUT = "all_out"
+STATUS_INVALID = "invalid"
+
+_EN_MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+@dataclass
+class MuseAccount:
+    id: str
+    name: str
+    profile: str
+    free_percent: int | None = None
+    free_reset_at: float = 0.0
+    tokens_percent: int | None = None
+    tokens_note: str = ""
+    usage_checked_at: float = 0.0
+    # Muse báo chưa đăng nhập khi mở bằng profile này: cookie hết hiệu lực, phải cập nhật.
+    cookie_invalid: bool = False
+    # Hạn của cookie phiên (hatch_sess) lúc nhập; 0 = không rõ.
+    cookie_expires: float = 0.0
+    videos_day: str = ""
+    videos_today: int = 0
+
+    def weekly_available(self, now: float) -> bool:
+        if self.free_percent is None or self.free_percent < 100:
+            return True
+        return bool(self.free_reset_at) and now >= self.free_reset_at
+
+    def tokens_available(self) -> bool:
+        return self.tokens_percent is None or self.tokens_percent < 100
+
+    def status(self, now: float) -> str:
+        if self.cookie_invalid:
+            return STATUS_INVALID
+        if self.weekly_available(now):
+            return STATUS_READY
+        return STATUS_WEEKLY_OUT if self.tokens_available() else STATUS_ALL_OUT
+
+    def videos_on(self, day: str) -> int:
+        return self.videos_today if self.videos_day == day else 0
+
+
+def earliest_reset(accounts: list[MuseAccount]) -> float:
+    resets = [a.free_reset_at for a in accounts if not a.cookie_invalid and a.free_reset_at]
+    return min(resets) if resets else 0.0
+
+
+def parse_reset_date(text: str, now: float) -> float:
+    """Ngày đặt lại hạn mức tuần trong chữ của Muse (tiếng Anh "Oct 17", tiếng Việt "17 thg 10", "17/10")."""
+    lowered = text.lower()
+    day = month = 0
+    match = re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b", lowered)
+    if match:
+        month, day = _EN_MONTHS[match.group(1)], int(match.group(2))
+    else:
+        match = re.search(r"\b(\d{1,2})\s*(?:thg|tháng)\s*(\d{1,2})\b", lowered) or re.search(r"\b(\d{1,2})/(\d{1,2})\b", lowered)
+        if match:
+            day, month = int(match.group(1)), int(match.group(2))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return 0.0
+    today = datetime.fromtimestamp(now).date()
+    try:
+        reset = date(today.year, month, day)
+    except ValueError:
+        return 0.0
+    # "Oct 17" đọc vào tháng 12 là tháng 10 năm sau; lùi 1 ngày cho trường hợp đúng hôm đặt lại.
+    if reset < today - timedelta(days=1):
+        try:
+            reset = date(today.year + 1, month, day)
+        except ValueError:
+            return 0.0
+    return datetime.combine(reset, datetime.min.time()).timestamp()
+
+
+def apply_usage(account: MuseAccount, rows: list[dict], now: float) -> None:
+    """Ghi hạn mức đọc từ Cài đặt Muse: thanh thứ nhất là Free plan, thanh thứ hai (nếu có) là Additional tokens."""
+    if rows:
+        account.free_percent = _percent(rows[0])
+        reset = parse_reset_date(str(rows[0].get("text") or ""), now)
+        if account.free_percent is not None and account.free_percent >= 100:
+            account.free_reset_at = reset or (account.free_reset_at if account.free_reset_at > now else now + WEEK_SECONDS)
+        else:
+            account.free_reset_at = reset
+    if len(rows) > 1:
+        account.tokens_percent = _percent(rows[1])
+        note = re.search(r"\(([^)]*)\)", str(rows[1].get("text") or ""))
+        account.tokens_note = note.group(1).strip() if note else ""
+    elif rows:
+        # Chỉ có thanh Free plan: tài khoản không có Additional tokens, hết tuần là hết hẳn.
+        account.tokens_percent = 100
+        account.tokens_note = "không có tokens"
+    account.usage_checked_at = now
+
+
+def _percent(row: dict) -> int | None:
+    try:
+        return max(0, min(100, round(float(row.get("percent")))))
+    except (TypeError, ValueError):
+        return None
+
+
+class MuseAccountStore:
+    """Đọc/ghi `data/muse_accounts.json`; thứ tự trong danh sách là thứ tự ưu tiên."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.path = data_dir / ACCOUNTS_FILE_NAME
+        self.accounts: list[MuseAccount] = []
+        self.current_id = ""
+        self.auto_rotate = True
+        # Profile của tài khoản đã xóa: đang mở thì chưa xóa được, xóa ở lần mở app sau.
+        self.trash: list[str] = []
+        self.load()
+
+    def load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        known = {f.name for f in fields(MuseAccount)}
+        self.accounts = [
+            MuseAccount(**{k: v for k, v in item.items() if k in known})
+            for item in raw.get("accounts") or []
+            if isinstance(item, dict) and item.get("id") and item.get("profile")
+        ]
+        self.current_id = str(raw.get("current_id") or "")
+        self.auto_rotate = bool(raw.get("auto_rotate", True))
+        self.trash = [str(p) for p in raw.get("trash") or [] if isinstance(p, str)]
+        if self.trash:
+            self._empty_trash()
+        if "accounts" not in raw and (self.data_dir / LEGACY_PROFILE).is_dir():
+            self.accounts.append(MuseAccount(id="legacy", name="Tài khoản 1", profile=LEGACY_PROFILE))
+            self.current_id = "legacy"
+            self.save()
+        if self.accounts and not self.get(self.current_id):
+            self.current_id = self.accounts[0].id
+
+    def save(self) -> None:
+        payload = {
+            "current_id": self.current_id,
+            "auto_rotate": self.auto_rotate,
+            "trash": self.trash,
+            "accounts": [asdict(account) for account in self.accounts],
+        }
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def get(self, account_id: str) -> MuseAccount | None:
+        return next((a for a in self.accounts if a.id == account_id), None)
+
+    def current(self) -> MuseAccount | None:
+        return self.get(self.current_id)
+
+    def profile_dir(self, account: MuseAccount) -> Path:
+        path = self.data_dir / account.profile
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def add(self, name: str) -> MuseAccount:
+        account_id = uuid.uuid4().hex[:8]
+        account = MuseAccount(id=account_id, name=name.strip() or f"Tài khoản {len(self.accounts) + 1}", profile=f"{PROFILES_DIR}/{account_id}")
+        self.accounts.append(account)
+        if not self.current_id:
+            self.current_id = account.id
+        self.save()
+        return account
+
+    def remove(self, account_id: str) -> None:
+        account = self.get(account_id)
+        if account is not None and account.profile not in self.trash:
+            self.trash.append(account.profile)
+        self.accounts = [a for a in self.accounts if a.id != account_id]
+        if self.current_id == account_id:
+            self.current_id = self.accounts[0].id if self.accounts else ""
+        self.save()
+
+    def _empty_trash(self) -> None:
+        root = self.data_dir.resolve()
+        left = []
+        for rel in self.trash:
+            path = (self.data_dir / rel).resolve()
+            if root not in path.parents or any(a.profile == rel for a in self.accounts):
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            if path.exists():
+                left.append(rel)
+        if left != self.trash:
+            self.trash = left
+            self.save()
+
+    def reorder(self, ids: list[str]) -> None:
+        by_id = {a.id: a for a in self.accounts}
+        ordered = [by_id[i] for i in ids if i in by_id]
+        self.accounts = ordered + [a for a in self.accounts if a not in ordered]
+        self.save()
+
+    def count_video(self, account_id: str, now: float | None = None) -> None:
+        account = self.get(account_id)
+        if account is None:
+            return
+        day = time.strftime("%Y-%m-%d", time.localtime(now or time.time()))
+        if account.videos_day != day:
+            account.videos_day, account.videos_today = day, 0
+        account.videos_today += 1
+        self.save()

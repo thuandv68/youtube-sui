@@ -72,6 +72,10 @@ class MuseVideoPage(QWidget):
         self._tick.start()
         self._sync_controls()
 
+    def set_account_text(self, text: str) -> None:
+        """Tài khoản Muse đang dùng (hiện cạnh trạng thái kết nối)."""
+        self.account_label.setText(f"· {text}" if text else "")
+
     # ================= dựng giao diện =================
 
     def _build(self) -> None:
@@ -171,6 +175,9 @@ class MuseVideoPage(QWidget):
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
         status_row.addWidget(self.status_label)
+        self.account_label = QLabel("")
+        self.account_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
+        status_row.addWidget(self.account_label)
         status_row.addStretch(1)
         layout.addLayout(status_row)
 

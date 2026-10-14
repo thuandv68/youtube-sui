@@ -10,11 +10,12 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -62,6 +63,14 @@ MAX_SEND_FAILURES = 3
 # Muse vẫn chưa phản hồi gì (không "đang nhập", không tin trả lời) thì mở đoạn chat mới và gửi lại batch.
 SEND_STUCK_SECONDS = 60
 MAX_STUCK_RETRIES = 2
+# Muse báo hết hạn mức ngay trong chat (chữ chính xác chưa ghi nhận được, khớp rộng cả tiếng Anh/Việt).
+QUOTA_REPLY_RE = re.compile(
+    r"weekly (usage )?limit|usage limit|reached (your|the) (weekly )?limit|out of (free )?(usage|credits|tokens)"
+    r"|hết hạn mức|giới hạn (hằng|hàng) tuần|hạn mức (hằng|hàng) tuần",
+    re.IGNORECASE,
+)
+# Batch bị trả về vì hết hạn mức: gửi lại tối đa chừng này lần (sau khi đổi tài khoản), tránh lặp vô hạn.
+MAX_QUOTA_RETRIES = 2
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
 
 
@@ -95,6 +104,7 @@ class MuseRunner(QObject):
     log_message = Signal(str, str)
     running_changed = Signal(bool)
     alert = Signal(str, str)
+    video_saved = Signal()
 
     def __init__(self, client: MuseClientLike, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -130,6 +140,10 @@ class MuseRunner(QObject):
         self._chat_sent = -1
         # Đoạn chat hiện tại đã nhắc quy tắc batch (True) hay quy tắc 1 video/tin (False).
         self._chat_batch_mode = False
+        # Kiểm tra trước mỗi tin (hạn mức/đổi tài khoản): gate(callback(ok, thông báo, đã đổi tài khoản)).
+        self.account_gate: Callable[[Callable[[bool, str, bool], None]], None] | None = None
+        self._gating = False
+        self._quota_retries = 0
         self._lock_owner = f"muse-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self._lock_held = False
         self.logger = VideoLogger()
@@ -227,6 +241,7 @@ class MuseRunner(QObject):
         self.stopping = False
         self._send_failures = 0
         self._stuck_retries = 0
+        self._quota_retries = 0
         self._chat_sent = -1
         self.running_changed.emit(True)
         self._log("INFO", f"Bắt đầu tạo {len(self._queue)} video bằng Muse (16:9, {self.batch_size} prompt/tin).")
@@ -251,13 +266,36 @@ class MuseRunner(QObject):
 
     @_guarded
     def _next(self) -> None:
-        if self._batch:
+        if self._batch or self._gating:
             return
         if not self.stopping:
             self._drop_existing()
         if self.stopping or not self._queue:
             self._finish_if_idle()
             return
+        if self.account_gate is not None:
+            self._gating = True
+            self.account_gate(self._on_gate)
+            return
+        self._open_chat_or_send()
+
+    @_guarded
+    def _on_gate(self, ok: bool, message: str, switched: bool) -> None:
+        self._gating = False
+        if self.stopping or not self._queue or self._batch:
+            self._finish_if_idle()
+            return
+        if not ok:
+            self._log("ERROR", message)
+            self.alert.emit("ERROR", message)
+            self.stop()
+            return
+        if switched:
+            # Tài khoản mới: đoạn chat cũ thuộc tài khoản khác, mở đoạn chat mới.
+            self._chat_sent = -1
+        self._open_chat_or_send()
+
+    def _open_chat_or_send(self) -> None:
         batch_mode = self.batch_size > 1
         if self._chat_sent < 0 or self._chat_sent >= VIDEOS_PER_CHAT or batch_mode != self._chat_batch_mode:
             self._log("INFO", f"Mở đoạn chat Muse mới (tối đa {VIDEOS_PER_CHAT} video/đoạn chat).")
@@ -446,6 +484,26 @@ class MuseRunner(QObject):
         self._chat_sent = -1
         self._schedule_next()
 
+    def _requeue_for_quota(self, batch: list[VideoJob]) -> bool:
+        """Muse báo hết hạn mức thay vì trả video: đưa batch về đầu hàng đợi; lần gửi sau kiểm tra hạn mức/đổi tài khoản."""
+        if not QUOTA_REPLY_RE.search(self._last_reply) or self._quota_retries >= MAX_QUOTA_RETRIES:
+            return False
+        self._quota_retries += 1
+        ids = self._batch_ids()
+        self._log("WARN", f"Muse báo hết hạn mức khi tạo {ids}: \"{self._last_reply[:160]}\". Kiểm tra hạn mức rồi gửi lại.")
+        for job in batch:
+            job.status = JOB_PENDING
+            job.started_at = 0.0
+            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
+        self._batch = []
+        if not self.stopping:
+            self._queue[:0] = batch
+        for job in batch:
+            self.job_changed.emit(job)
+        self._chat_sent = -1
+        self._schedule_next()
+        return True
+
     def _resolve_single(self, job: VideoJob, videos: list[dict[str, Any]], settled: bool) -> None:
         """1 prompt/tin: lấy video đầu tiên đã có dữ liệu; Muse trả lời xong mà không có video thì báo lỗi ngay."""
         ready = [v for v in videos if v.get("has_src")]
@@ -456,6 +514,8 @@ class MuseRunner(QObject):
             self._download_next()
             return
         if settled and self._last_reply:
+            if self._requeue_for_quota([job]):
+                return
             self._fail(job, f"Muse trả lời nhưng không có video: \"{self._last_reply[:300]}\"")
             self._schedule_next()
 
@@ -463,6 +523,8 @@ class MuseRunner(QObject):
         seconds = int(time.time() - self._batch_started)
         self._log("INFO", f"Muse trả lời batch {self._batch_ids()} sau {seconds}s.")
         self._diag(f"ghép video batch: {compact(match)}")
+        if not any(match[job.asset_id]["video"] is not None for job in batch) and self._requeue_for_quota(batch):
+            return
         for job in list(batch):
             slot = match[job.asset_id]
             if slot["video"] is not None and slot["has_src"]:
@@ -545,7 +607,9 @@ class MuseRunner(QObject):
         job.finished_at = time.time()
         if job in self._batch:
             self._batch.remove(job)
+        self._quota_retries = 0
         self.job_changed.emit(job)
+        self.video_saved.emit()
         self._log(
             "SUCCESS",
             f"Xong {job.asset_id} · {mp4.get('width')}×{mp4.get('height')} · {mp4.get('duration')}s · "
