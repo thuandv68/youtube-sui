@@ -138,13 +138,19 @@ class MuseVideoPage(QWidget):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.setColumnWidth(0, 44)
         self.table.setColumnWidth(1, 108)
-        self.table.setColumnWidth(3, 96)
+        self.table.setColumnWidth(3, 116)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.setStyleSheet(
             "QTableWidget { background:#0f1726; border:1px solid #27364d; border-radius:10px; color:#d6deee; }"
             "QTableWidget::item { border-bottom:1px solid #172338; padding-left:6px; }"
             "QHeaderView::section { background:#111a2a; color:#6f7c91; border:0; border-bottom:1px solid #27364d;"
             " padding:7px 6px; font-size:11px; font-weight:700; }"
+            # Bảng có stylesheet thì thanh cuộn rơi về nền sọc caro mặc định của Windows: tô lại rãnh và tay kéo.
+            "QScrollBar:vertical { background:#0f1726; width:10px; margin:0; border:0; }"
+            "QScrollBar::handle:vertical { background:#34445e; min-height:28px; border-radius:4px; margin:1px; }"
+            "QScrollBar::handle:vertical:hover { background:#46597a; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; border:0; background:none; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:none; }"
         )
         layout.addWidget(self.table, 1)
 
@@ -466,6 +472,11 @@ class MuseVideoPage(QWidget):
             card.set_width(width)
             self.grid.addWidget(card, position // columns, position % columns)
             card.show()
+        # Chiều cao tối thiểu do cuộn theo dõi nới ra (follow_scroll_widget) lấn quyền chiều cao layout tự tính:
+        # thêm card mà không nâng theo thì các hàng bị dồn lại, card đè lên nhau.
+        needed = self.grid_host.minimumSizeHint().height()
+        if self.grid_host.minimumHeight() < needed:
+            self.grid_host.setMinimumHeight(needed)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
