@@ -123,6 +123,41 @@ def apply_usage(account: MuseAccount, rows: list[dict], now: float) -> None:
     account.usage_checked_at = now
 
 
+_TOKEN_UNITS = {
+    "tỷ": 1e9, "billion": 1e9, "b": 1e9,
+    "triệu": 1e6, "million": 1e6, "m": 1e6,
+    "nghìn": 1e3, "ngàn": 1e3, "thousand": 1e3, "k": 1e3,
+}
+_TOKEN_RE = re.compile(r"(\d+(?:[.,]\d+)*)\s*(tỷ|triệu|nghìn|ngàn|billion|million|thousand|[bmk])?(?![a-zà-ỹ])", re.IGNORECASE)
+
+
+def tokens_left_label(account: MuseAccount) -> str:
+    """Số token còn lại dạng gọn ("2.2B token", "12.5K token", "0 token") từ chữ Muse ghi trong tokens_note.
+
+    Muse viết "còn 2,2 tỷ token" (tiếng Việt, dấu phẩy thập phân) hoặc "353M tokens left"; không có tokens → "0 token".
+    Chưa đọc hạn mức → "".
+    """
+    note = (account.tokens_note or "").strip()
+    if not note:
+        return "0 token" if account.tokens_percent is not None and account.tokens_percent >= 100 else ""
+    match = _TOKEN_RE.search(note)
+    if not match:
+        return "0 token" if re.search(r"không có|no tokens|0 token", note, re.IGNORECASE) else note
+    raw, unit = match.group(1), (match.group(2) or "").lower()
+    vietnamese = unit in ("tỷ", "triệu", "nghìn", "ngàn") or "còn" in note.lower()
+    # Tiếng Việt: "2,2" là 2.2 và "1.500" là 1500; tiếng Anh: "1,500" là 1500.
+    number = raw.replace(".", "").replace(",", ".") if vietnamese else raw.replace(",", "")
+    try:
+        value = float(number) * _TOKEN_UNITS.get(unit, 1)
+    except ValueError:
+        return note
+    for size, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if value >= size:
+            text = f"{value / size:.1f}".rstrip("0").rstrip(".")
+            return f"{text}{suffix} token"
+    return f"{int(value)} token"
+
+
 def _percent(row: dict) -> int | None:
     try:
         return max(0, min(100, round(float(row.get("percent")))))

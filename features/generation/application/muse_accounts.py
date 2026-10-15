@@ -188,6 +188,15 @@ class MuseAccountManager(QObject):
 
         self.client.read_usage(on_usage)
 
+    def refresh_after_run(self) -> None:
+        """Hàng đợi Muse vừa dừng: đọc lại hạn mức/token tài khoản đang dùng (batch cuối chưa được trừ trên bảng).
+
+        Trong lúc tạo, gate() đã đọc trước mỗi tin nên bảng cập nhật theo từng batch.
+        """
+        if self.busy or self.current() is None:
+            return
+        self.check_current(lambda account, error: None)
+
     def check_all(self, done: Callable[[], None] | None = None) -> None:
         """Lần lượt mở từng tài khoản đọc hạn mức, xong quay về tài khoản ban đầu."""
         if self.busy:

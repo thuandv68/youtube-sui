@@ -97,7 +97,7 @@ from providers.meta_ai.account_store import MetaAccountStore
 from providers.meta_ai.meta_client import META_HOME_URL, MetaClient
 from providers.muse import dom_scripts as muse_dom_scripts
 from providers.muse.account_store import MuseAccountStore
-from providers.muse.muse_client import MUSE_HOME_URL, MuseClient
+from providers.muse.muse_client import MUSE_ERROR, MUSE_HOME_URL, MUSE_NOT_LOGGED_IN, MUSE_READY, MuseClient
 from providers.google_flow.video_workflow import GoogleFlowVideoWorkflow
 
 
@@ -267,6 +267,12 @@ class MainWindow(QMainWindow):
         self.muse_accounts.accounts_changed.connect(self._on_muse_accounts_changed)
         self.muse_runner.account_gate = self.muse_accounts.gate
         self.muse_runner.video_saved.connect(self.muse_accounts.count_video)
+        # Dừng tạo (xong hoặc bấm Dừng): đọc lại token để bảng tài khoản có số sau batch cuối.
+        self.muse_runner.running_changed.connect(
+            lambda running: None if running else QTimer.singleShot(
+                3000, lambda: None if self.muse_runner.running else self.muse_accounts.refresh_after_run()
+            )
+        )
         self.muse_browser.load_finished.connect(self._maybe_check_muse_login_after_load)
         self._pending_muse_login_check_after_load = False
         # Meta AI: cùng cách làm với Muse (tab đăng nhập nhúng, trang ẩn điều khiển DOM, mỗi tài khoản một profile).
@@ -315,6 +321,12 @@ class MainWindow(QMainWindow):
         self._pending_login_check_after_load = True
         self._set_login_state(LOGIN_CHECKING)
         self.browser.load_url(ENVATO_HOME_URL)
+        # Mở sẵn trang Đăng nhập Muse và kiểm tra đăng nhập ngay khi mở app (như Envato). Tab đăng nhập đang ẩn thì
+        # Muse không hydrate (STATE_JS không kết luận được), nên kiểm tra qua trang điều khiển ngoài màn hình.
+        self.muse_browser.load_url(MUSE_HOME_URL)
+        self.muse_client.state_changed.connect(self._on_muse_client_state)
+        self._set_muse_login_state(LOGIN_CHECKING)
+        self.muse_client.ensure_ready(lambda ok, message: None)
         if initial_csv:
             csv_path = str(Path(initial_csv).resolve())
             self.csv_path_edit.setText(csv_path)
@@ -943,6 +955,18 @@ class MainWindow(QMainWindow):
         else:
             self._set_muse_login_state(LOGIN_NOT_CHECKED)
             self._append_log("WARN", f"Chưa xác nhận được đăng nhập Muse (trang chưa tải xong?). debug={data or result}")
+
+    def _on_muse_client_state(self, state: str, message: str) -> None:
+        """Trang điều khiển Muse (luôn "hiển thị") vừa xác định đăng nhập: cập nhật chấm ở menu Đăng nhập Muse."""
+        if state == MUSE_READY and self.muse_login_state != LOGIN_LOGGED_IN:
+            self._set_muse_login_state(LOGIN_LOGGED_IN)
+            self._append_log("SUCCESS", "Muse session: đã đăng nhập.")
+        elif state == MUSE_NOT_LOGGED_IN and self.muse_login_state != LOGIN_NOT_LOGGED_IN:
+            self._set_muse_login_state(LOGIN_NOT_LOGGED_IN)
+            self._append_log("WARN", "Muse session: chưa đăng nhập.")
+        elif state == MUSE_ERROR and self.muse_login_state == LOGIN_CHECKING:
+            self._set_muse_login_state(LOGIN_NOT_CHECKED)
+            self._append_log("WARN", f"Chưa xác nhận được đăng nhập Muse: {message}")
 
     def _set_muse_login_state(self, state: str) -> None:
         self.muse_login_state = state

@@ -26,7 +26,14 @@ from PySide6.QtWidgets import (
 
 from features.generation.application.muse_accounts import SESSION_COOKIE, MuseAccountManager, format_day
 from features.generation.ui.video_page import BUTTON_STYLE
-from providers.muse.account_store import STATUS_ALL_OUT, STATUS_INVALID, STATUS_WEEKLY_OUT, MuseAccount
+from providers.muse.account_store import (
+    STATUS_ALL_OUT,
+    STATUS_INVALID,
+    STATUS_READY,
+    STATUS_WEEKLY_OUT,
+    MuseAccount,
+    tokens_left_label,
+)
 from ui.widgets.cookie_dialog import ask_account_cookies
 
 COL_ORDER, COL_NAME, COL_STATUS, COL_TODAY, COL_COOKIE, COL_MENU = range(6)
@@ -169,18 +176,32 @@ class MuseAccountsPanel(QWidget):
         return f"{self.manager.available_count()}/{total} còn hạn mức tuần" if total else "chưa có tài khoản"
 
     def _status(self, account: MuseAccount, active: bool, now: float) -> tuple[str, str]:
+        """Một dòng gọn theo khuôn `trạng thái · tuần · token`, vd. "Dùng token · mở 21/10 · 18B token".
+
+        Tuần: % đã dùng khi còn hạn mức, "mở dd/mm" khi đã hết; 100% mà đã qua ngày đặt lại thì là số cũ
+        ("đã đặt lại", chờ đọc lại). Token: số còn lại theo lần đọc hạn mức gần nhất.
+        """
         status = account.status(now)
-        week = f"tuần {account.free_percent}%" if account.free_percent is not None else "chưa kiểm tra"
         if status == STATUS_INVALID:
-            return "Cookie hết hiệu lực", _STATUS_COLOR[status]
-        if status == STATUS_WEEKLY_OUT:
-            text = f"Hết hạn mức tuần · mở lại {format_day(account.free_reset_at)}"
-            if active:
-                text = f"Đang dùng tokens · {text}"
-            return text, _ACTIVE_COLOR if active else _STATUS_COLOR[status]
-        if status == STATUS_ALL_OUT:
-            return f"Hết cả tokens · mở lại {format_day(account.free_reset_at)}", _STATUS_COLOR[status]
-        return (f"Đang dùng · {week}", _ACTIVE_COLOR) if active else (f"Sẵn sàng · {week}", _READY_COLOR)
+            return "Lỗi cookie · cần cập nhật", _STATUS_COLOR[status]
+        if status == STATUS_READY:
+            label, color = ("Đang dùng", _ACTIVE_COLOR) if active else ("Sẵn sàng", _READY_COLOR)
+            if account.free_percent is None:
+                week = "chưa kiểm tra"
+            elif account.free_percent >= 100:
+                week = "đã đặt lại"
+            else:
+                week = f"tuần {account.free_percent}%"
+        else:
+            if status == STATUS_ALL_OUT:
+                label, color = "Hết token", _STATUS_COLOR[status]
+            elif active:
+                label, color = "Dùng token", _ACTIVE_COLOR
+            else:
+                label, color = "Hết tuần", _STATUS_COLOR[status]
+            week = f"mở {format_day(account.free_reset_at)}"
+        tokens = tokens_left_label(account)
+        return " · ".join(part for part in (label, week, tokens) if part), color
 
     def _tooltip(self, account: MuseAccount) -> str:
         checked = time.strftime("%H:%M %d/%m", time.localtime(account.usage_checked_at)) if account.usage_checked_at else "chưa"
@@ -255,7 +276,8 @@ class MuseAccountsPanel(QWidget):
         if account_id == self.manager.store.current_id or self._blocked():
             return
         self.manager.switch_to(account_id, "chọn tay")
-        self.manager.client.ensure_ready(lambda ok, message: None)
+        # Đọc lại hạn mức/token của tài khoản vừa chọn (Meta: kiểm tra đăng nhập).
+        self.manager.check_current(lambda account, error: self._report(account, error))
 
     def _check_one(self, account_id: str) -> None:
         if self._blocked():
