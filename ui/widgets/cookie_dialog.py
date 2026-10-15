@@ -10,6 +10,7 @@ from infrastructure.browser.cookie_import import CookieImportError, CookieSpec, 
 
 _OK_STYLE = "color:#4ade80;"
 _ERROR_STYLE = "color:#f87171;"
+_WARN_STYLE = "color:#facc15;"
 
 
 def ask_account_cookies(
@@ -17,10 +18,17 @@ def ask_account_cookies(
     title: str,
     *,
     domain: str,
-    session_cookie: str,
+    session_cookie: str | tuple[str, ...],
     name: str | None = None,
+    require_session: bool = True,
 ) -> tuple[str, list[CookieSpec]] | None:
-    """Trả về (tên, cookie) hoặc None nếu hủy. `name=None` thì không hỏi tên (cập nhật cookie)."""
+    """Trả về (tên, cookie) hoặc None nếu hủy. `name=None` thì không hỏi tên (cập nhật cookie).
+
+    `session_cookie`: tên cookie phiên (một trong các tên nếu là tuple). `require_session=False`: thiếu cookie
+    phiên chỉ cảnh báo (tên cookie phiên của trang chưa chắc chắn), vẫn cho lưu.
+    """
+    names = (session_cookie,) if isinstance(session_cookie, str) else tuple(session_cookie)
+    label = " / ".join(names)
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.resize(640, 440)
@@ -36,7 +44,7 @@ def ask_account_cookies(
     hint.setWordWrap(True)
     layout.addWidget(hint)
     editor = QPlainTextEdit()
-    editor.setPlaceholderText(f'[{{"domain": "{domain}", "name": "{session_cookie}", "value": "..."}}]')
+    editor.setPlaceholderText(f'[{{"domain": "{domain}", "name": "{names[0]}", "value": "..."}}]')
     layout.addWidget(editor, 1)
     status = QLabel("")
     status.setWordWrap(True)
@@ -60,18 +68,25 @@ def ask_account_cookies(
             status.setStyleSheet(_ERROR_STYLE)
             status.setText(str(exc))
             return False
-        if not any(spec.name == session_cookie for spec in specs):
-            status.setStyleSheet(_ERROR_STYLE)
-            status.setText(f"Đọc được {len(specs)} cookie nhưng thiếu {session_cookie} (cookie phiên đăng nhập).")
-            return False
-        expires = cookie_expiry(specs, session_cookie)
+        found = next((n for n in names if any(spec.name == n for spec in specs)), "")
+        if not found:
+            missing = f"Đọc được {len(specs)} cookie nhưng thiếu {label} (cookie phiên đăng nhập)"
+            if require_session:
+                status.setStyleSheet(_ERROR_STYLE)
+                status.setText(missing + ".")
+                return False
+            status.setStyleSheet(_WARN_STYLE)
+            status.setText(missing + ": vẫn lưu được, tool kiểm tra đăng nhập ngay sau khi lưu.")
+            parsed["specs"] = specs
+            return True
+        expires = cookie_expiry(specs, found)
         until = f", hạn đến {time.strftime('%d/%m/%Y', time.localtime(expires))}" if expires else ""
         if expires and expires < time.time():
             status.setStyleSheet(_ERROR_STYLE)
-            status.setText(f"{session_cookie} đã hết hạn{until}. Lấy cookie mới.")
+            status.setText(f"{found} đã hết hạn{until}. Lấy cookie mới.")
             return False
         status.setStyleSheet(_OK_STYLE)
-        status.setText(f"Đọc được {len(specs)} cookie, có {session_cookie}{until}.")
+        status.setText(f"Đọc được {len(specs)} cookie, có {found}{until}.")
         parsed["specs"] = specs
         return True
 

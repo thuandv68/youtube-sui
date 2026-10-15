@@ -71,7 +71,21 @@ class _MusePage(QWebEnginePage):
 
 
 class MuseClient(QObject):
-    """Các thao tác DOM trên chat Muse; mọi kết quả trả qua callback."""
+    """Các thao tác DOM trên chat Muse; mọi kết quả trả qua callback.
+
+    Lớp con cho trang chat khác (Meta AI) đổi các thuộc tính lớp bên dưới và module script
+    (cùng tên hàm: STATE_JS, fill_js, submit_js, count_js, poll_js, start_download_js, read_chunk_js, release_js).
+    """
+
+    NAME = "Muse"
+    HOST = "muse.ai"
+    HOME_URL = MUSE_HOME_URL
+    NEW_CHAT_URL = MUSE_NEW_CHAT_URL
+    # Đường dẫn trang chat mới; trang chưa tới đúng đường dẫn này thì chưa coi là sẵn sàng.
+    NEW_CHAT_PATH = "/thread/new"
+    # URL đoạn chat đã tạo chứa chuỗi này (để mở lại đúng đoạn chat khi trang bị tải lại).
+    CHAT_PATH_MARK = "/thread/"
+    scripts = dom_scripts
 
     state_changed = Signal(str, str)
     diag = Signal(str)
@@ -118,7 +132,7 @@ class MuseClient(QObject):
         self.chat_url = ""
         self._expect_path = ""
         self._set_state(MUSE_IDLE, "")
-        self._resolve(False, "Đã đổi tài khoản Muse")
+        self._resolve(False, f"Đã đổi tài khoản {self.NAME}")
 
     # ---------- chạy script ----------
 
@@ -138,19 +152,19 @@ class MuseClient(QObject):
 
         def on_result(raw: object) -> None:
             if not isinstance(raw, str):
-                finish(None, f"Script Muse không trả kết quả (raw={type(raw).__name__})")
+                finish(None, f"Script {self.NAME} không trả kết quả (raw={type(raw).__name__})")
                 return
             try:
                 result = json.loads(raw)
             except json.JSONDecodeError:
-                finish(None, f"Kết quả script Muse không phải JSON: {raw[:200]}")
+                finish(None, f"Kết quả script {self.NAME} không phải JSON: {raw[:200]}")
                 return
             if not isinstance(result, dict):
-                finish(None, "Kết quả script Muse sai định dạng")
+                finish(None, f"Kết quả script {self.NAME} sai định dạng")
                 return
             finish(result, "")
 
-        timer.timeout.connect(lambda: finish(None, "Trang Muse không phản hồi"))
+        timer.timeout.connect(lambda: finish(None, f"Trang {self.NAME} không phản hồi"))
         timer.start(timeout_ms)
         self.page.runJavaScript(script, on_result)
 
@@ -169,14 +183,14 @@ class MuseClient(QObject):
         if self.state == MUSE_LOADING:
             return
         # Lần trước chưa đăng nhập: tải lại trang để nhận cookie vừa đăng nhập ở tab Đăng nhập Muse.
-        reuse_page = "muse.ai" in self.page.url().host() and self.state not in (MUSE_NOT_LOGGED_IN, MUSE_ERROR)
-        self._set_state(MUSE_LOADING, "Đang mở Muse...")
+        reuse_page = self.HOST in self.page.url().host() and self.state not in (MUSE_NOT_LOGGED_IN, MUSE_ERROR)
+        self._set_state(MUSE_LOADING, f"Đang mở {self.NAME}...")
         self._ready_deadline = time.time() + READY_TIMEOUT_SEC
         if reuse_page:
             self._probe_ready()
         else:
             self._expect_path = ""
-            self.page.load(QUrl(self.chat_url or MUSE_HOME_URL))
+            self.page.load(QUrl(self.chat_url or self.HOME_URL))
             self._ready_timer.start(READY_INTERVAL_MS)
 
     def open_new_chat(self, callback: Callable[[bool, str], None]) -> None:
@@ -185,23 +199,23 @@ class MuseClient(QObject):
         self._ready_waiters.append(callback)
         self._ready_timer.stop()
         self.chat_url = ""
-        self._expect_path = "/thread/new"
+        self._expect_path = self.NEW_CHAT_PATH
         self._set_state(MUSE_LOADING, "Đang mở đoạn chat mới...")
         self._ready_deadline = time.time() + READY_TIMEOUT_SEC
-        self.page.load(QUrl(MUSE_NEW_CHAT_URL))
+        self.page.load(QUrl(self.NEW_CHAT_URL))
         self._ready_timer.start(READY_INTERVAL_MS)
 
     def remember_chat_url(self) -> None:
         """Ghi lại URL đoạn chat hiện tại sau khi Muse tạo thread (/thread/<uuid>)."""
         url = self.page.url().toString()
-        if "/thread/" in url and not url.rstrip("/").endswith("/new") and url != self.chat_url:
+        if self.CHAT_PATH_MARK in url and not url.rstrip("/").endswith("/new") and url != self.chat_url:
             self.chat_url = url
             self.diag.emit(f"đoạn chat hiện tại: {url}")
 
     def reload(self) -> None:
         """Mở lại trang chat (vd. sau khi người dùng vừa đăng nhập ở tab Đăng nhập Muse)."""
         self._set_state(MUSE_IDLE, "")
-        self.page.load(QUrl(MUSE_HOME_URL))
+        self.page.load(QUrl(self.HOME_URL))
 
     # ---------- hạn mức ----------
 
@@ -264,27 +278,30 @@ class MuseClient(QObject):
             QApplication.sendEvent(target, QKeyEvent(kind, key, modifiers, text))
 
     def _probe_ready(self) -> None:
-        self.run(dom_scripts.STATE_JS, self._on_state)
+        self.run(self.scripts.STATE_JS, self._on_state)
 
     def _on_state(self, result: dict[str, Any] | None, error: str) -> None:
         data = (result or {}).get("data") if isinstance((result or {}).get("data"), dict) else {}
-        on_expected_page = not self._expect_path or self._expect_path in str(data.get("url") or "")
+        on_expected_page = self._on_expected_page(data)
         if data.get("logged_in") and on_expected_page:
             self._expect_path = ""
-            self._set_state(MUSE_READY, "Muse sẵn sàng")
-            self._resolve(True, "Muse sẵn sàng")
+            self._set_state(MUSE_READY, f"{self.NAME} sẵn sàng")
+            self._resolve(True, f"{self.NAME} sẵn sàng")
             return
         if data.get("not_logged_in"):
-            self.diag.emit(f"chưa đăng nhập Muse: {data}")
-            self._set_state(MUSE_NOT_LOGGED_IN, "Chưa đăng nhập Muse")
-            self._resolve(False, "Chưa đăng nhập Muse. Mở tab Đăng nhập Muse để đăng nhập, không gửi video nào.")
+            self.diag.emit(f"chưa đăng nhập {self.NAME}: {data}")
+            self._set_state(MUSE_NOT_LOGGED_IN, f"Chưa đăng nhập {self.NAME}")
+            self._resolve(False, f"Chưa đăng nhập {self.NAME}. Mở tab Đăng nhập {self.NAME} để đăng nhập, không gửi video nào.")
             return
         if time.time() > self._ready_deadline:
-            self.diag.emit(f"hết giờ chờ Muse: error={error!r} state={data}")
-            self._set_state(MUSE_ERROR, "Không mở được Muse")
-            self._resolve(False, f"Không mở được chat Muse sau {READY_TIMEOUT_SEC}s ({error or data.get('url') or 'không rõ'})")
+            self.diag.emit(f"hết giờ chờ {self.NAME}: error={error!r} state={data}")
+            self._set_state(MUSE_ERROR, f"Không mở được {self.NAME}")
+            self._resolve(False, f"Không mở được chat {self.NAME} sau {READY_TIMEOUT_SEC}s ({error or data.get('url') or 'không rõ'})")
             return
         self._ready_timer.start(READY_INTERVAL_MS)
+
+    def _on_expected_page(self, data: dict[str, Any]) -> bool:
+        return not self._expect_path or self._expect_path in str(data.get("url") or "")
 
     def _resolve(self, ok: bool, message: str) -> None:
         waiters, self._ready_waiters = self._ready_waiters, []
@@ -300,7 +317,7 @@ class MuseClient(QObject):
 
     def _on_render_terminated(self, status, code) -> None:
         self.diag.emit(f"render process bị dừng status={status} code={code}")
-        self._set_state(MUSE_ERROR, "Trang Muse bị crash")
+        self._set_state(MUSE_ERROR, f"Trang {self.NAME} bị crash")
 
     # ---------- gửi tin ----------
 
@@ -316,7 +333,7 @@ class MuseClient(QObject):
                 fail(error or str((result or {}).get("message")))
                 return
             before = int(((result or {}).get("data") or {}).get("count") or 0)
-            self.run(dom_scripts.fill_js(message), lambda r, e: on_filled(before, r, e))
+            self.run(self.scripts.fill_js(message), lambda r, e: on_filled(before, r, e))
 
         def on_filled(before: int, result: dict[str, Any] | None, error: str, attempt: int = 1) -> None:
             if error or not (result or {}).get("ok"):
@@ -324,7 +341,7 @@ class MuseClient(QObject):
                 return
             QTimer.singleShot(
                 FILL_TO_SUBMIT_MS,
-                lambda: self.run(dom_scripts.submit_js(message), lambda r, e: on_submitted(before, r, e, attempt)),
+                lambda: self.run(self.scripts.submit_js(message), lambda r, e: on_submitted(before, r, e, attempt)),
             )
 
         def on_submitted(before: int, result: dict[str, Any] | None, error: str, attempt: int) -> None:
@@ -337,7 +354,7 @@ class MuseClient(QObject):
                 self.diag.emit(f"chưa gửi được ({code}), thử lại lần {attempt + 1}")
                 QTimer.singleShot(
                     SUBMIT_RETRY_MS,
-                    lambda: self.run(dom_scripts.fill_js(message), lambda r, e: on_filled(before, r, e, attempt + 1)),
+                    lambda: self.run(self.scripts.fill_js(message), lambda r, e: on_filled(before, r, e, attempt + 1)),
                 )
                 return
             fail(error or str((result or {}).get("message")))
@@ -350,17 +367,17 @@ class MuseClient(QObject):
                     callback(True, "")
                     return
                 if time.time() > deadline:
-                    fail(f"Đã bấm Gửi nhưng không thấy tin trong chat Muse sau {SEND_CONFIRM_SEC}s ({error or 'count=' + str(count)})")
+                    fail(f"Đã bấm Gửi nhưng không thấy tin trong chat {self.NAME} sau {SEND_CONFIRM_SEC}s ({error or 'count=' + str(count)})")
                     return
                 QTimer.singleShot(1000, lambda: confirm(before, deadline))
 
-            self.run(dom_scripts.count_js(key), on_confirm)
+            self.run(self.scripts.count_js(key), on_confirm)
 
-        self.run(dom_scripts.count_js(key), on_count)
+        self.run(self.scripts.count_js(key), on_count)
 
     def poll(self, key: str, callback: ResultCallback) -> None:
         self.remember_chat_url()
-        self.run(dom_scripts.poll_js(key), callback)
+        self.run(self.scripts.poll_js(key), callback)
 
     # ---------- tải video ----------
 
@@ -372,7 +389,7 @@ class MuseClient(QObject):
         info: dict[str, Any] = {}
 
         def finish(payload: bytes | None, error: str) -> None:
-            self.run(dom_scripts.release_js(token), lambda *_: None)
+            self.run(self.scripts.release_js(token), lambda *_: None)
             callback(payload, error, info)
 
         def on_started(result: dict[str, Any] | None, error: str) -> None:
@@ -383,7 +400,7 @@ class MuseClient(QObject):
             read(0)
 
         def read(offset: int) -> None:
-            self.run(dom_scripts.read_chunk_js(token, offset, CHUNK_CHARS), lambda r, e: on_chunk(offset, r, e))
+            self.run(self.scripts.read_chunk_js(token, offset, CHUNK_CHARS), lambda r, e: on_chunk(offset, r, e))
 
         def on_chunk(offset: int, result: dict[str, Any] | None, error: str) -> None:
             if error or not (result or {}).get("ok"):
@@ -412,4 +429,4 @@ class MuseClient(QObject):
             except (binascii.Error, ValueError) as exc:
                 finish(None, f"Dữ liệu video lỗi: {exc}")
 
-        self.run(dom_scripts.start_download_js(key, index, token), on_started)
+        self.run(self.scripts.start_download_js(key, index, token), on_started)

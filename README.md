@@ -4,12 +4,12 @@
 
 Ứng dụng desktop chạy local để tìm footage/photo theo CSV, chọn 1 kết quả phù hợp cho từng beat, hiển thị trong Result và download/lưu file theo beat.
 
-App có menu riêng cho Tìm footage, Tạo video VEO3, Tạo video Muse, Đăng nhập Envato, Đăng nhập Google Flow, Đăng nhập Muse, Cài đặt và Hướng dẫn. Browser Envato chỉ hiển thị ở trang Đăng nhập Envato; khi tìm footage, giao diện chính chỉ còn queue, result card và panel log trượt bên phải.
+App có menu riêng cho Tìm footage, Tạo video VEO3, Tạo video Muse/Meta, Đăng nhập Envato, Đăng nhập Google Flow, Đăng nhập Muse, Đăng nhập Meta AI, Cài đặt và Hướng dẫn. Browser Envato chỉ hiển thị ở trang Đăng nhập Envato; khi tìm footage, giao diện chính chỉ còn queue, result card và panel log trượt bên phải.
 
 ## Chức Năng Chính
 
 - Import CSV request theo beat.
-- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset). Trang "Tạo video Muse" cũng đọc các row `item_type=veo3` nhưng tạo video qua chat muse.ai, ghi `provider=muse`; row nào đã có file `footage/<asset_id>.mp4` thì bỏ qua, nên hai trang không tạo trùng.
+- Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset). Trang "Tạo video Muse/Meta" cũng đọc các row `item_type=veo3` nhưng tạo video qua chat muse.ai và/hoặc meta.ai (chạy song song được), ghi `provider=muse` hoặc `provider=meta`; row nào đã có file `footage/<asset_id>.mp4` thì bỏ qua, nên hai trang không tạo trùng.
 - Search theo `visual_query` qua Envato, Pexels hoặc Pixabay tùy `provider`/settings.
 - Với video, app tự áp `min_media_length` và `max_media_length` theo từng row CSV.
 - Gom top candidate theo setting; OpenAI API scoring mặc định dùng text metadata, chỉ gửi thumbnail `detail=low` khi bật tùy chọn chấm thumbnail.
@@ -31,7 +31,7 @@ asset_id,item_type,visual_query,min_media_length,max_media_length,avoid,provider
 - `min_media_length`, `max_media_length`: filter thời lượng cho video.
 - `avoid`: nội dung cần tránh khi scoring.
 - `beat_id` và `script`: nếu có trong CSV thì tool bỏ qua, không dùng để định danh hay search.
-- `provider`: app tự điền sau khi asset sẵn sàng, ví dụ `envato`, `pexels`, `pixabay`, `muse`.
+- `provider`: app tự điền sau khi asset sẵn sàng, ví dụ `envato`, `pexels`, `pixabay`, `muse`, `meta`.
 - `path`: app tự điền đường dẫn tuyệt đối tới file asset; nếu xóa `path`, row sẽ được tìm/tải lại.
 
 ## Settings
@@ -129,6 +129,7 @@ App tổ chức thành các module Python chính:
 | `features/video_builder/` | Boundary dành cho feature dựng video sẽ tích hợp sau |
 | `providers/stock/` | Adapter nguồn stock: Envato, Pexels, Pixabay và helper dùng chung |
 | `providers/google_flow/` | Google Flow: đăng nhập (vẫn nối trong `ui/main_window.py`), WebSocket extension và RPC tạo video |
+| `providers/meta_ai/` | meta.ai: điều khiển chat qua DOM (chế độ Suy nghĩ, gửi batch prompt, chờ video, tải file) trên cửa sổ ẩn, mỗi tài khoản một profile |
 | `providers/muse/` | muse.ai: điều khiển chat qua DOM (gửi prompt, chờ video, đọc blob) trên cửa sổ ẩn dùng chung profile Muse |
 | `infrastructure/` | Browser nhúng, transfer/download và proxy có thể dùng chung giữa các feature |
 | `app/` | Bootstrap, settings, path, constant và run logging cấp ứng dụng |
