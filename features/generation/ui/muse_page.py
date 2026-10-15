@@ -200,8 +200,7 @@ class MuseVideoPage(QWidget):
             self.mode_combo.addItem(MODE_LABELS[mode], mode)
         self.mode_combo.setToolTip(
             "Song song: Muse và Meta AI cùng tạo, mỗi bên gửi một tin riêng. Muse hết hạn mức tuần thì Meta AI làm nốt "
-            "(và ngược lại).
-Meta AI: chưa test chạy thực tế trong app."
+            "(và ngược lại).\nMeta AI: chưa test chạy thực tế trong app."
         )
         self.mode_combo.setStyleSheet("QComboBox { " + FIELD_STYLE + " }")
         self.mode_combo.setMinimumWidth(200)
