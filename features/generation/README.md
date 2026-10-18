@@ -15,6 +15,20 @@ Trạng thái:
   - Mỗi lần chạy mở đoạn chat mới (`/thread/new`), cứ 12 video lại đổi đoạn chat. Tin đầu của mỗi đoạn chat nhắc lại quy tắc.
   - Không gửi gì khi chưa đăng nhập Muse. Dòng đã có file thì bỏ qua.
   - Adapter nằm ở `providers/muse/`. Trang đăng nhập "Đăng nhập Muse" vẫn nằm trong `ui/main_window.py`.
+- **Tạo video Meta AI** (meta.ai) dùng chung trang "Tạo video Muse/Meta" và chung runner (`MuseRunner` với
+  `META_SPEC`, `application/chat_video_spec.py`); rule thuần ở `domain/meta_ai.py`, adapter ở `providers/meta_ai/`.
+  - Ô "Tạo bằng": chỉ Muse (mặc định, luồng như trước khi có Meta), Muse + Meta AI song song, chỉ Meta AI. Song song thì hai runner dùng
+    chung hàng đợi và khóa CSV (`application/chat_video_dispatcher.py`): bên nào rảnh lấy batch kế; Muse hết hạn
+    mức tuần thì rút lui, Meta AI làm nốt (và ngược lại).
+  - Luôn gửi dạng batch có mã, chế độ "Suy nghĩ". Meta ghi mã ngay dưới video (ngược Muse), ghép theo
+    `match_meta_reply`. Video 1280×720, 10s, ghi `provider=meta`.
+  - Meta không có trang hạn mức: hết quota chỉ biết qua chữ "quota" trong câu trả lời (một tài khoản free hết
+    sau ~10 video). Prompt bị hết quota được đưa về hàng đợi; tài khoản nghỉ `META_QUOTA_COOLDOWN_HOURS` giờ, xoay
+    sang tài khoản kế tiếp ở tab "Đăng nhập Meta AI" (thêm bằng cookie, `providers/meta_ai/account_store.py`).
+  - **CHƯA TEST APP CHẠY THỰC TẾ VỚI META.AI** (2026-10-15): mới thử thủ công trên Chrome (batch, chế độ Suy nghĩ,
+    ghép mã, quota) và giả lập runner/điều phối bằng client giả. Chưa kiểm chứng trong app: ghi tin vào ô nhập
+    Lexical (`fill_js`, `setEditorState`), gửi/poll/tải video trên trang ẩn, kiểm tra đăng nhập, xoay tài khoản khi
+    hết quota, tên cookie phiên (`SESSION_COOKIES` đang đoán). `META_QUOTA_COOLDOWN_HOURS`/`META_DAILY_CAP` là số tạm.
 - Tạo ảnh chưa làm.
 
 Phạm vi dự kiến:

@@ -1,8 +1,13 @@
-"""Tạo video qua Muse: gửi một batch prompt (1–10) mỗi tin → chờ cả batch → tải từng video → ghi CSV → batch kế.
+"""Tạo video qua trang chat (Muse, Meta AI): gửi một batch prompt (1–10) mỗi tin → chờ cả batch → tải từng video
+→ ghi CSV → batch kế.
 
-Batch 1 prompt gửi đúng như trước (tin chỉ có prompt). Batch nhiều prompt: mỗi prompt có mã asset_id,
-video được ghép với mã theo chữ "[mã]" đứng trước nó và mã trong tên file; không chắc thì báo lỗi mã đó
-(không đoán theo thứ tự).
+Batch 1 prompt gửi đúng như trước (tin chỉ có prompt), trừ trang luôn cần mã (Meta). Batch nhiều prompt: mỗi
+prompt có mã asset_id, video được ghép với mã theo chữ "[mã]" cạnh nó (ChatVideoSpec.match); không chắc thì
+báo lỗi mã đó (không đoán theo thứ tự).
+
+Hai runner (Muse + Meta AI) có thể dùng chung một hàng đợi (`queue`) và chạy song song trên cùng CSV: mỗi
+runner tự lấy batch kế khi rảnh. Runner hết hạn mức trong khi runner kia còn chạy thì chỉ rút lui (`retired`),
+không xóa hàng đợi chung.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ from typing import Any, Callable, Protocol
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from features.footage.project.beat_csv_writer import update_beat_asset_usage
+from features.generation.application.chat_video_spec import MUSE_SPEC, ChatVideoSpec
 from features.generation.application.video_logger import VideoLogger, compact
 from features.generation.domain.models import (
     JOB_DONE,
@@ -35,25 +41,15 @@ from features.generation.domain.muse import (
     MUSE_BATCH_DEFAULT,
     MUSE_BATCH_MAX,
     MUSE_BATCH_MIN,
-    MUSE_EXPECTED_SECONDS,
-    MUSE_JOB_LABEL,
-    MUSE_PROVIDER,
-    batch_match_key,
-    batch_timeout_seconds,
-    build_batch_message,
     build_muse_message,
-    match_batch_reply,
     prompt_match_key,
 )
 from features.generation.project.csv_loader import output_dir_for_csv, video_path_for
 from features.generation.project.job_store import acquire_run_lock, refresh_run_lock, release_run_lock
 
 POLL_INTERVAL_MS = 5000
-# Nghỉ ngắn giữa hai tin để Muse kết thúc lượt trả lời trước.
-REST_BETWEEN_JOBS_MS = 5000
-# Mỗi lần Bắt đầu tạo mở đoạn chat phụ mới, gửi đủ số video này thì mở đoạn chat khác
-# (Muse khuyên 10–15 clip/đoạn chat: context đầy thì chậm và dễ quên quy tắc).
-VIDEOS_PER_CHAT = 12
+# Nghỉ giữa hai tin (ChatVideoSpec.rest_ms) và số video mỗi đoạn chat (ChatVideoSpec.videos_per_chat):
+# mỗi lần Bắt đầu tạo mở đoạn chat mới, gửi đủ số video thì mở đoạn chat khác.
 # Muse hết bận mà câu trả lời đứng yên chừng này lần poll thì coi là đã trả lời xong
 # (vd. chỉ báo lỗi bằng chữ, không có video): báo lỗi ngay thay vì chờ hết timeout.
 SETTLE_POLLS = 4
@@ -83,7 +79,7 @@ def _guarded(method):
             return method(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001
             self.logger.write("DIAG", f"EXCEPTION trong {method.__name__}:\n{traceback.format_exc()}")
-            self.log_message.emit("ERROR", f"Lỗi nội bộ Muse ({method.__name__}): {exc!r}. Xem file log.")
+            self.log_message.emit("ERROR", f"Lỗi nội bộ {self.spec.name} ({method.__name__}): {exc!r}. Xem file log.")
             return None
 
     return wrapper
@@ -98,7 +94,10 @@ class MuseClientLike(Protocol):
 
 
 class MuseRunner(QObject):
-    """Hàng đợi 1 đoạn chat, mỗi tin 1 batch. Dừng = không gửi tin mới; batch đang tạo vẫn được chờ và tải về."""
+    """Hàng đợi 1 đoạn chat, mỗi tin 1 batch. Dừng = không gửi tin mới; batch đang tạo vẫn được chờ và tải về.
+
+    Tên giữ từ khi chỉ có Muse; `spec` quyết định trang chat (MUSE_SPEC / META_SPEC).
+    """
 
     job_changed = Signal(object)
     log_message = Signal(str, str)
@@ -106,15 +105,32 @@ class MuseRunner(QObject):
     alert = Signal(str, str)
     video_saved = Signal()
 
-    def __init__(self, client: MuseClientLike, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        client: MuseClientLike,
+        parent: QObject | None = None,
+        *,
+        spec: ChatVideoSpec = MUSE_SPEC,
+        queue: list[VideoJob] | None = None,
+        lock_owner: str = "",
+        logger: VideoLogger | None = None,
+    ) -> None:
         super().__init__(parent)
         self.client = client
+        self.spec = spec
         self.csv_path: Path | None = None
         self.running = False
         self.stopping = False
+        # Đã rút lui vì hết hạn mức/lỗi khi runner kia còn chạy: không tự chạy lại cho tới lần Bắt đầu tạo sau.
+        self.retired = False
+        # Runner khác đang chạy chung hàng đợi (bộ điều phối gán): có thì hết hạn mức chỉ rút lui.
+        self.peer_active: Callable[[], bool] | None = None
+        # Trang báo hết quota trong câu trả lời (theo từng mã): báo cho bộ quản lý tài khoản.
+        self.on_quota: Callable[[], None] | None = None
         # Số prompt mỗi tin; đổi giữa chừng thì áp dụng từ batch kế tiếp.
         self.batch_size = MUSE_BATCH_DEFAULT
-        self._queue: list[VideoJob] = []
+        # Hàng đợi có thể dùng chung giữa hai runner: chỉ sửa tại chỗ, không gán list mới.
+        self._queue: list[VideoJob] = queue if queue is not None else []
         # Batch đang chờ Muse / đang tải; job xong hoặc lỗi thì rời batch.
         self._batch: list[VideoJob] = []
         self._batch_mode = False
@@ -144,9 +160,11 @@ class MuseRunner(QObject):
         self.account_gate: Callable[[Callable[[bool, str, bool], None]], None] | None = None
         self._gating = False
         self._quota_retries = 0
-        self._lock_owner = f"muse-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        # Hai runner chung CSV dùng chung chủ khóa (không chặn nhau).
+        self._lock_owner = lock_owner or f"muse-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self._lock_held = False
-        self.logger = VideoLogger()
+        self.logger = logger or VideoLogger()
+        self._diag_prefix = spec.name.lower().replace(" ", "")
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
         self._poll_timer.timeout.connect(self._poll)
@@ -156,15 +174,16 @@ class MuseRunner(QObject):
         self._next_timer.timeout.connect(self._next)
         diag = getattr(client, "diag", None)
         if diag is not None:
-            diag.connect(lambda message: self._diag(f"muse: {message}"))
+            diag.connect(lambda message: self._diag(f"{self._diag_prefix}: {message}"))
 
     # ---------- lệnh từ UI ----------
 
-    def set_project(self, csv_path: str | Path) -> None:
+    def set_project(self, csv_path: str | Path, *, start_log: bool = True) -> None:
         self.csv_path = Path(csv_path).resolve()
-        log_path = self.logger.start(self.csv_path)
-        self._diag(f"muse output_dir={output_dir_for_csv(self.csv_path)}")
-        self.log_message.emit("INFO", f"Log chi tiết Muse: {log_path}")
+        if start_log:
+            log_path = self.logger.start(self.csv_path)
+            self.log_message.emit("INFO", f"Log chi tiết tạo video: {log_path}")
+        self._diag(f"{self._diag_prefix} output_dir={output_dir_for_csv(self.csv_path)}")
 
     def set_batch_size(self, size: int) -> None:
         self.batch_size = max(MUSE_BATCH_MIN, min(MUSE_BATCH_MAX, int(size)))
@@ -186,21 +205,43 @@ class MuseRunner(QObject):
             self.job_changed.emit(job)
             added += 1
         if added and not self.running:
+            self.retired = False
             self._begin()
         return added
+
+    def resume(self) -> bool:
+        """Chạy tiếp với hàng đợi (chung) đang có việc; dùng khi runner kia trả việc về hàng đợi rồi dừng."""
+        if self.running or self.retired or self.csv_path is None or not self._queue:
+            return False
+        self._begin()
+        return True
 
     def stop(self) -> None:
         if not self.running:
             return
         self.stopping = True
         self._next_timer.stop()
-        dropped, self._queue = self._queue, []
+        dropped = self._queue[:]
+        self._queue.clear()
         for job in dropped:
             self.job_changed.emit(job)
         if self._batch:
             ids = ", ".join(job.asset_id for job in self._batch)
-            self._log("INFO", f"Đã dừng gửi tin mới. Đang chờ Muse trả video {ids}.")
+            self._log("INFO", f"Đã dừng gửi tin mới. Đang chờ {self.spec.name} trả video {ids}.")
         self._finish_if_idle()
+
+    def _give_up(self, message: str) -> None:
+        """Không gửi tiếp được (hết hạn mức, lỗi đăng nhập...). Runner kia còn chạy thì để lại hàng đợi cho nó."""
+        self.retired = True
+        if self.peer_active is not None and self.peer_active():
+            self._log("WARN", f"{message} Dừng {self.spec.name}, phần còn lại do luồng kia tạo tiếp.")
+            self.stopping = True
+            self._next_timer.stop()
+            self._finish_if_idle()
+            return
+        self._log("ERROR", message)
+        self.alert.emit("ERROR", message)
+        self.stop()
 
     def shutdown(self) -> None:
         """Đóng app: bỏ hàng đợi, không chờ video đang tạo, nhả khóa CSV."""
@@ -232,7 +273,8 @@ class MuseRunner(QObject):
             )
             self._log("ERROR", message)
             self.alert.emit("ERROR", message)
-            dropped, self._queue = self._queue, []
+            dropped = self._queue[:]
+            self._queue.clear()
             for job in dropped:
                 self.job_changed.emit(job)
             return
@@ -244,7 +286,7 @@ class MuseRunner(QObject):
         self._quota_retries = 0
         self._chat_sent = -1
         self.running_changed.emit(True)
-        self._log("INFO", f"Bắt đầu tạo {len(self._queue)} video bằng Muse (16:9, {self.batch_size} prompt/tin).")
+        self._log("INFO", f"Bắt đầu tạo video bằng {self.spec.name} (16:9, {self.batch_size} prompt/tin), hàng đợi còn {len(self._queue)}.")
         self._poll_timer.start()
         self._next()
 
@@ -262,7 +304,7 @@ class MuseRunner(QObject):
                 self.job_changed.emit(job)
             else:
                 keep.append(job)
-        self._queue = keep
+        self._queue[:] = keep
 
     @_guarded
     def _next(self) -> None:
@@ -286,19 +328,19 @@ class MuseRunner(QObject):
             self._finish_if_idle()
             return
         if not ok:
-            self._log("ERROR", message)
-            self.alert.emit("ERROR", message)
-            self.stop()
+            self._give_up(message)
             return
         if switched:
             # Tài khoản mới: đoạn chat cũ thuộc tài khoản khác, mở đoạn chat mới.
             self._chat_sent = -1
+            self._quota_retries = 0
         self._open_chat_or_send()
 
     def _open_chat_or_send(self) -> None:
-        batch_mode = self.batch_size > 1
-        if self._chat_sent < 0 or self._chat_sent >= VIDEOS_PER_CHAT or batch_mode != self._chat_batch_mode:
-            self._log("INFO", f"Mở đoạn chat Muse mới (tối đa {VIDEOS_PER_CHAT} video/đoạn chat).")
+        batch_mode = self.batch_size > 1 or self.spec.always_batch
+        limit = self.spec.videos_per_chat
+        if self._chat_sent < 0 or self._chat_sent >= limit or batch_mode != self._chat_batch_mode:
+            self._log("INFO", f"Mở đoạn chat {self.spec.name} mới (tối đa {limit} video/đoạn chat).")
             self._chat_sent = 0
             self._chat_batch_mode = batch_mode
             self.client.open_new_chat(self._on_ready)
@@ -311,12 +353,11 @@ class MuseRunner(QObject):
             self._finish_if_idle()
             return
         if not ok:
-            self._log("ERROR", f"Không dùng được Muse: {message}")
-            self.alert.emit("ERROR", message)
-            self.stop()
+            self._give_up(f"Không dùng được {self.spec.name}: {message}")
             return
         size = self.batch_size if self._chat_batch_mode else 1
-        jobs, self._queue = self._queue[:size], self._queue[size:]
+        jobs = self._queue[:size]
+        del self._queue[:size]
         self._submit(jobs)
 
     def _submit(self, jobs: list[VideoJob]) -> None:
@@ -325,8 +366,8 @@ class MuseRunner(QObject):
         first_in_chat = self._chat_sent == 0
         if self._chat_batch_mode:
             items = [(job.asset_id, job.prompt) for job in jobs]
-            message = build_batch_message(items, first_in_chat=first_in_chat)
-            self._key = batch_match_key(items)
+            message = self.spec.build_batch(items, first_in_chat)
+            self._key = self.spec.batch_key(items)
         else:
             message = build_muse_message(jobs[0].prompt, first_in_chat=first_in_chat)
             self._key = prompt_match_key(jobs[0].prompt)
@@ -348,12 +389,13 @@ class MuseRunner(QObject):
             job.error = ""
             job.started_at = now
             job.finished_at = 0.0
-            job.expected_seconds = MUSE_EXPECTED_SECONDS
-            job.label = MUSE_JOB_LABEL
+            job.expected_seconds = self.spec.expected_seconds
+            job.label = self.spec.job_label
             job.media = {}
             self.job_changed.emit(job)
         ids = ", ".join(job.asset_id for job in jobs)
-        self._log("INFO", f"Gửi {ids} lên Muse." if len(jobs) == 1 else f"Gửi batch {len(jobs)} prompt lên Muse: {ids}.")
+        name = self.spec.name
+        self._log("INFO", f"Gửi {ids} lên {name}." if len(jobs) == 1 else f"Gửi batch {len(jobs)} prompt lên {name}: {ids}.")
         rows = ",".join(str(job.row_number) for job in jobs)
         self._diag(f"send {ids} rows={rows} key={self._key!r} message={compact(message)}")
         batch = self._batch
@@ -368,16 +410,13 @@ class MuseRunner(QObject):
             self._chat_sent += len(batch)
             self._sent = True
             self._sent_at = time.time()
-            self._diag(f"Muse đã nhận tin {', '.join(job.asset_id for job in batch)}")
+            self._diag(f"{self.spec.name} đã nhận tin {', '.join(job.asset_id for job in batch)}")
             return
         self._send_failures += 1
         for job in list(batch):
             self._fail(job, f"Không gửi được tin: {error}")
         if self._send_failures >= MAX_SEND_FAILURES and not self.stopping:
-            message = f"Gửi tin lỗi {self._send_failures} lần liên tiếp, dừng hàng đợi. Kiểm tra tab Đăng nhập Muse."
-            self._log("ERROR", message)
-            self.alert.emit("ERROR", message)
-            self.stop()
+            self._give_up(f"Gửi tin {self.spec.name} lỗi {self._send_failures} lần liên tiếp. Kiểm tra tab Đăng nhập {self.spec.name}.")
             return
         self._schedule_next()
 
@@ -390,9 +429,9 @@ class MuseRunner(QObject):
                 self._diag(f"không làm mới được khóa CSV: {exc!r}")
         if not self._batch or self._polling or not self._sent or self._downloading or self._downloads:
             return
-        timeout = batch_timeout_seconds(self._batch_count)
+        timeout = self.spec.timeout(self._batch_count)
         if time.time() - self._batch_started > timeout:
-            reply = f" Muse trả lời: \"{self._last_reply[:200]}\"" if self._last_reply else ""
+            reply = f" {self.spec.name} trả lời: \"{self._last_reply[:200]}\"" if self._last_reply else ""
             for job in list(self._batch):
                 self._fail(job, f"Quá {timeout // 60} phút chưa có video.{reply}")
             self._schedule_next()
@@ -416,7 +455,7 @@ class MuseRunner(QObject):
             self._last_reply = reply
             self._diag(f"poll {self._batch_ids()}: {compact(data)}")
             if texts:
-                self._log("INFO", f"Muse ({self._batch_ids()}): {texts[-1][:160]}")
+                self._log("INFO", f"{self.spec.name} ({self._batch_ids()}): {texts[-1][:160]}")
         busy = bool(data.get("busy"))
         seq = [item for item in data.get("seq") or [] if isinstance(item, dict)]
         videos = [item for item in seq if "video" in item]
@@ -445,7 +484,7 @@ class MuseRunner(QObject):
         if not self._batch_mode:
             self._resolve_single(batch[0], videos, settled)
             return
-        match = match_batch_reply(seq, [job.asset_id for job in batch])
+        match = self.spec.match(seq, [job.asset_id for job in batch])
         all_ready = all(match[job.asset_id]["video"] is not None and match[job.asset_id]["has_src"] for job in batch)
         if (all_ready and not busy) or settled:
             self._resolve_batch(batch, match)
@@ -455,19 +494,18 @@ class MuseRunner(QObject):
         ids = self._batch_ids()
         self._stuck_retries += 1
         if self._stuck_retries > MAX_STUCK_RETRIES:
+            name = self.spec.name
             message = (
-                f"Muse không nhận tin sau {MAX_STUCK_RETRIES + 1} lần gửi ({ids}). "
-                "Kiểm tra kết nối/đăng nhập ở tab Đăng nhập Muse rồi bấm Bắt đầu tạo lại."
+                f"{name} không nhận tin sau {MAX_STUCK_RETRIES + 1} lần gửi ({ids}). "
+                f"Kiểm tra kết nối/đăng nhập ở tab Đăng nhập {name} rồi bấm Bắt đầu tạo lại."
             )
             for job in list(batch):
                 self._fail(job, message)
-            self._log("ERROR", message)
-            self.alert.emit("ERROR", message)
-            self.stop()
+            self._give_up(message)
             return
         self._log(
             "WARN",
-            f"Muse chưa phản hồi batch {ids} sau {SEND_STUCK_SECONDS}s (tin có thể kẹt \"Vẫn đang gửi\"). "
+            f"{self.spec.name} chưa phản hồi batch {ids} sau {SEND_STUCK_SECONDS}s (tin có thể kẹt \"Vẫn đang gửi\"). "
             f"Mở đoạn chat mới và gửi lại (lần {self._stuck_retries}/{MAX_STUCK_RETRIES}).",
         )
         self._diag(f"tin kẹt: {state}")
@@ -490,7 +528,7 @@ class MuseRunner(QObject):
             return False
         self._quota_retries += 1
         ids = self._batch_ids()
-        self._log("WARN", f"Muse báo hết hạn mức khi tạo {ids}: \"{self._last_reply[:160]}\". Kiểm tra hạn mức rồi gửi lại.")
+        self._log("WARN", f"{self.spec.name} báo hết hạn mức khi tạo {ids}: \"{self._last_reply[:160]}\". Kiểm tra hạn mức rồi gửi lại.")
         for job in batch:
             job.status = JOB_PENDING
             job.started_at = 0.0
@@ -509,35 +547,65 @@ class MuseRunner(QObject):
         ready = [v for v in videos if v.get("has_src")]
         if ready:
             if len(videos) > 1:
-                self._log("WARN", f"{job.asset_id}: Muse trả {len(videos)} video, lấy video đầu tiên.")
+                self._log("WARN", f"{job.asset_id}: {self.spec.name} trả {len(videos)} video, lấy video đầu tiên.")
             self._queue_download(job, int(ready[0]["video"]), str(ready[0].get("label") or ""))
             self._download_next()
             return
         if settled and self._last_reply:
             if self._requeue_for_quota([job]):
                 return
-            self._fail(job, f"Muse trả lời nhưng không có video: \"{self._last_reply[:300]}\"")
+            self._fail(job, f"{self.spec.name} trả lời nhưng không có video: \"{self._last_reply[:300]}\"")
             self._schedule_next()
 
     def _resolve_batch(self, batch: list[VideoJob], match: dict[str, dict[str, Any]]) -> None:
         seconds = int(time.time() - self._batch_started)
-        self._log("INFO", f"Muse trả lời batch {self._batch_ids()} sau {seconds}s.")
+        name = self.spec.name
+        self._log("INFO", f"{name} trả lời batch {self._batch_ids()} sau {seconds}s.")
         self._diag(f"ghép video batch: {compact(match)}")
         if not any(match[job.asset_id]["video"] is not None for job in batch) and self._requeue_for_quota(batch):
             return
+        quota_jobs: list[VideoJob] = []
         for job in list(batch):
             slot = match[job.asset_id]
             if slot["video"] is not None and slot["has_src"]:
                 self._queue_download(job, int(slot["video"]), "")
                 continue
+            if slot["note"] and not slot["conflict"] and self.spec.is_quota(slot["note"]):
+                quota_jobs.append(job)
+                continue
             if slot["conflict"]:
                 reason = f"Không chắc video nào thuộc {job.asset_id}: {slot['conflict']}"
             elif slot["note"]:
-                reason = f"Muse báo: {slot['note'][:300]}"
+                reason = f"{name} báo: {slot['note'][:300]}"
             else:
-                reason = f"Muse không trả video cho {job.asset_id}. Muse trả lời: \"{self._last_reply[:200]}\""
+                reason = f"{name} không trả video cho {job.asset_id}. {name} trả lời: \"{self._last_reply[:200]}\""
             self._fail(job, reason)
+        if quota_jobs:
+            self._requeue_quota_jobs(quota_jobs)
         self._download_next()
+
+    def _requeue_quota_jobs(self, jobs: list[VideoJob]) -> None:
+        """Trang ghi "hết quota" cho các mã này: đưa về đầu hàng đợi, báo bộ quản lý tài khoản để đổi tài khoản."""
+        ids = ", ".join(job.asset_id for job in jobs)
+        self._quota_retries += 1
+        if self._quota_retries > MAX_QUOTA_RETRIES:
+            for job in jobs:
+                self._fail(job, f"{self.spec.name} báo hết quota nhiều lần liên tiếp mà không đổi được tài khoản.")
+            return
+        self._log("WARN", f"{self.spec.name} hết quota khi tạo {ids}: đưa về hàng đợi để tạo lại.")
+        for job in jobs:
+            job.status = JOB_PENDING
+            job.started_at = 0.0
+            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
+            if job in self._batch:
+                self._batch.remove(job)
+        if not self.stopping:
+            self._queue[:0] = jobs
+        for job in jobs:
+            self.job_changed.emit(job)
+        self._chat_sent = -1
+        if self.on_quota is not None:
+            self.on_quota()
 
     # ---------- tải video ----------
 
@@ -546,7 +614,7 @@ class MuseRunner(QObject):
         job.media = {"label": label} if label else {}
         self._downloads.append((job, index))
         seconds = int(time.time() - job.started_at)
-        self._log("INFO", f"Muse tạo xong {job.asset_id} sau {seconds}s, đang tải về.")
+        self._log("INFO", f"{self.spec.name} tạo xong {job.asset_id} sau {seconds}s, đang tải về.")
         self.job_changed.emit(job)
 
     def _download_next(self) -> None:
@@ -576,7 +644,7 @@ class MuseRunner(QObject):
             return
         mp4 = inspect_mp4(payload)
         if not mp4.get("ok"):
-            self._fail(job, "File video Muse trả về không hợp lệ")
+            self._fail(job, f"File video {self.spec.name} trả về không hợp lệ")
             return
         expected = expected_frame_size("16:9", "720p")
         if (mp4.get("width"), mp4.get("height")) != expected:
@@ -599,7 +667,7 @@ class MuseRunner(QObject):
         )
         try:
             update_beat_asset_usage(
-                self.csv_path, row_number=job.row_number, asset_id=job.asset_id, provider=MUSE_PROVIDER, path=job.path,
+                self.csv_path, row_number=job.row_number, asset_id=job.asset_id, provider=self.spec.provider, path=job.path,
             )
         except (OSError, ValueError) as exc:
             self._log("WARN", f"Đã lưu {out_path.name} nhưng không ghi được CSV: {exc}")
@@ -612,7 +680,7 @@ class MuseRunner(QObject):
         self.video_saved.emit()
         self._log(
             "SUCCESS",
-            f"Xong {job.asset_id} · {mp4.get('width')}×{mp4.get('height')} · {mp4.get('duration')}s · "
+            f"Xong {job.asset_id} ({self.spec.name}) · {mp4.get('width')}×{mp4.get('height')} · {mp4.get('duration')}s · "
             f"{round(len(payload) / 1_048_576, 1)} MB",
         )
 
@@ -625,7 +693,7 @@ class MuseRunner(QObject):
         if self.stopping or not self._queue:
             self._finish_if_idle()
             return
-        self._next_timer.start(REST_BETWEEN_JOBS_MS)
+        self._next_timer.start(self.spec.rest_ms)
 
     def _fail(self, job: VideoJob, message: str) -> None:
         job.status = JOB_ERROR
@@ -646,7 +714,7 @@ class MuseRunner(QObject):
         self._poll_timer.stop()
         self._next_timer.stop()
         self._release_lock()
-        self._log("INFO", "Đã dừng tạo video Muse.")
+        self._log("INFO", f"Đã dừng tạo video {self.spec.name}.")
         self.running_changed.emit(False)
 
     def _release_lock(self) -> None:

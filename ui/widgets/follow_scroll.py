@@ -42,6 +42,8 @@ def follow_scroll_widget(scroll: QScrollArea, widget: QWidget, spacing: int = 12
         return  # Hàng kế tiếp vẫn hiện trọn trong khung nhìn.
     target = max(0, top - spacing // 2)
     if extend and target > bar.maximum():
-        content.setMinimumHeight(target + scroll.viewport().height())
+        # Chiều cao tối thiểu đặt tay được ưu tiên hơn chiều cao layout cần: không bao giờ đặt thấp hơn,
+        # nếu không các card (cao cố định) sẽ bị dồn đè lên nhau.
+        content.setMinimumHeight(max(target + scroll.viewport().height(), content.minimumSizeHint().height()))
         QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
     bar.setValue(target)

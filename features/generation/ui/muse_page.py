@@ -1,4 +1,8 @@
-"""Trang "Tạo video Muse": danh sách bên trái, card kết quả bên phải; Muse không có cấu hình model/thời lượng."""
+"""Trang "Tạo video Muse/Meta": danh sách bên trái, card kết quả bên phải; không có cấu hình model/thời lượng.
+
+Chọn bên tạo video: Muse, Meta AI hoặc cả hai song song (ChatVideoDispatcher). Hai bên dùng chung CSV,
+bảng và card; mỗi bên có trạng thái kết nối + tài khoản riêng.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,7 @@ from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -26,11 +31,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from features.generation.application.muse_runner import MuseRunner
+from features.generation.application.chat_video_dispatcher import MODE_BOTH, MODE_LABELS, MODE_META, MODE_MUSE, MODES, ChatVideoDispatcher
 from features.generation.domain.models import JOB_DONE, JOB_DOWNLOADING, JOB_ERROR, JOB_GENERATING, JOB_PENDING, VideoJob
 from features.generation.domain.muse import MUSE_BATCH_MAX, MUSE_BATCH_MIN, MUSE_BATCH_RECOMMENDED_MAX
 from features.generation.project.csv_loader import VideoCsvError, load_veo3_jobs, output_dir_for_csv
-from features.generation.project.job_store import load_muse_batch_size, save_muse_batch_size
+from features.generation.project.job_store import load_chat_video_mode, load_muse_batch_size, save_chat_video_mode, save_muse_batch_size
 from features.generation.ui.video_card import FrameGrabber, VideoCard
 from features.generation.ui.video_page import BAR_COLOR, BUTTON_STYLE, FIELD_STYLE, LABEL_STYLE, PANEL_BG, STATUS_TEXT, AlertBanner, _icon
 from providers.muse.muse_client import MUSE_ERROR, MUSE_LOADING, MUSE_NOT_LOGGED_IN, MUSE_READY
@@ -39,17 +44,19 @@ from ui.widgets.follow_scroll import follow_scroll_widget, follow_table_row
 
 
 class MuseVideoPage(QWidget):
-    """Trang tạo video Muse. Chỉ render state và gửi lệnh cho MuseRunner."""
+    """Trang tạo video Muse/Meta AI. Chỉ render state và gửi lệnh cho ChatVideoDispatcher."""
 
     log_message = Signal(str, str)
     logs_toggle_requested = Signal()
-    # Người dùng cần đăng nhập Muse trong browser của app.
+    # Người dùng cần đăng nhập Muse / Meta AI trong browser của app.
     open_login_requested = Signal()
+    open_meta_login_requested = Signal()
 
-    def __init__(self, runner: MuseRunner, client, parent: QWidget | None = None) -> None:
+    def __init__(self, runner: ChatVideoDispatcher, client, meta_client, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.runner = runner
         self.client = client
+        self.meta_client = meta_client
         self.jobs: list[VideoJob] = []
         self.csv_path: Path | None = None
         self.cards: dict[str, VideoCard] = {}
@@ -59,12 +66,14 @@ class MuseVideoPage(QWidget):
         self.grabber = FrameGrabber(self)
         self._build()
         self._set_client_status(client.state, client.message)
+        self._set_meta_status(meta_client.state, meta_client.message)
 
         runner.job_changed.connect(self._on_job_changed)
         runner.log_message.connect(self.log_message)
         runner.running_changed.connect(self._on_running_changed)
         runner.alert.connect(lambda level, text: self.alert.show_message("alert", level, text))
         client.state_changed.connect(self._set_client_status)
+        meta_client.state_changed.connect(self._set_meta_status)
 
         self._tick = QTimer(self)
         self._tick.setInterval(1000)
@@ -75,6 +84,9 @@ class MuseVideoPage(QWidget):
     def set_account_text(self, text: str) -> None:
         """Tài khoản Muse đang dùng (hiện cạnh trạng thái kết nối)."""
         self.account_label.setText(f"· {text}" if text else "")
+
+    def set_meta_account_text(self, text: str) -> None:
+        self.meta_account_label.setText(f"· {text}" if text else "")
 
     # ================= dựng giao diện =================
 
@@ -114,7 +126,7 @@ class MuseVideoPage(QWidget):
         layout.addLayout(file_row)
 
         head = QHBoxLayout()
-        title = QLabel("Danh sách Muse")
+        title = QLabel("Danh sách video")
         title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:15px; font-weight:700;")
         head.addWidget(title)
         head.addStretch(1)
@@ -138,13 +150,19 @@ class MuseVideoPage(QWidget):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.setColumnWidth(0, 44)
         self.table.setColumnWidth(1, 108)
-        self.table.setColumnWidth(3, 96)
+        self.table.setColumnWidth(3, 116)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.setStyleSheet(
             "QTableWidget { background:#0f1726; border:1px solid #27364d; border-radius:10px; color:#d6deee; }"
             "QTableWidget::item { border-bottom:1px solid #172338; padding-left:6px; }"
             "QHeaderView::section { background:#111a2a; color:#6f7c91; border:0; border-bottom:1px solid #27364d;"
             " padding:7px 6px; font-size:11px; font-weight:700; }"
+            # Bảng có stylesheet thì thanh cuộn rơi về nền sọc caro mặc định của Windows: tô lại rãnh và tay kéo.
+            "QScrollBar:vertical { background:#0f1726; width:10px; margin:0; border:0; }"
+            "QScrollBar::handle:vertical { background:#34445e; min-height:28px; border-radius:4px; margin:1px; }"
+            "QScrollBar::handle:vertical:hover { background:#46597a; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; border:0; background:none; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:none; }"
         )
         layout.addWidget(self.table, 1)
 
@@ -167,26 +185,39 @@ class MuseVideoPage(QWidget):
         self.alert = AlertBanner()
         layout.addWidget(self.alert)
 
-        status_row = QHBoxLayout()
-        status_row.setSpacing(6)
-        status_row.addStretch(1)
-        self.status_dot = QLabel("●")
-        status_row.addWidget(self.status_dot)
-        self.status_label = QLabel("")
-        self.status_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
-        status_row.addWidget(self.status_label)
-        self.account_label = QLabel("")
-        self.account_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
-        status_row.addWidget(self.account_label)
-        status_row.addStretch(1)
-        layout.addLayout(status_row)
+        self.status_dot, self.status_label, self.account_label, self.muse_status_row = self._status_row(layout)
+        self.meta_status_dot, self.meta_status_label, self.meta_account_label, self.meta_status_row = self._status_row(layout)
+
+        # Bên tạo video: song song thì mỗi bên tự lấy batch kế, một bên hết hạn mức thì bên kia làm nốt.
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        mode_label = QLabel("Tạo bằng")
+        mode_label.setStyleSheet(LABEL_STYLE + " font-size:12px;")
+        mode_row.addWidget(mode_label)
+        mode_row.addStretch(1)
+        self.mode_combo = QComboBox()
+        for mode in MODES:
+            self.mode_combo.addItem(MODE_LABELS[mode], mode)
+        self.mode_combo.setToolTip(
+            "Song song: Muse và Meta AI cùng tạo, mỗi bên gửi một tin riêng. Muse hết hạn mức tuần thì Meta AI làm nốt "
+            "(và ngược lại).\nMeta AI: chưa test chạy thực tế trong app."
+        )
+        self.mode_combo.setStyleSheet("QComboBox { " + FIELD_STYLE + " }")
+        self.mode_combo.setMinimumWidth(200)
+        mode = load_chat_video_mode(MODE_MUSE)
+        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(mode)))
+        self.runner.set_mode(mode)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        mode_row.addWidget(self.mode_combo)
+        layout.addLayout(mode_row)
+        self._sync_status_rows()
 
         # Số prompt gửi trong một tin Muse; 1 = mỗi tin 1 video như trước.
         batch_row = QHBoxLayout()
         batch_row.setSpacing(8)
         batch_label = QLabel("Số prompt mỗi tin")
         batch_label.setStyleSheet(LABEL_STYLE + " font-size:12px;")
-        batch_label.setToolTip("Gửi nhiều prompt trong một tin, Muse trả cả batch một lần. Chọn 1 để gửi mỗi tin 1 video.")
+        batch_label.setToolTip("Gửi nhiều prompt trong một tin, trang trả cả batch một lần. Chạy song song thì mỗi bên gửi chừng này prompt/tin.")
         batch_row.addWidget(batch_label)
         batch_row.addStretch(1)
         self.batch_spin = QSpinBox()
@@ -200,8 +231,8 @@ class MuseVideoPage(QWidget):
         batch_row.addWidget(self.batch_spin)
         layout.addLayout(batch_row)
         self.batch_hint = QLabel(
-            f"Muse khuyên tối đa {MUSE_BATCH_RECOMMENDED_MAX} prompt/tin: batch lớn chờ lâu hơn, "
-            "Muse gặp sự cố thì lỗi cả batch."
+            f"Muse/Meta khuyên tối đa {MUSE_BATCH_RECOMMENDED_MAX} prompt/tin: batch lớn chờ lâu hơn, "
+            "gặp sự cố thì lỗi cả batch."
         )
         self.batch_hint.setWordWrap(True)
         self.batch_hint.setStyleSheet("background:transparent; color:#facc15; font-size:11px;")
@@ -315,7 +346,7 @@ class MuseVideoPage(QWidget):
         self._followed_key = None
         self.runner.set_project(self.csv_path)
         done = sum(1 for job in jobs if job.status == JOB_DONE)
-        self.runner.record("INFO", f"CSV Muse: {len(jobs)} dòng veo3, {done} đã xong, {len(self._pending_jobs())} chưa tạo.")
+        self.runner.record("INFO", f"CSV tạo video: {len(jobs)} dòng veo3, {done} đã xong, {len(self._pending_jobs())} chưa tạo.")
         self._populate_table()
         self._rebuild_cards()
         self.alert.dismiss()
@@ -415,7 +446,8 @@ class MuseVideoPage(QWidget):
         for job in self.jobs:
             if job.status in {JOB_GENERATING, JOB_DOWNLOADING}:
                 state = "tải về" if job.status == JOB_DOWNLOADING else f"{job.progress(now)}%"
-                parts.append(f"đang tạo {job.asset_id} ({state})")
+                provider = self.runner.provider_of(job)
+                parts.append(f"{provider + ' ' if provider else ''}đang tạo {job.asset_id} ({state})")
         queued = self.runner.queued_count()
         if queued:
             parts.append(f"{queued} chờ gửi")
@@ -466,6 +498,11 @@ class MuseVideoPage(QWidget):
             card.set_width(width)
             self.grid.addWidget(card, position // columns, position % columns)
             card.show()
+        # Chiều cao tối thiểu do cuộn theo dõi nới ra (follow_scroll_widget) lấn quyền chiều cao layout tự tính:
+        # thêm card mà không nâng theo thì các hàng bị dồn lại, card đè lên nhau.
+        needed = self.grid_host.minimumSizeHint().height()
+        if self.grid_host.minimumHeight() < needed:
+            self.grid_host.setMinimumHeight(needed)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -531,16 +568,39 @@ class MuseVideoPage(QWidget):
             self._refresh_row(job)
         if not running:
             done = sum(1 for job in self.jobs if job.status == JOB_DONE)
-            self.runner.record("INFO", f"Muse: {done}/{len(self.jobs)} video đã có.")
+            self.runner.record("INFO", f"Tạo video: {done}/{len(self.jobs)} video đã có.")
 
-    def _set_client_status(self, state: str, message: str) -> None:
-        color = {
+    @staticmethod
+    def _status_row(layout: QVBoxLayout) -> tuple[QLabel, QLabel, QLabel, QWidget]:
+        row = QWidget()
+        row.setStyleSheet("background:transparent;")
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(6)
+        row_layout.addStretch(1)
+        dot = QLabel("●")
+        row_layout.addWidget(dot)
+        label = QLabel("")
+        label.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
+        row_layout.addWidget(label)
+        account = QLabel("")
+        account.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
+        row_layout.addWidget(account)
+        row_layout.addStretch(1)
+        layout.addWidget(row)
+        return dot, label, account, row
+
+    @staticmethod
+    def _state_color(state: str) -> str:
+        return {
             MUSE_READY: "#4ade80",
             MUSE_LOADING: "#facc15",
             MUSE_ERROR: "#f87171",
             MUSE_NOT_LOGGED_IN: "#f87171",
         }.get(state, "#6f7c91")
-        self.status_dot.setStyleSheet(f"background:transparent; color:{color}; font-size:10px;")
+
+    def _set_client_status(self, state: str, message: str) -> None:
+        self.status_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
         self.status_label.setText(message or "Muse chưa kết nối")
         if state == MUSE_NOT_LOGGED_IN:
             self.alert.show_message(
@@ -549,6 +609,28 @@ class MuseVideoPage(QWidget):
             )
         elif state == MUSE_READY:
             self.alert.hide_kind("login")
+
+    def _set_meta_status(self, state: str, message: str) -> None:
+        self.meta_status_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
+        self.meta_status_label.setText(message or "Meta AI chưa kết nối")
+        if state == MUSE_NOT_LOGGED_IN:
+            self.alert.show_message(
+                "meta_login", "ERROR", "Chưa đăng nhập Meta AI trong app. Thêm tài khoản/đăng nhập rồi bấm Bắt đầu tạo lại.",
+                [("Đăng nhập Meta AI", self.open_meta_login_requested.emit)],
+            )
+        elif state == MUSE_READY:
+            self.alert.hide_kind("meta_login")
+
+    def _sync_status_rows(self) -> None:
+        mode = self.runner.mode
+        self.muse_status_row.setVisible(mode in (MODE_BOTH, MODE_MUSE))
+        self.meta_status_row.setVisible(mode in (MODE_BOTH, MODE_META))
+
+    def _on_mode_changed(self) -> None:
+        mode = self.mode_combo.currentData()
+        self.runner.set_mode(mode)
+        save_chat_video_mode(mode)
+        self._sync_status_rows()
 
     # ================= lệnh =================
 
@@ -560,7 +642,7 @@ class MuseVideoPage(QWidget):
         if not jobs:
             return
         answer = QMessageBox.question(
-            self, "Bắt đầu tạo video Muse",
+            self, "Bắt đầu tạo video",
             self._start_question(len(jobs)),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
@@ -576,11 +658,15 @@ class MuseVideoPage(QWidget):
     def _sync_batch_hint(self) -> None:
         self.batch_hint.setVisible(self.runner.batch_size > MUSE_BATCH_RECOMMENDED_MAX)
 
+    def _provider_text(self) -> str:
+        return {MODE_MUSE: "Muse", MODE_META: "Meta AI"}.get(self.runner.mode, "Muse và Meta AI (song song)")
+
     def _start_question(self, count: int) -> str:
         size = self.runner.batch_size
+        where = self._provider_text()
         if size <= 1:
-            return f"Gửi lần lượt {count} prompt lên Muse (mỗi tin 1 video 16:9). Tiếp tục?"
-        return f"Gửi {count} prompt lên Muse, mỗi tin tối đa {size} prompt (mỗi prompt 1 video 16:9). Tiếp tục?"
+            return f"Gửi lần lượt {count} prompt lên {where} (mỗi tin 1 video 16:9). Tiếp tục?"
+        return f"Gửi {count} prompt lên {where}, mỗi tin tối đa {size} prompt (mỗi prompt 1 video 16:9). Tiếp tục?"
 
     def _retry_job(self, job: VideoJob) -> None:
         if job.is_active or self.runner.is_queued(job):
@@ -592,7 +678,7 @@ class MuseVideoPage(QWidget):
         if not cards:
             return
         answer = QMessageBox.question(
-            self, "Tạo lại video đã chọn", f"Gửi lại {len(cards)} prompt lên Muse? File cũ sẽ bị ghi đè khi có video mới.",
+            self, "Tạo lại video đã chọn", f"Gửi lại {len(cards)} prompt lên {self._provider_text()}? File cũ sẽ bị ghi đè khi có video mới.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -628,4 +714,5 @@ class MuseVideoPage(QWidget):
         self.stop_btn.setEnabled(running and not self.runner.stopping)
         self.stop_btn.setText("Đang dừng..." if self.runner.stopping else "Dừng")
         self.csv_btn.setEnabled(not running)
+        self.mode_combo.setEnabled(not running)
         self.open_dir_btn.setEnabled(self.csv_path is not None)

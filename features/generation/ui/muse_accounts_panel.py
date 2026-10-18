@@ -26,7 +26,14 @@ from PySide6.QtWidgets import (
 
 from features.generation.application.muse_accounts import SESSION_COOKIE, MuseAccountManager, format_day
 from features.generation.ui.video_page import BUTTON_STYLE
-from providers.muse.account_store import STATUS_ALL_OUT, STATUS_INVALID, STATUS_WEEKLY_OUT, MuseAccount
+from providers.muse.account_store import (
+    STATUS_ALL_OUT,
+    STATUS_INVALID,
+    STATUS_READY,
+    STATUS_WEEKLY_OUT,
+    MuseAccount,
+    tokens_left_label,
+)
 from ui.widgets.cookie_dialog import ask_account_cookies
 
 COL_ORDER, COL_NAME, COL_STATUS, COL_TODAY, COL_COOKIE, COL_MENU = range(6)
@@ -48,7 +55,18 @@ class _AccountTree(QTreeWidget):
 
 
 class MuseAccountsPanel(QWidget):
-    """Chỉ hiển thị và gửi lệnh cho MuseAccountManager; `is_generating` chặn đổi tài khoản khi đang tạo video."""
+    """Chỉ hiển thị và gửi lệnh cho MuseAccountManager; `is_generating` chặn đổi tài khoản khi đang tạo video.
+
+    Lớp con (tài khoản Meta AI) đổi các thuộc tính lớp và `_status`/`_tooltip`/`_summary`.
+    """
+
+    PROVIDER = "Muse"
+    COOKIE_DOMAIN = ".muse.ai"
+    SESSION_COOKIE: str | tuple[str, ...] = SESSION_COOKIE
+    REQUIRE_SESSION = True
+    AUTO_LABEL = "Tự chuyển khi hết hạn mức"
+    AUTO_TIP = "Trước mỗi tin, đọc hạn mức tuần; hết thì chuyển sang tài khoản kế tiếp còn hạn mức tuần."
+    CHECK_LABEL = "Kiểm tra hạn mức"
 
     def __init__(self, manager: MuseAccountManager, is_generating: Callable[[], bool], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -65,17 +83,17 @@ class MuseAccountsPanel(QWidget):
 
         head = QHBoxLayout()
         head.setSpacing(8)
-        title = QLabel("Tài khoản Muse")
+        title = QLabel(f"Tài khoản {self.PROVIDER}")
         title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:15px; font-weight:700;")
         head.addWidget(title)
         self.summary_label = QLabel("")
         self.summary_label.setStyleSheet("background:transparent; color:#6f7c91;")
         head.addWidget(self.summary_label)
         head.addStretch(1)
-        self.auto_box = QCheckBox("Tự chuyển khi hết hạn mức")
+        self.auto_box = QCheckBox(self.AUTO_LABEL)
         self.auto_box.setChecked(self.manager.store.auto_rotate)
         self.auto_box.setStyleSheet("QCheckBox { background:transparent; color:#aab5c5; }")
-        self.auto_box.setToolTip("Trước mỗi tin, đọc hạn mức tuần; hết thì chuyển sang tài khoản kế tiếp còn hạn mức tuần.")
+        self.auto_box.setToolTip(self.AUTO_TIP)
         self.auto_box.toggled.connect(self.manager.set_auto_rotate)
         head.addWidget(self.auto_box)
         self.check_btn = QPushButton("Kiểm tra tất cả")
@@ -151,23 +169,39 @@ class MuseAccountsPanel(QWidget):
         rows = max(1, len(store.accounts))
         row_height = self.tree.sizeHintForRow(0) if store.accounts else 30
         self.tree.setFixedHeight(min(320, self.tree.header().sizeHint().height() + row_height * rows + 6))
-        total = len(store.accounts)
-        self.summary_label.setText(f"{self.manager.available_count()}/{total} còn hạn mức tuần" if total else "chưa có tài khoản")
+        self.summary_label.setText(self._summary(len(store.accounts)))
         self.check_btn.setEnabled(not self.manager.busy)
 
+    def _summary(self, total: int) -> str:
+        return f"{self.manager.available_count()}/{total} còn hạn mức tuần" if total else "chưa có tài khoản"
+
     def _status(self, account: MuseAccount, active: bool, now: float) -> tuple[str, str]:
+        """Một dòng gọn theo khuôn `trạng thái · tuần · token`, vd. "Dùng token · mở 21/10 · 18B token".
+
+        Tuần: % đã dùng khi còn hạn mức, "mở dd/mm" khi đã hết; 100% mà đã qua ngày đặt lại thì là số cũ
+        ("đã đặt lại", chờ đọc lại). Token: số còn lại theo lần đọc hạn mức gần nhất.
+        """
         status = account.status(now)
-        week = f"tuần {account.free_percent}%" if account.free_percent is not None else "chưa kiểm tra"
         if status == STATUS_INVALID:
-            return "Cookie hết hiệu lực", _STATUS_COLOR[status]
-        if status == STATUS_WEEKLY_OUT:
-            text = f"Hết hạn mức tuần · mở lại {format_day(account.free_reset_at)}"
-            if active:
-                text = f"Đang dùng tokens · {text}"
-            return text, _ACTIVE_COLOR if active else _STATUS_COLOR[status]
-        if status == STATUS_ALL_OUT:
-            return f"Hết cả tokens · mở lại {format_day(account.free_reset_at)}", _STATUS_COLOR[status]
-        return (f"Đang dùng · {week}", _ACTIVE_COLOR) if active else (f"Sẵn sàng · {week}", _READY_COLOR)
+            return "Lỗi cookie · cần cập nhật", _STATUS_COLOR[status]
+        if status == STATUS_READY:
+            label, color = ("Đang dùng", _ACTIVE_COLOR) if active else ("Sẵn sàng", _READY_COLOR)
+            if account.free_percent is None:
+                week = "chưa kiểm tra"
+            elif account.free_percent >= 100:
+                week = "đã đặt lại"
+            else:
+                week = f"tuần {account.free_percent}%"
+        else:
+            if status == STATUS_ALL_OUT:
+                label, color = "Hết token", _STATUS_COLOR[status]
+            elif active:
+                label, color = "Dùng token", _ACTIVE_COLOR
+            else:
+                label, color = "Hết tuần", _STATUS_COLOR[status]
+            week = f"mở {format_day(account.free_reset_at)}"
+        tokens = tokens_left_label(account)
+        return " · ".join(part for part in (label, week, tokens) if part), color
 
     def _tooltip(self, account: MuseAccount) -> str:
         checked = time.strftime("%H:%M %d/%m", time.localtime(account.usage_checked_at)) if account.usage_checked_at else "chưa"
@@ -189,7 +223,7 @@ class MuseAccountsPanel(QWidget):
     def _build_menu(self, account_id: str) -> QMenu:
         menu = QMenu(self)
         menu.addAction("Dùng tài khoản này", lambda: self._use(account_id))
-        menu.addAction("Kiểm tra hạn mức", lambda: self._check_one(account_id))
+        menu.addAction(self.CHECK_LABEL, lambda: self._check_one(account_id))
         menu.addAction("Cập nhật cookie", lambda: self._update_cookie(account_id))
         menu.addAction("Đổi tên", lambda: self._rename(account_id))
         menu.addAction("Đặt lại trạng thái", lambda: self.manager.reset_status(account_id))
@@ -205,17 +239,17 @@ class MuseAccountsPanel(QWidget):
 
     def _blocked(self) -> bool:
         if self.is_generating():
-            QMessageBox.information(self, "Tài khoản Muse", "Đang tạo video Muse. Dừng hàng đợi trước khi đổi tài khoản.")
+            QMessageBox.information(self, f"Tài khoản {self.PROVIDER}", f"Đang tạo video {self.PROVIDER}. Dừng hàng đợi trước khi đổi tài khoản.")
             return True
         if self.manager.busy:
-            QMessageBox.information(self, "Tài khoản Muse", "Đang kiểm tra hạn mức các tài khoản, chờ xong rồi thử lại.")
+            QMessageBox.information(self, f"Tài khoản {self.PROVIDER}", "Đang kiểm tra các tài khoản, chờ xong rồi thử lại.")
             return True
         return False
 
     def _add(self) -> None:
         answer = ask_account_cookies(
-            self, "Thêm tài khoản Muse", domain=".muse.ai", session_cookie=SESSION_COOKIE,
-            name=f"Tài khoản {len(self.manager.store.accounts) + 1}",
+            self, f"Thêm tài khoản {self.PROVIDER}", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
+            name=f"Tài khoản {len(self.manager.store.accounts) + 1}", require_session=self.REQUIRE_SESSION,
         )
         if answer is None:
             return
@@ -228,7 +262,10 @@ class MuseAccountsPanel(QWidget):
         account = self.manager.store.get(account_id)
         if account is None:
             return
-        answer = ask_account_cookies(self, f"Cập nhật cookie \"{account.name}\"", domain=".muse.ai", session_cookie=SESSION_COOKIE)
+        answer = ask_account_cookies(
+            self, f"Cập nhật cookie \"{account.name}\"", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
+            require_session=self.REQUIRE_SESSION,
+        )
         if answer is None:
             return
         self.manager.update_cookies(account_id, answer[1])
@@ -239,7 +276,8 @@ class MuseAccountsPanel(QWidget):
         if account_id == self.manager.store.current_id or self._blocked():
             return
         self.manager.switch_to(account_id, "chọn tay")
-        self.manager.client.ensure_ready(lambda ok, message: None)
+        # Đọc lại hạn mức/token của tài khoản vừa chọn (Meta: kiểm tra đăng nhập).
+        self.manager.check_current(lambda account, error: self._report(account, error))
 
     def _check_one(self, account_id: str) -> None:
         if self._blocked():
@@ -255,7 +293,7 @@ class MuseAccountsPanel(QWidget):
 
     def _report(self, account: MuseAccount | None, error: str) -> None:
         if error and account is not None:
-            self.manager.log_message.emit("WARN", f"Không đọc được hạn mức \"{account.name}\": {error}")
+            self.manager.log_message.emit("WARN", f"Không kiểm tra được \"{account.name}\": {error}")
 
     def _rename(self, account_id: str) -> None:
         account = self.manager.store.get(account_id)
@@ -272,7 +310,7 @@ class MuseAccountsPanel(QWidget):
         if account_id == self.manager.store.current_id and self._blocked():
             return
         answer = QMessageBox.question(
-            self, "Xóa tài khoản Muse",
+            self, f"Xóa tài khoản {self.PROVIDER}",
             f"Xóa \"{account.name}\" khỏi tool? Cookie đăng nhập của tài khoản này trong tool sẽ bị xóa ở lần mở app sau.",
         )
         if answer == QMessageBox.StandardButton.Yes:

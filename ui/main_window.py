@@ -36,6 +36,7 @@ from app.paths import (
     browser_profile_dir,
     google_flow_profile_dir,
     globe_icon_path,
+    meta_profile_dir,
     muse_profile_dir,
     user_data_dir,
 )
@@ -84,13 +85,20 @@ from features.generation.application.google_flow_video_backend import GoogleFlow
 from features.generation.application.video_runner import VideoRunner
 from features.generation.testing.mock_backend import MockVideoBackend
 from features.generation.ui.video_page import VideoGenerationPage
+from features.generation.application.chat_video_dispatcher import ChatVideoDispatcher, shared_lock_owner
+from features.generation.application.chat_video_spec import META_SPEC
+from features.generation.application.meta_accounts import MetaAccountManager
 from features.generation.application.muse_accounts import MuseAccountManager
 from features.generation.application.muse_runner import MuseRunner
+from features.generation.ui.meta_accounts_panel import MetaAccountsPanel
 from features.generation.ui.muse_accounts_panel import MuseAccountsPanel
 from features.generation.ui.muse_page import MuseVideoPage
+from providers.meta_ai import dom_scripts as meta_dom_scripts
+from providers.meta_ai.account_store import MetaAccountStore
+from providers.meta_ai.meta_client import META_HOME_URL, MetaClient
 from providers.muse import dom_scripts as muse_dom_scripts
 from providers.muse.account_store import MuseAccountStore
-from providers.muse.muse_client import MUSE_HOME_URL, MuseClient
+from providers.muse.muse_client import MUSE_ERROR, MUSE_HOME_URL, MUSE_NOT_LOGGED_IN, MUSE_READY, MuseClient
 from providers.google_flow.video_workflow import GoogleFlowVideoWorkflow
 
 
@@ -193,6 +201,7 @@ class MainWindow(QMainWindow):
         self.login_state = LOGIN_NOT_CHECKED
         self.google_flow_login_state = LOGIN_NOT_CHECKED
         self.muse_login_state = LOGIN_NOT_CHECKED
+        self.meta_login_state = LOGIN_NOT_CHECKED
         self._pending_login_check_after_load = False
         self._pending_google_flow_login_check_after_load = False
         self._auto_download_waiting_candidate_id = ""
@@ -239,15 +248,45 @@ class MainWindow(QMainWindow):
         self.muse_browser.set_zoom_factor(1.0)  # Tab đăng nhập Muse hiển thị 100%, không theo zoom Envato.
         apply_chrome_identity(self.muse_browser.profile)
         self.muse_client = MuseClient(self.muse_browser.profile, self)
-        self.muse_runner = MuseRunner(self.muse_client, self)
+        # Muse và Meta AI dùng chung hàng đợi + khóa CSV để chạy song song trên cùng một CSV.
+        self.chat_video_queue: list = []
+        chat_lock_owner = shared_lock_owner()
+        self.muse_runner = MuseRunner(self.muse_client, self, queue=self.chat_video_queue, lock_owner=chat_lock_owner)
         self.muse_accounts = MuseAccountManager(self.muse_accounts_store, self.muse_browser, self.muse_client, self)
         self.muse_accounts.activate_current()
         self.muse_accounts.log_message.connect(self._append_log)
         self.muse_accounts.accounts_changed.connect(self._on_muse_accounts_changed)
         self.muse_runner.account_gate = self.muse_accounts.gate
         self.muse_runner.video_saved.connect(self.muse_accounts.count_video)
+        # Dừng tạo (xong hoặc bấm Dừng): đọc lại token để bảng tài khoản có số sau batch cuối.
+        self.muse_runner.running_changed.connect(
+            lambda running: None if running else QTimer.singleShot(
+                3000, lambda: None if self.muse_runner.running else self.muse_accounts.refresh_after_run()
+            )
+        )
         self.muse_browser.load_finished.connect(self._maybe_check_muse_login_after_load)
         self._pending_muse_login_check_after_load = False
+        # Meta AI: cùng cách làm với Muse (tab đăng nhập nhúng, trang ẩn điều khiển DOM, mỗi tài khoản một profile).
+        self.meta_accounts_store = MetaAccountStore(user_data_dir())
+        self.meta_browser_view = QWebEngineView()
+        self.meta_browser = BrowserController(self.meta_browser_view, meta_profile_dir(), profile_name="FootageFinderMetaProfile")
+        self.meta_browser.set_zoom_factor(1.0)
+        apply_chrome_identity(self.meta_browser.profile)
+        self.meta_client = MetaClient(self.meta_browser.profile, self)
+        self.meta_runner = MuseRunner(
+            self.meta_client, self, spec=META_SPEC, queue=self.chat_video_queue,
+            lock_owner=chat_lock_owner, logger=self.muse_runner.logger,
+        )
+        self.meta_accounts = MetaAccountManager(self.meta_accounts_store, self.meta_browser, self.meta_client, self)
+        self.meta_accounts.activate_current()
+        self.meta_accounts.log_message.connect(self._append_log)
+        self.meta_accounts.accounts_changed.connect(self._on_meta_accounts_changed)
+        self.meta_runner.account_gate = self.meta_accounts.gate
+        self.meta_runner.on_quota = self.meta_accounts.report_quota
+        self.meta_runner.video_saved.connect(self.meta_accounts.count_video)
+        self.meta_browser.load_finished.connect(self._maybe_check_meta_login_after_load)
+        self._pending_meta_login_check_after_load = False
+        self.chat_video = ChatVideoDispatcher(self.muse_runner, self.meta_runner, self.chat_video_queue, self)
         self.runner = JobRunner(self.browser)
         self.downloader = DownloadRunner(self.browser)
         self._apply_settings(self.settings, announce=False)
@@ -280,6 +319,12 @@ class MainWindow(QMainWindow):
             self._pending_login_check_after_load = True
             self._set_login_state(LOGIN_CHECKING)
             self.browser.load_url(ENVATO_HOME_URL)
+        # Mở sẵn trang Đăng nhập Muse và kiểm tra đăng nhập ngay khi mở app (như Envato). Tab đăng nhập đang ẩn thì
+        # Muse không hydrate (STATE_JS không kết luận được), nên kiểm tra qua trang điều khiển ngoài màn hình.
+        self.muse_browser.load_url(MUSE_HOME_URL)
+        self.muse_client.state_changed.connect(self._on_muse_client_state)
+        self._set_muse_login_state(LOGIN_CHECKING)
+        self.muse_client.ensure_ready(lambda ok, message: None)
         if initial_csv:
             csv_path = str(Path(initial_csv).resolve())
             self.csv_path_edit.setText(csv_path)
@@ -310,14 +355,18 @@ class MainWindow(QMainWindow):
         # Chưa đăng nhập Flow: người dùng đăng nhập trong browser của app (cùng profile với tool).
         self.video_page.open_flow_requested.connect(lambda: self._show_google_flow_page(True, True))
         self.page_stack.addWidget(self.video_page)
-        self.muse_page = MuseVideoPage(self.muse_runner, self.muse_client)
+        self.muse_page = MuseVideoPage(self.chat_video, self.muse_client, self.meta_client)
         self.muse_page.log_message.connect(self._append_log)
         self.muse_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
         self.muse_page.open_login_requested.connect(lambda: self._show_muse_login_page(True, True))
+        self.muse_page.open_meta_login_requested.connect(lambda: self._show_meta_login_page(True, True))
         self.page_stack.addWidget(self.muse_page)
         self.muse_login_page = self._build_muse_login_page()
         self.page_stack.addWidget(self.muse_login_page)
+        self.meta_login_page = self._build_meta_login_page()
+        self.page_stack.addWidget(self.meta_login_page)
         self._on_muse_accounts_changed()
+        self._on_meta_accounts_changed()
         content_layout.addWidget(self.page_stack, 1)
         content_layout.addWidget(self._build_log_drawer())
         root_layout.addWidget(content, 1)
@@ -347,6 +396,13 @@ class MainWindow(QMainWindow):
         self._sync_sidebar_selection("muse_login")
         if load_home and "muse.ai" not in self.muse_browser.current_url():
             self._open_muse_home()
+
+    def _show_meta_login_page(self, checked: bool = False, load_home: bool = True) -> None:
+        if hasattr(self, "page_stack"):
+            self.page_stack.setCurrentWidget(self.meta_login_page)
+        self._sync_sidebar_selection("meta_login")
+        if load_home and "meta.ai" not in self.meta_browser.current_url():
+            self._open_meta_home()
 
     def _show_envato_page(self, checked: bool = False, load_home: bool = True) -> None:
         if hasattr(self, "page_stack"):
@@ -392,6 +448,7 @@ class MainWindow(QMainWindow):
             "video": getattr(self, "video_page_btn", None),
             "muse": getattr(self, "muse_page_btn", None),
             "muse_login": getattr(self, "muse_login_page_btn", None),
+            "meta_login": getattr(self, "meta_login_page_btn", None),
             "envato": getattr(self, "envato_page_btn", None),
             "google_flow": getattr(self, "google_flow_page_btn", None),
             "settings": getattr(self, "settings_page_btn", None),
@@ -471,7 +528,7 @@ class MainWindow(QMainWindow):
         self.video_page_btn.clicked.connect(self._show_video_page)
         layout.addWidget(self.video_page_btn)
 
-        self.muse_page_btn = self._sidebar_button("Tạo video Muse", self._tabler_icon_path("player-play.svg"))
+        self.muse_page_btn = self._sidebar_button("Tạo video Muse/Meta", self._tabler_icon_path("player-play.svg"))
         self.muse_page_btn.clicked.connect(self._show_muse_page)
         layout.addWidget(self.muse_page_btn)
 
@@ -517,6 +574,21 @@ class MainWindow(QMainWindow):
         self.muse_status_dot.setStyleSheet("background:#6f7c91; border-radius:4px;")
         muse_layout.addWidget(self.muse_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(muse_wrap)
+
+        meta_wrap = QFrame()
+        meta_wrap.setStyleSheet("background:transparent; border:0;")
+        meta_layout = QGridLayout(meta_wrap)
+        meta_layout.setContentsMargins(0, 0, 0, 0)
+        meta_layout.setSpacing(0)
+        self.meta_login_page_btn = self._sidebar_button("Đăng nhập Meta AI", self._tabler_icon_path("login-2.svg"))
+        self.meta_login_page_btn.clicked.connect(lambda checked=False: self._show_meta_login_page(checked, True))
+        meta_layout.addWidget(self.meta_login_page_btn, 0, 0)
+        self.meta_status_dot = QLabel()
+        self.meta_status_dot.setFixedSize(9, 9)
+        self.meta_status_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.meta_status_dot.setStyleSheet("background:#6f7c91; border-radius:4px;")
+        meta_layout.addWidget(self.meta_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(meta_wrap)
 
         manage_label = QLabel("QUẢN LÝ")
         manage_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:10px; font-weight:900; margin-top:8px;")
@@ -890,11 +962,119 @@ class MainWindow(QMainWindow):
             self._set_muse_login_state(LOGIN_NOT_CHECKED)
             self._append_log("WARN", f"Chưa xác nhận được đăng nhập Muse (trang chưa tải xong?). debug={data or result}")
 
+    def _on_muse_client_state(self, state: str, message: str) -> None:
+        """Trang điều khiển Muse (luôn "hiển thị") vừa xác định đăng nhập: cập nhật chấm ở menu Đăng nhập Muse."""
+        if state == MUSE_READY and self.muse_login_state != LOGIN_LOGGED_IN:
+            self._set_muse_login_state(LOGIN_LOGGED_IN)
+            self._append_log("SUCCESS", "Muse session: đã đăng nhập.")
+        elif state == MUSE_NOT_LOGGED_IN and self.muse_login_state != LOGIN_NOT_LOGGED_IN:
+            self._set_muse_login_state(LOGIN_NOT_LOGGED_IN)
+            self._append_log("WARN", "Muse session: chưa đăng nhập.")
+        elif state == MUSE_ERROR and self.muse_login_state == LOGIN_CHECKING:
+            self._set_muse_login_state(LOGIN_NOT_CHECKED)
+            self._append_log("WARN", f"Chưa xác nhận được đăng nhập Muse: {message}")
+
     def _set_muse_login_state(self, state: str) -> None:
         self.muse_login_state = state
         color = {LOGIN_LOGGED_IN: "#22c55e", LOGIN_NOT_LOGGED_IN: "#ef4444", LOGIN_CHECKING: "#facc15"}.get(state, "#6f7c91")
         if hasattr(self, "muse_status_dot"):
             self.muse_status_dot.setStyleSheet(f"background:{color}; border-radius:4px;")
+
+    # ---------- Meta AI: tab đăng nhập (giống Muse) ----------
+
+    def _build_meta_login_page(self) -> QWidget:
+        wrapper = QFrame()
+        wrapper.setStyleSheet("background:#0e1624;")
+        layout = QVBoxLayout(wrapper)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(8)
+
+        self.meta_accounts_panel = MetaAccountsPanel(self.meta_accounts, lambda: self.meta_runner.running)
+        layout.addWidget(self.meta_accounts_panel)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.meta_browser_title = QLabel("")
+        self.meta_browser_title.setStyleSheet("background:transparent; color:#aab5c5;")
+        header.addWidget(self.meta_browser_title)
+        header.addStretch(1)
+        open_btn = QPushButton("Mở Meta AI")
+        open_btn.clicked.connect(self._open_meta_home)
+        header.addWidget(open_btn)
+        check_btn = QPushButton("Kiểm tra đăng nhập")
+        check_btn.clicked.connect(self._check_meta_login)
+        header.addWidget(check_btn)
+        layout.addLayout(header)
+
+        self.meta_browser_view.setMinimumHeight(360)
+        self.meta_browser_view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
+        layout.addWidget(self.meta_browser_view, 1)
+        return wrapper
+
+    def _open_meta_home(self) -> None:
+        self._pending_meta_login_check_after_load = True
+        self._set_meta_login_state(LOGIN_CHECKING)
+        self.meta_browser.load_url(META_HOME_URL)
+
+    def _on_meta_accounts_changed(self) -> None:
+        account = self.meta_accounts.current()
+        name = account.name if account is not None else "chưa có tài khoản (đăng nhập tay)"
+        if hasattr(self, "meta_browser_title"):
+            self.meta_browser_title.setText(f"Trình duyệt Meta AI · {name}")
+        total = len(self.meta_accounts_store.accounts)
+        if hasattr(self, "muse_page"):
+            self.muse_page.set_meta_account_text(
+                f"Tài khoản: {name} · {self.meta_accounts.available_count()}/{total} dùng được" if total else ""
+            )
+        if hasattr(self, "page_stack") and self.page_stack.currentWidget() is self.meta_login_page:
+            if "meta.ai" not in self.meta_browser.current_url():
+                self._open_meta_home()
+
+    def _check_meta_login(self) -> None:
+        self._set_meta_login_state(LOGIN_CHECKING)
+        if "meta.ai" not in self.meta_browser.current_url():
+            self._open_meta_home()
+            return
+        self._meta_login_check_attempts = 0
+        self.meta_browser.run_javascript(meta_dom_scripts.STATE_JS, self._handle_meta_login_check_result)
+
+    def _maybe_check_meta_login_after_load(self, ok: bool) -> None:
+        if not self._pending_meta_login_check_after_load:
+            return
+        self._pending_meta_login_check_after_load = False
+        # meta.ai chuyển hướng ngay khi mở: lần load đầu báo ok=False dù trang vẫn mở bình thường sau đó,
+        # nên không kết luận theo `ok` mà đọc trạng thái trang (STATE_JS thử lại vài lần).
+        if not ok:
+            self._append_log("INFO", "Meta AI đang chuyển hướng, chờ trang tải xong để kiểm tra đăng nhập.")
+        self._meta_login_check_attempts = 0
+        QTimer.singleShot(2000, lambda: self.meta_browser.run_javascript(meta_dom_scripts.STATE_JS, self._handle_meta_login_check_result))
+
+    def _handle_meta_login_check_result(self, raw_result: object) -> None:
+        try:
+            result = json.loads(raw_result) if isinstance(raw_result, str) else {}
+        except json.JSONDecodeError:
+            result = {}
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        attempts = getattr(self, "_meta_login_check_attempts", 0)
+        if not data.get("logged_in") and not data.get("not_logged_in") and attempts < 10:
+            self._meta_login_check_attempts = attempts + 1
+            QTimer.singleShot(2000, lambda: self.meta_browser.run_javascript(meta_dom_scripts.STATE_JS, self._handle_meta_login_check_result))
+            return
+        if data.get("logged_in"):
+            self._set_meta_login_state(LOGIN_LOGGED_IN)
+            self._append_log("SUCCESS", "Meta AI session: đã đăng nhập.")
+        elif data.get("not_logged_in"):
+            self._set_meta_login_state(LOGIN_NOT_LOGGED_IN)
+            self._append_log("WARN", "Meta AI session: chưa đăng nhập.")
+        else:
+            self._set_meta_login_state(LOGIN_NOT_CHECKED)
+            self._append_log("WARN", f"Chưa xác nhận được đăng nhập Meta AI (trang chưa tải xong?). debug={data or result}")
+
+    def _set_meta_login_state(self, state: str) -> None:
+        self.meta_login_state = state
+        color = {LOGIN_LOGGED_IN: "#22c55e", LOGIN_NOT_LOGGED_IN: "#ef4444", LOGIN_CHECKING: "#facc15"}.get(state, "#6f7c91")
+        if hasattr(self, "meta_status_dot"):
+            self.meta_status_dot.setStyleSheet(f"background:{color}; border-radius:4px;")
 
     def _build_settings_page(self) -> QWidget:
         wrapper = QFrame()
@@ -2316,7 +2496,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
-        if self.muse_runner.running and not self._confirm_close_while_muse_generating():
+        if self.chat_video.running and not self._confirm_close_while_muse_generating():
             event.ignore()
             return
 
@@ -2372,13 +2552,13 @@ class MainWindow(QMainWindow):
         return True
 
     def _confirm_close_while_muse_generating(self) -> bool:
-        active = self.muse_runner.active_count()
-        queued = self.muse_runner.queued_count()
+        active = self.chat_video.active_count()
+        queued = self.chat_video.queued_count()
         text = (
-            ("Muse đang tạo 1 video; đóng app thì video đó không được tải về (vẫn nằm trong chat Muse).\n" if active else "")
+            (f"Đang tạo {active} video Muse/Meta AI; đóng app thì các video đó không được tải về (vẫn nằm trong đoạn chat).\n" if active else "")
             + (f"Còn {queued} video chưa gửi, lần sau mở lại CSV để tạo tiếp." if queued else "")
-        ).strip() or "Phiên tạo video Muse đang chạy."
-        box = QMessageBox(QMessageBox.Icon.Warning, "Đang tạo video Muse", text, parent=self)
+        ).strip() or "Phiên tạo video Muse/Meta AI đang chạy."
+        box = QMessageBox(QMessageBox.Icon.Warning, "Đang tạo video Muse/Meta AI", text, parent=self)
         close_btn = box.addButton("Vẫn đóng app", QMessageBox.ButtonRole.DestructiveRole)
         stay_btn = box.addButton("Ở lại", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(stay_btn)
@@ -2386,8 +2566,8 @@ class MainWindow(QMainWindow):
         box.exec()
         if box.clickedButton() is not close_btn:
             return False
-        self._append_log("WARN", f"Đóng app khi Muse còn {active} video đang tạo, {queued} video chờ.")
-        self.muse_runner.shutdown()
+        self._append_log("WARN", f"Đóng app khi Muse/Meta AI còn {active} video đang tạo, {queued} video chờ.")
+        self.chat_video.shutdown()
         return True
 
     def _workflow_busy(self) -> bool:

@@ -53,6 +53,13 @@ def muse_profile_dir() -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
 
+
+def meta_profile_dir() -> Path:
+    """Thư mục cookie/session của browser Meta AI nhúng khi chưa thêm tài khoản nào (đăng nhập tay)."""
+    path = user_data_dir() / "meta_profile"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
 def recovery_dir() -> Path:
     """Thư mục lưu recovery state của từng CSV project."""
     path = user_data_dir() / "recovery"
