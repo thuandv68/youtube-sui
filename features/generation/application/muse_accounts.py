@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 from typing import Callable
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWebEngineCore import QWebEngineProfile
 
 from infrastructure.browser.controller import BrowserController
@@ -30,6 +30,9 @@ from providers.muse.muse_client import MUSE_NOT_LOGGED_IN, MuseClient
 SESSION_COOKIE = "hatch_sess"
 
 GateCallback = Callable[[bool, str, bool], None]
+# Muse trả cả batch không có video ("Không tìm thấy video", lỗi tạm khi chạy bằng tokens, thường tự hồi sau
+# vài phút): tài khoản nghỉ chừng này rồi mới dùng lại; trong lúc đó dùng tài khoản khác hoặc chờ.
+UNAVAILABLE_COOLDOWN_SECONDS = 8 * 60
 
 
 def format_day(ts: float) -> str:
@@ -50,6 +53,8 @@ class MuseAccountManager(QObject):
         self.busy = False
         # Đã báo "dùng tokens" cho tài khoản này: không báo lại mỗi tin.
         self._tokens_notice = ""
+        # Tài khoản tạm nghỉ vì Muse không trả video (chỉ trong phiên chạy app): id → hết nghỉ lúc.
+        self._cooldown: dict[str, float] = {}
 
     # ---------- profile / chuyển tài khoản ----------
 
@@ -154,9 +159,59 @@ class MuseAccountManager(QObject):
         self.store.auto_rotate = enabled
         self.store.save()
 
+    def set_enabled(self, account_id: str, enabled: bool) -> None:
+        account = self.store.get(account_id)
+        if account is not None and account.enabled != enabled:
+            account.enabled = enabled
+            self.store.save()
+            self.accounts_changed.emit()
+
     def count_video(self) -> None:
         self.store.count_video(self.store.current_id)
         self.accounts_changed.emit()
+
+    # ---------- tạm nghỉ ----------
+
+    def report_unavailable(self) -> None:
+        """Muse không trả video nào cho cả batch: tài khoản đang dùng nghỉ một lúc, batch sau dùng tài khoản khác."""
+        account = self.current()
+        if account is None:
+            return
+        until = time.time() + UNAVAILABLE_COOLDOWN_SECONDS
+        self._cooldown[account.id] = until
+        self.log_message.emit(
+            "WARN",
+            f"Tài khoản Muse \"{account.name}\" không trả video, tạm nghỉ tới {time.strftime('%H:%M', time.localtime(until))}.",
+        )
+        self.accounts_changed.emit()
+
+    def cooling(self, account_id: str, now: float | None = None) -> bool:
+        until = self._cooldown.get(account_id, 0.0)
+        return until > (now if now is not None else time.time())
+
+    def _wait_cooldown(self, callback: GateCallback, switched: bool) -> bool:
+        """Còn tài khoản chỉ vướng tạm nghỉ: chờ tới lúc hết nghỉ sớm nhất rồi kiểm tra lại. False = không có."""
+        now = time.time()
+        waiting = [
+            (self._cooldown[a.id], a) for a in self.store.accounts
+            if a.enabled and self.cooling(a.id, now) and not a.cookie_invalid and (a.weekly_available(now) or a.tokens_available())
+        ]
+        if not waiting:
+            return False
+        until, account = min(waiting, key=lambda item: item[0])
+        self.log_message.emit(
+            "WARN",
+            f"Mọi tài khoản Muse dùng được đang tạm nghỉ, chờ tới {time.strftime('%H:%M', time.localtime(until))} "
+            f"rồi tạo tiếp bằng \"{account.name}\".",
+        )
+
+        def resume() -> None:
+            if self.current() is None or self.current().id != account.id:
+                self.switch_to(account.id, "hết tạm nghỉ")
+            self.gate(lambda ok, message, changed: callback(ok, message, True))
+
+        QTimer.singleShot(int(max(1.0, until - now + 1) * 1000), resume)
+        return True
 
     # ---------- hạn mức ----------
 
@@ -223,8 +278,20 @@ class MuseAccountManager(QObject):
 
     def gate(self, callback: GateCallback) -> None:
         """Trước mỗi tin: callback(ok, thông báo, đã đổi tài khoản). Hết sạch hạn mức thì ok=False."""
-        if not self.store.auto_rotate or not self.store.accounts:
+        if not self.store.accounts:
             callback(True, "", False)
+            return
+        if not self.store.auto_rotate:
+            current = self.current()
+            if current is not None and self.cooling(current.id):
+                until = self._cooldown[current.id]
+                self.log_message.emit("WARN", f"Tài khoản Muse \"{current.name}\" đang tạm nghỉ, chờ tới {time.strftime('%H:%M', time.localtime(until))}.")
+                QTimer.singleShot(int(max(1.0, until - time.time() + 1) * 1000), lambda: callback(True, "", True))
+                return
+            callback(True, "", False)
+            return
+        if not any(a.enabled for a in self.store.accounts):
+            callback(False, "Chưa chọn tài khoản Muse nào để xoay vòng (tick ô ở cột # trong danh sách tài khoản).", False)
             return
         tried: set[str] = set()
         switched = {"value": False}
@@ -236,16 +303,21 @@ class MuseAccountManager(QObject):
             tried.add(account.id)
             now = time.time()
             # Đọc được hạn mức và còn hạn mức tuần (hoặc không đọc được nhưng vẫn đăng nhập): dùng tiếp.
-            if not account.cookie_invalid and (account.status(now) == STATUS_READY or (error and account.free_percent is None)):
+            cooling = self.cooling(account.id, now)
+            usable = account.enabled and not account.cookie_invalid and not cooling
+            if usable and (account.status(now) == STATUS_READY or (error and account.free_percent is None)):
                 if error:
                     self.log_message.emit("WARN", f"Không đọc được hạn mức Muse ({error}), vẫn gửi tiếp.")
                 callback(True, "", switched["value"])
                 return
-            untried = [a for a in self.store.accounts if a.id not in tried and not a.cookie_invalid]
+            untried = [
+                a for a in self.store.accounts
+                if a.enabled and a.id not in tried and not a.cookie_invalid and not self.cooling(a.id, now)
+            ]
             # Vòng 1: tài khoản khác còn hạn mức tuần. Vòng 2: ở lại tài khoản đang dùng nếu còn tokens, không thì tài khoản khác còn tokens.
             target = next((a for a in untried if a.weekly_available(now)), None)
             if target is None:
-                if not account.cookie_invalid and account.tokens_available():
+                if usable and account.tokens_available():
                     if self._tokens_notice != account.id:
                         self._tokens_notice = account.id
                         self.log_message.emit("WARN", f"Mọi tài khoản đã hết hạn mức tuần, dùng tokens của \"{account.name}\".")
@@ -253,9 +325,15 @@ class MuseAccountManager(QObject):
                     return
                 target = next((a for a in untried if a.tokens_available()), None)
             if target is None:
-                callback(False, self.exhausted_message(), switched["value"])
+                if not self._wait_cooldown(callback, switched["value"]):
+                    callback(False, self.exhausted_message(), switched["value"])
                 return
-            reason = "cookie hết hiệu lực" if account.cookie_invalid else "hết hạn mức tuần"
+            if not account.enabled:
+                reason = "không chọn xoay vòng"
+            elif account.cookie_invalid:
+                reason = "cookie hết hiệu lực"
+            else:
+                reason = "tạm nghỉ" if cooling else "hết hạn mức tuần"
             self.switch_to(target.id, f"\"{account.name}\" {reason}")
             switched["value"] = True
             self.check_current(after_check)
@@ -265,7 +343,7 @@ class MuseAccountManager(QObject):
     def exhausted_message(self) -> str:
         reset = earliest_reset(self.store.accounts)
         when = f" Sớm nhất mở lại ngày {format_day(reset)}." if reset else ""
-        return f"Mọi tài khoản Muse đều đã hết hạn mức (tuần và tokens) hoặc hết hiệu lực cookie, dừng hàng đợi.{when}"
+        return f"Mọi tài khoản Muse được chọn xoay vòng đều đã hết hạn mức (tuần và tokens) hoặc hết hiệu lực cookie, dừng hàng đợi.{when}"
 
     def describe_usage(self, account: MuseAccount) -> str:
         parts = []
@@ -278,5 +356,9 @@ class MuseAccountManager(QObject):
         return " · ".join(parts) or "chưa đọc được"
 
     def available_count(self) -> int:
+        """Số tài khoản được chọn xoay vòng còn hạn mức tuần."""
         now = time.time()
-        return sum(1 for a in self.store.accounts if a.status(now) == STATUS_READY)
+        return sum(1 for a in self.store.accounts if a.enabled and a.status(now) == STATUS_READY)
+
+    def rotation_count(self) -> int:
+        return sum(1 for a in self.store.accounts if a.enabled)

@@ -67,6 +67,12 @@ QUOTA_REPLY_RE = re.compile(
 )
 # Batch bị trả về vì hết hạn mức: gửi lại tối đa chừng này lần (sau khi đổi tài khoản), tránh lặp vô hạn.
 MAX_QUOTA_RETRIES = 2
+# Muse (đang chạy bằng tokens) có lúc trả "[mã] Không tìm thấy video" cho cả batch vài phút liền rồi tự hồi
+# (log 14–16/10/2026), vẫn trừ tokens. Cả batch không có video → đưa về hàng đợi, báo tài khoản tạm lỗi
+# (on_unavailable: đổi tài khoản / chờ); mỗi prompt gửi lại tối đa chừng này lần rồi mới báo lỗi.
+MAX_EMPTY_RETRIES = 3
+# Prompt bị từ chối thật (nội dung) thì không gửi lại.
+POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
 
 
@@ -127,6 +133,10 @@ class MuseRunner(QObject):
         self.peer_active: Callable[[], bool] | None = None
         # Trang báo hết quota trong câu trả lời (theo từng mã): báo cho bộ quản lý tài khoản.
         self.on_quota: Callable[[], None] | None = None
+        # Cả batch không có video (lỗi tạm phía trang): báo cho bộ quản lý tài khoản; None = báo lỗi từng mã như cũ.
+        self.on_unavailable: Callable[[], None] | None = None
+        # Số lần mỗi job (theo asset_id) đã bị trả về vì batch trống video.
+        self._empty_retries: dict[str, int] = {}
         # Số prompt mỗi tin; đổi giữa chừng thì áp dụng từ batch kế tiếp.
         self.batch_size = MUSE_BATCH_DEFAULT
         # Hàng đợi có thể dùng chung giữa hai runner: chỉ sửa tại chỗ, không gán list mới.
@@ -284,6 +294,7 @@ class MuseRunner(QObject):
         self._send_failures = 0
         self._stuck_retries = 0
         self._quota_retries = 0
+        self._empty_retries.clear()
         self._chat_sent = -1
         self.running_changed.emit(True)
         self._log("INFO", f"Bắt đầu tạo video bằng {self.spec.name} (16:9, {self.batch_size} prompt/tin), hàng đợi còn {len(self._queue)}.")
@@ -542,6 +553,35 @@ class MuseRunner(QObject):
         self._schedule_next()
         return True
 
+    def _requeue_empty(self, batch: list[VideoJob], notes: list[str]) -> bool:
+        """Cả batch không có video mà không phải bị từ chối nội dung: đưa về hàng đợi, báo tài khoản tạm lỗi."""
+        if self.on_unavailable is None or any(POLICY_NOTE_RE.search(note or "") for note in notes):
+            return False
+        if any(self._empty_retries.get(job.asset_id, 0) >= MAX_EMPTY_RETRIES for job in batch):
+            return False
+        for job in batch:
+            self._empty_retries[job.asset_id] = self._empty_retries.get(job.asset_id, 0) + 1
+        ids = self._batch_ids()
+        tries = max(self._empty_retries[job.asset_id] for job in batch)
+        self._log(
+            "WARN",
+            f"{self.spec.name} không trả video nào cho batch {ids} (\"{self._last_reply[:120]}\"). "
+            f"Đưa về hàng đợi để tạo lại (lần {tries}/{MAX_EMPTY_RETRIES}).",
+        )
+        for job in batch:
+            job.status = JOB_PENDING
+            job.started_at = 0.0
+            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
+        self._batch = []
+        if not self.stopping:
+            self._queue[:0] = batch
+        for job in batch:
+            self.job_changed.emit(job)
+        self._chat_sent = -1
+        self.on_unavailable()
+        self._schedule_next()
+        return True
+
     def _resolve_single(self, job: VideoJob, videos: list[dict[str, Any]], settled: bool) -> None:
         """1 prompt/tin: lấy video đầu tiên đã có dữ liệu; Muse trả lời xong mà không có video thì báo lỗi ngay."""
         ready = [v for v in videos if v.get("has_src")]
@@ -552,7 +592,7 @@ class MuseRunner(QObject):
             self._download_next()
             return
         if settled and self._last_reply:
-            if self._requeue_for_quota([job]):
+            if self._requeue_for_quota([job]) or self._requeue_empty([job], [self._last_reply]):
                 return
             self._fail(job, f"{self.spec.name} trả lời nhưng không có video: \"{self._last_reply[:300]}\"")
             self._schedule_next()
@@ -562,8 +602,9 @@ class MuseRunner(QObject):
         name = self.spec.name
         self._log("INFO", f"{name} trả lời batch {self._batch_ids()} sau {seconds}s.")
         self._diag(f"ghép video batch: {compact(match)}")
-        if not any(match[job.asset_id]["video"] is not None for job in batch) and self._requeue_for_quota(batch):
-            return
+        if not any(match[job.asset_id]["video"] is not None for job in batch):
+            if self._requeue_for_quota(batch) or self._requeue_empty(batch, [match[job.asset_id]["note"] for job in batch]):
+                return
         quota_jobs: list[VideoJob] = []
         for job in list(batch):
             slot = match[job.asset_id]

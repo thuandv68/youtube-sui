@@ -1,31 +1,37 @@
-"""Danh sách tài khoản Muse ở tab Đăng nhập Muse: thêm bằng cookie, kéo thả đổi thứ tự ưu tiên, xem hạn mức."""
+"""Cột tài khoản Muse ở tab Đăng nhập Muse (bên trái trình duyệt): thêm bằng cookie, tick để xoay vòng,
+kéo thả đổi thứ tự ưu tiên, xem hạn mức.
+
+Mỗi tài khoản là một dòng hai tầng do `_AccountDelegate` vẽ: ô tick · chấm trạng thái · tên, dưới là trạng thái gọn;
+chi tiết (video hôm nay, hạn cookie, hạn mức) ở tooltip. Lệnh của từng tài khoản ở menu ⋯ / chuột phải.
+"""
 
 from __future__ import annotations
 
 import time
 from typing import Callable
 
-from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
-    QPushButton,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QToolButton,
-    QTreeWidget,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from features.generation.application.muse_accounts import SESSION_COOKIE, MuseAccountManager, format_day
-from features.generation.ui.video_page import BUTTON_STYLE
+from features.generation.ui.video_page import _icon
 from providers.muse.account_store import (
     STATUS_ALL_OUT,
     STATUS_INVALID,
@@ -36,22 +42,189 @@ from providers.muse.account_store import (
 )
 from ui.widgets.cookie_dialog import ask_account_cookies
 
-COL_ORDER, COL_NAME, COL_STATUS, COL_TODAY, COL_COOKIE, COL_MENU = range(6)
 ID_ROLE = Qt.ItemDataRole.UserRole
+ROW_ROLE = Qt.ItemDataRole.UserRole + 1
 
 _ACTIVE_COLOR = "#60a5fa"
 _STATUS_COLOR = {STATUS_WEEKLY_OUT: "#facc15", STATUS_ALL_OUT: "#f97316", STATUS_INVALID: "#f87171"}
 _READY_COLOR = "#4ade80"
+# Tài khoản bỏ chọn xoay vòng: cả dòng mờ đi.
+_OFF_COLOR = "#4b5668"
+_TEXT_COLOR = "#d6deee"
+_MUTED_COLOR = "#6f7c91"
+_COOKIE_WARN_SECONDS = 7 * 24 * 3600
+
+_ROW_HEIGHT = 46
+_PAD = 10
+_CHECK = 14
+_DOT = 8
+_MENU_W = 26
+_MENU_H = 26
 
 
-class _AccountTree(QTreeWidget):
-    """Kéo thả chỉ đổi thứ tự (không lồng tài khoản vào nhau)."""
+class _AccountDelegate(QStyledItemDelegate):
+    """Vẽ một dòng tài khoản; bấm ô tick / ⋯ gọi lại panel (không chọn dòng, không kéo)."""
+
+    def __init__(self, panel: "MuseAccountsPanel") -> None:
+        super().__init__(panel)
+        self.panel = panel
+        self.menu_icon = _icon("dots-vertical.svg")
+
+    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
+        return QSize(option.rect.width(), _ROW_HEIGHT)
+
+    @staticmethod
+    def _check_rect(rect: QRect) -> QRect:
+        return QRect(rect.left() + _PAD, rect.top() + (rect.height() - _CHECK) // 2, _CHECK, _CHECK)
+
+    @staticmethod
+    def _menu_rect(rect: QRect) -> QRect:
+        return QRect(rect.right() - _MENU_W - 8, rect.top() + (rect.height() - _MENU_H) // 2, _MENU_W, _MENU_H)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        row = index.data(ROW_ROLE) or {}
+        rect = option.rect
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if option.state & QStyle.StateFlag.State_Selected:
+            painter.fillRect(rect, QColor("#16233a"))
+        elif hover:
+            painter.fillRect(rect, QColor("#121d30"))
+        if row.get("active"):
+            painter.fillRect(QRect(rect.left(), rect.top(), 3, rect.height()), QColor(_ACTIVE_COLOR))
+        painter.setPen(QColor("#172338"))
+        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+
+        enabled = row.get("enabled", True)
+        x = rect.left() + _PAD + 2
+        if self.panel.ROTATION_PICK:
+            box = self._check_rect(rect)
+            if enabled:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#3b82f6"))
+                painter.drawRoundedRect(box, 3, 3)
+                path = QPainterPath()
+                path.moveTo(box.left() + 3.5, box.top() + 7.5)
+                path.lineTo(box.left() + 6, box.top() + 10)
+                path.lineTo(box.left() + 10.5, box.top() + 4.5)
+                painter.setPen(QPen(QColor("#f7f9ff"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
+            else:
+                painter.setPen(QPen(QColor("#4b5668"), 1.2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(box.adjusted(0, 0, -1, -1), 3, 3)
+            x = box.right() + 11
+
+        status_color = QColor(row.get("color") or _MUTED_COLOR) if enabled else QColor(_OFF_COLOR)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(status_color)
+        painter.drawEllipse(QRect(x, rect.top() + 12, _DOT, _DOT))
+        x += _DOT + 8
+
+        right = self._menu_rect(rect).left() - 2
+        if row.get("cookie_warn"):
+            warn_rect = QRect(right - 14, rect.top(), 14, rect.height())
+            warn_font = QFont(option.font)
+            warn_font.setBold(True)
+            painter.setFont(warn_font)
+            painter.setPen(QColor("#facc15"))
+            painter.drawText(warn_rect, Qt.AlignmentFlag.AlignCenter, "!")
+            right = warn_rect.left() - 2
+        width = max(10, right - x)
+
+        name_font = QFont(option.font)
+        name_font.setBold(bool(row.get("active")))
+        painter.setFont(name_font)
+        painter.setPen(QColor(_TEXT_COLOR if enabled else _OFF_COLOR))
+        name = QFontMetrics(name_font).elidedText(row.get("name", ""), Qt.TextElideMode.ElideMiddle, width)
+        painter.drawText(QRect(x, rect.top() + 5, width, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
+
+        small = QFont(option.font)
+        if option.font.pointSizeF() > 0:
+            small.setPointSizeF(max(7.0, option.font.pointSizeF() - 1.5))
+        painter.setFont(small)
+        painter.setPen(status_color)
+        status = QFontMetrics(small).elidedText(row.get("status", ""), Qt.TextElideMode.ElideRight, width)
+        painter.drawText(QRect(x, rect.top() + 24, width, 17), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, status)
+
+        # Nút menu ⋮: chìm khi không rê; rê vào dòng thì rõ hơn; rê đúng nút thì có nền (con trỏ bàn tay).
+        menu = self._menu_rect(rect)
+        on_button = menu.contains(self.panel.list.hover_pos)
+        if on_button:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#26364e"))
+            painter.drawRoundedRect(QRectF(menu), 6, 6)
+        painter.setOpacity(1.0 if on_button else (0.75 if hover else 0.4))
+        self.menu_icon.paint(painter, menu.adjusted(4, 2, -4, -2))
+        painter.setOpacity(1.0)
+        painter.restore()
+
+    def hit(self, rect: QRect, pos: QPoint) -> str:
+        """Phần bấm được dưới chuột trong một dòng: "check", "menu" hoặc ""."""
+        if self._menu_rect(rect).adjusted(-4, -6, 4, 6).contains(pos):
+            return "menu"
+        if self.panel.ROTATION_PICK and self._check_rect(rect).adjusted(-8, -10, 8, 10).contains(pos):
+            return "check"
+        return ""
+
+
+class _AccountList(QListWidget):
+    """Kéo thả chỉ đổi thứ tự. Nhấn chuột trái vào ô tick / nút ⋮ phát `part_clicked` ngay (không chọn dòng, không kéo)."""
 
     reordered = Signal(list)
+    # account_id, "check" | "menu", điểm neo menu (toạ độ màn hình)
+    part_clicked = Signal(str, str, QPoint)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        # Vị trí chuột trong viewport để delegate tô nút ⋮ / ô tick đang rê.
+        self.hover_pos = QPoint(-1, -1)
+        self.hit: Callable[[QRect, QPoint], str] = lambda rect, pos: ""
+
+    def _part_at(self, pos: QPoint) -> tuple[QListWidgetItem | None, str]:
+        item = self.itemAt(pos)
+        return (item, self.hit(self.visualItemRect(item), pos)) if item is not None else (None, "")
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item, part = self._part_at(pos)
+            if part:
+                rect = self.visualItemRect(item)
+                # Góc dưới-phải nút ⋮ (nút cao _MENU_H, giữa dòng, cách mép phải 8px).
+                anchor = self.viewport().mapToGlobal(QPoint(rect.right() - 8, rect.center().y() + _MENU_H // 2 + 2))
+                event.accept()
+                self.part_clicked.emit(item.data(ID_ROLE), part, anchor)
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        # Nhấp đúp vào ô tick / nút ⋮ không tính là "dùng tài khoản".
+        if self._part_at(event.position().toPoint())[1]:
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        self.hover_pos = event.position().toPoint()
+        item = self.itemAt(self.hover_pos)
+        hot = bool(self._part_at(self.hover_pos)[1])
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if hot else Qt.CursorShape.ArrowCursor)
+        self.viewport().update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hover_pos = QPoint(-1, -1)
+        self.viewport().update()
+        super().leaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
         super().dropEvent(event)
-        self.reordered.emit([self.topLevelItem(i).data(COL_ORDER, ID_ROLE) for i in range(self.topLevelItemCount())])
+        self.reordered.emit([self.item(i).data(ID_ROLE) for i in range(self.count())])
 
 
 class MuseAccountsPanel(QWidget):
@@ -67,6 +240,8 @@ class MuseAccountsPanel(QWidget):
     AUTO_LABEL = "Tự chuyển khi hết hạn mức"
     AUTO_TIP = "Trước mỗi tin, đọc hạn mức tuần; hết thì chuyển sang tài khoản kế tiếp còn hạn mức tuần."
     CHECK_LABEL = "Kiểm tra hạn mức"
+    # Ô tick đầu dòng: chỉ xoay vòng qua các tài khoản được chọn (cần manager.set_enabled).
+    ROTATION_PICK = True
 
     def __init__(self, manager: MuseAccountManager, is_generating: Callable[[], bool], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -77,65 +252,79 @@ class MuseAccountsPanel(QWidget):
         self.refresh()
 
     def _build(self) -> None:
+        self.setMinimumWidth(300)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("MuseAccountsPanel, MetaAccountsPanel { background:#0f1726; border:1px solid #27364d; border-radius:10px; }")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
 
+        top = QWidget()
+        top.setStyleSheet("background:transparent;")
+        top_layout = QVBoxLayout(top)
+        top_layout.setContentsMargins(12, 8, 6, 8)
+        top_layout.setSpacing(3)
         head = QHBoxLayout()
-        head.setSpacing(8)
+        head.setSpacing(2)
         title = QLabel(f"Tài khoản {self.PROVIDER}")
-        title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:15px; font-weight:700;")
-        head.addWidget(title)
-        self.summary_label = QLabel("")
-        self.summary_label.setStyleSheet("background:transparent; color:#6f7c91;")
-        head.addWidget(self.summary_label)
-        head.addStretch(1)
-        self.auto_box = QCheckBox(self.AUTO_LABEL)
-        self.auto_box.setChecked(self.manager.store.auto_rotate)
-        self.auto_box.setStyleSheet("QCheckBox { background:transparent; color:#aab5c5; }")
-        self.auto_box.setToolTip(self.AUTO_TIP)
-        self.auto_box.toggled.connect(self.manager.set_auto_rotate)
-        head.addWidget(self.auto_box)
-        self.check_btn = QPushButton("Kiểm tra tất cả")
-        self.check_btn.setStyleSheet(BUTTON_STYLE)
+        title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:14px; font-weight:700;")
+        head.addWidget(title, 1)
+        self.check_btn = self._icon_button("refresh.svg", f"Kiểm tra tất cả ({self.CHECK_LABEL.lower()} từng tài khoản)")
         self.check_btn.clicked.connect(self._check_all)
         head.addWidget(self.check_btn)
-        add_btn = QPushButton("Thêm tài khoản")
-        add_btn.setStyleSheet(BUTTON_STYLE)
+        add_btn = self._icon_button("plus.svg", "Thêm tài khoản")
         add_btn.clicked.connect(self._add)
         head.addWidget(add_btn)
-        layout.addLayout(head)
+        top_layout.addLayout(head)
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setStyleSheet(f"background:transparent; color:{_MUTED_COLOR}; font-size:11px;")
+        top_layout.addWidget(self.summary_label)
+        self.auto_box = QCheckBox(self.AUTO_LABEL)
+        self.auto_box.setChecked(self.manager.store.auto_rotate)
+        self.auto_box.setStyleSheet("QCheckBox { background:transparent; color:#aab5c5; font-size:11px; }")
+        self.auto_box.setToolTip(self.AUTO_TIP)
+        self.auto_box.toggled.connect(self.manager.set_auto_rotate)
+        top_layout.addWidget(self.auto_box)
+        layout.addWidget(top)
 
-        self.tree = _AccountTree()
-        self.tree.setColumnCount(6)
-        self.tree.setHeaderLabels(["#", "TÊN", "TRẠNG THÁI", "HÔM NAY", "COOKIE ĐẾN", ""])
-        self.tree.setRootIsDecorated(False)
-        self.tree.setUniformRowHeights(True)
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tree.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.tree.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.tree.customContextMenuRequested.connect(self._context_menu)
-        self.tree.itemDoubleClicked.connect(lambda item, _col: self._use(item.data(COL_ORDER, ID_ROLE)))
-        self.tree.reordered.connect(self.manager.reorder)
-        header = self.tree.header()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(COL_STATUS, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((COL_ORDER, 36), (COL_TODAY, 80), (COL_COOKIE, 96), (COL_MENU, 36)):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
-            self.tree.setColumnWidth(col, width)
-        self.tree.setStyleSheet(
-            "QTreeWidget { background:#0f1726; border:1px solid #27364d; border-radius:10px; color:#d6deee; }"
-            "QTreeWidget::item { border-bottom:1px solid #172338; padding:5px 2px; }"
-            "QTreeWidget::item:selected { background:#16233a; color:#f7f9ff; }"
-            "QHeaderView::section { background:#111a2a; color:#6f7c91; border:0; border-bottom:1px solid #27364d;"
-            " padding:7px 6px; font-size:11px; font-weight:700; }"
+        self.list = _AccountList()
+        delegate = _AccountDelegate(self)
+        self.list.setItemDelegate(delegate)
+        self.list.hit = delegate.hit
+        self.list.part_clicked.connect(self._on_part_clicked)
+        self.list.setMouseTracking(True)
+        self.list.setUniformItemSizes(True)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._context_menu)
+        self.list.itemDoubleClicked.connect(lambda item: self._use(item.data(ID_ROLE)))
+        self.list.reordered.connect(self.manager.reorder)
+        self.list.setStyleSheet(
+            "QListWidget { background:transparent; border:0; border-top:1px solid #27364d; color:#d6deee; outline:0; }"
+            "QScrollBar:vertical { background:transparent; width:8px; margin:0; }"
+            "QScrollBar::handle:vertical { background:#27364d; border-radius:4px; min-height:24px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }"
         )
-        layout.addWidget(self.tree)
-        hint = QLabel("Kéo thả để đổi thứ tự ưu tiên · nhấp đúp để dùng tài khoản · chuột phải hoặc ⋯ để sửa")
-        hint.setStyleSheet("background:transparent; color:#6f7c91; font-size:11px;")
-        layout.addWidget(hint)
+        layout.addWidget(self.list, 1)
+
+    @staticmethod
+    def _icon_button(icon_name: str, tip: str) -> QToolButton:
+        button = QToolButton()
+        button.setIcon(_icon(icon_name))
+        button.setIconSize(QSize(16, 16))
+        button.setAutoRaise(True)
+        button.setToolTip(tip)
+        button.setStyleSheet(
+            "QToolButton { background:transparent; border:0; border-radius:6px; padding:5px; }"
+            "QToolButton:hover { background:#1d2a3d; }"
+        )
+        return button
 
     # ---------- hiển thị ----------
 
@@ -144,36 +333,47 @@ class MuseAccountsPanel(QWidget):
         now = time.time()
         today = time.strftime("%Y-%m-%d")
         selected = self._selected_id()
-        self.tree.clear()
-        for index, account in enumerate(store.accounts, start=1):
-            item = QTreeWidgetItem(["", account.name, "", "", "", ""])
-            item.setData(COL_ORDER, ID_ROLE, account.id)
-            item.setText(COL_ORDER, str(index))
+        scroll = self.list.verticalScrollBar().value()
+        self.list.clear()
+        for account in store.accounts:
+            active = account.id == store.current_id
+            status_text, color = self._status(account, active, now)
+            enabled = getattr(account, "enabled", True) or not self.ROTATION_PICK
+            cookie_warn = bool(account.cookie_expires) and account.cookie_expires - now < _COOKIE_WARN_SECONDS
+            item = QListWidgetItem()
+            item.setData(ID_ROLE, account.id)
+            item.setData(ROW_ROLE, {
+                "name": account.name, "status": status_text, "color": color,
+                "active": active, "enabled": enabled, "cookie_warn": cookie_warn,
+            })
             item.setFlags((item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled)
-            status_text, color = self._status(account, account.id == store.current_id, now)
-            item.setText(COL_STATUS, status_text)
-            item.setForeground(COL_STATUS, QColor(color))
-            item.setToolTip(COL_STATUS, self._tooltip(account))
-            item.setText(COL_TODAY, f"{account.videos_on(today)} video")
-            item.setText(COL_COOKIE, time.strftime("%d/%m/%y", time.localtime(account.cookie_expires)) if account.cookie_expires else "–")
-            if account.cookie_expires and account.cookie_expires - now < 7 * 24 * 3600:
-                item.setForeground(COL_COOKIE, QColor("#facc15"))
-            if account.id == store.current_id:
-                font = item.font(COL_NAME)
-                font.setBold(True)
-                item.setFont(COL_NAME, font)
-            self.tree.addTopLevelItem(item)
-            self.tree.setItemWidget(item, COL_MENU, self._menu_button(account.id))
+            item.setToolTip(self._row_tooltip(account, today, now))
+            self.list.addItem(item)
             if account.id == selected:
                 item.setSelected(True)
-        rows = max(1, len(store.accounts))
-        row_height = self.tree.sizeHintForRow(0) if store.accounts else 30
-        self.tree.setFixedHeight(min(320, self.tree.header().sizeHint().height() + row_height * rows + 6))
+        self.list.verticalScrollBar().setValue(scroll)
         self.summary_label.setText(self._summary(len(store.accounts)))
         self.check_btn.setEnabled(not self.manager.busy)
 
+    def _row_tooltip(self, account, today: str, now: float) -> str:
+        lines = [account.name, self._tooltip(account), f"Hôm nay: {account.videos_on(today)} video"]
+        if self.ROTATION_PICK and not getattr(account, "enabled", True):
+            lines.insert(1, "Đang tắt: không xoay vòng, không dùng được (tick ô để bật)")
+        if account.cookie_expires:
+            expires = time.strftime("%d/%m/%y", time.localtime(account.cookie_expires))
+            soon = " (sắp hết hạn, nên cập nhật)" if account.cookie_expires - now < _COOKIE_WARN_SECONDS else ""
+            lines.append(f"Cookie đến: {expires}{soon}")
+        tick = "Ô tick: bật/tắt tài khoản · " if self.ROTATION_PICK else ""
+        lines.append(f"{tick}nhấp đúp: dùng · kéo thả: đổi thứ tự · ⋯ hoặc chuột phải: sửa")
+        return "\n".join(lines)
+
     def _summary(self, total: int) -> str:
-        return f"{self.manager.available_count()}/{total} còn hạn mức tuần" if total else "chưa có tài khoản"
+        if not total:
+            return "chưa có tài khoản"
+        picked = self.manager.rotation_count()
+        if not picked:
+            return "chưa chọn tài khoản nào để xoay vòng"
+        return f"{self.manager.available_count()}/{picked} còn hạn mức tuần" + (f" · bỏ {total - picked}" if picked < total else "")
 
     def _status(self, account: MuseAccount, active: bool, now: float) -> tuple[str, str]:
         """Một dòng gọn theo khuôn `trạng thái · tuần · token`, vd. "Dùng token · mở 21/10 · 18B token".
@@ -207,22 +407,44 @@ class MuseAccountsPanel(QWidget):
         checked = time.strftime("%H:%M %d/%m", time.localtime(account.usage_checked_at)) if account.usage_checked_at else "chưa"
         return f"{self.manager.describe_usage(account)}\nKiểm tra lần cuối: {checked}"
 
-    def _menu_button(self, account_id: str) -> QToolButton:
-        button = QToolButton()
-        button.setText("⋯")
-        button.setAutoRaise(True)
-        button.setStyleSheet("QToolButton { color:#aab5c5; border:0; font-size:16px; } QToolButton:hover { color:#f7f9ff; }")
-        button.clicked.connect(lambda: self._build_menu(account_id).exec(button.mapToGlobal(QPoint(0, button.height()))))
-        return button
-
     def _context_menu(self, pos: QPoint) -> None:
-        item = self.tree.itemAt(pos)
+        item = self.list.itemAt(pos)
         if item is not None:
-            self._build_menu(item.data(COL_ORDER, ID_ROLE)).exec(self.tree.viewport().mapToGlobal(pos))
+            self._build_menu(item.data(ID_ROLE)).exec(self.list.viewport().mapToGlobal(pos))
+
+    def _on_part_clicked(self, account_id: str, part: str, anchor: QPoint) -> None:
+        if part == "menu":
+            menu = self._build_menu(account_id)
+            # Xổ xuống dưới nút, mép phải thẳng nút.
+            menu.exec(anchor - QPoint(menu.sizeHint().width(), 0))
+            return
+        account = self.manager.store.get(account_id)
+        if account is not None:
+            # set_enabled dựng lại danh sách: để sau khi sự kiện chuột xong.
+            enabled = not account.enabled
+            QTimer.singleShot(0, lambda: self.manager.set_enabled(account_id, enabled))
+
+    def _rotation_off(self, account_id: str) -> bool:
+        account = self.manager.store.get(account_id)
+        return self.ROTATION_PICK and account is not None and not getattr(account, "enabled", True)
 
     def _build_menu(self, account_id: str) -> QMenu:
         menu = QMenu(self)
-        menu.addAction("Dùng tài khoản này", lambda: self._use(account_id))
+        # 3. mục đang rê có nền sáng; mục bị tắt mờ đi.
+        menu.setStyleSheet(
+            "QMenu { background:#111a2a; border:1px solid #27364d; border-radius:8px; padding:5px; color:#d6deee; }"
+            "QMenu::item { padding:7px 22px 7px 14px; border-radius:6px; }"
+            "QMenu::item:selected { background:#26364e; color:#f7f9ff; }"
+            "QMenu::item:disabled { color:#4b5668; background:transparent; }"
+            "QMenu::separator { height:1px; background:#27364d; margin:4px 6px; }"
+        )
+        use = menu.addAction("Dùng tài khoản này", lambda: self._use(account_id))
+        if account_id == self.manager.store.current_id:
+            use.setText("Đang dùng tài khoản này")
+            use.setEnabled(False)
+        elif self._rotation_off(account_id):
+            use.setText("Dùng tài khoản này (tick ô để bật)")
+            use.setEnabled(False)
         menu.addAction(self.CHECK_LABEL, lambda: self._check_one(account_id))
         menu.addAction("Cập nhật cookie", lambda: self._update_cookie(account_id))
         menu.addAction("Đổi tên", lambda: self._rename(account_id))
@@ -232,8 +454,8 @@ class MuseAccountsPanel(QWidget):
         return menu
 
     def _selected_id(self) -> str:
-        items = self.tree.selectedItems()
-        return items[0].data(COL_ORDER, ID_ROLE) if items else ""
+        items = self.list.selectedItems()
+        return items[0].data(ID_ROLE) if items else ""
 
     # ---------- lệnh ----------
 
@@ -273,7 +495,7 @@ class MuseAccountsPanel(QWidget):
             self._check_one(account_id)
 
     def _use(self, account_id: str) -> None:
-        if account_id == self.manager.store.current_id or self._blocked():
+        if account_id == self.manager.store.current_id or self._rotation_off(account_id) or self._blocked():
             return
         self.manager.switch_to(account_id, "chọn tay")
         # Đọc lại hạn mức/token của tài khoản vừa chọn (Meta: kiểm tra đăng nhập).
