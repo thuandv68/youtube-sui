@@ -102,6 +102,10 @@ from providers.google_flow.video_workflow import GoogleFlowVideoWorkflow
 
 
 LOGIN_NOT_CHECKED = "not_checked"
+# Tab tạm tắt vì chưa chạy thật được: nút sidebar mờ, không mở được trang (kể cả từ nút ở trang khác).
+DISABLED_PAGES = {"video", "google_flow", "meta_login"}
+DISABLED_PAGE_TIP = "Tạm tắt: chức năng này chưa chạy thật được"
+
 LOGIN_CHECKING = "checking"
 LOGIN_LOGGED_IN = "logged_in"
 LOGIN_NOT_LOGGED_IN = "not_logged_in"
@@ -266,6 +270,7 @@ class MainWindow(QMainWindow):
         self.muse_accounts.log_message.connect(self._append_log)
         self.muse_accounts.accounts_changed.connect(self._on_muse_accounts_changed)
         self.muse_runner.account_gate = self.muse_accounts.gate
+        self.muse_runner.on_unavailable = self.muse_accounts.report_unavailable
         self.muse_runner.video_saved.connect(self.muse_accounts.count_video)
         # Dừng tạo (xong hoặc bấm Dừng): đọc lại token để bảng tài khoản có số sau batch cuối.
         self.muse_runner.running_changed.connect(
@@ -383,6 +388,8 @@ class MainWindow(QMainWindow):
         self._sync_sidebar_selection("search")
 
     def _show_video_page(self, checked: bool = False) -> None:
+        if "video" in DISABLED_PAGES:
+            return
         if hasattr(self, "page_stack"):
             self.page_stack.setCurrentWidget(self.video_page)
         self._sync_sidebar_selection("video")
@@ -400,6 +407,8 @@ class MainWindow(QMainWindow):
             self._open_muse_home()
 
     def _show_meta_login_page(self, checked: bool = False, load_home: bool = True) -> None:
+        if "meta_login" in DISABLED_PAGES:
+            return
         if hasattr(self, "page_stack"):
             self.page_stack.setCurrentWidget(self.meta_login_page)
         self._sync_sidebar_selection("meta_login")
@@ -416,6 +425,8 @@ class MainWindow(QMainWindow):
             self.browser.load_url(ENVATO_HOME_URL)
 
     def _show_google_flow_page(self, checked: bool = False, load_home: bool = True) -> None:
+        if "google_flow" in DISABLED_PAGES:
+            return
         if hasattr(self, "page_stack"):
             self.page_stack.setCurrentIndex(2)
         self._sync_sidebar_selection("google_flow")
@@ -451,6 +462,12 @@ class MainWindow(QMainWindow):
         for key, button in buttons.items():
             if button is None:
                 continue
+            if key in DISABLED_PAGES:
+                button.setEnabled(False)
+                button.setToolTip(DISABLED_PAGE_TIP)
+                dot = getattr(self, {"google_flow": "google_flow_status_dot", "meta_login": "meta_status_dot"}.get(key, ""), None)
+                if dot is not None:
+                    dot.hide()
             is_active = key == active
             button.setChecked(is_active)
             button.setStyleSheet(self._sidebar_button_style(is_active))
@@ -639,6 +656,10 @@ class MainWindow(QMainWindow):
             QPushButton:hover {
                 background:#101827;
                 color:#ffffff;
+            }
+            QPushButton:disabled {
+                background:transparent;
+                color:#4b5668;
             }
         """
 
@@ -868,34 +889,50 @@ class MainWindow(QMainWindow):
             if message and message != "WebSocket server đã dừng":
                 self._append_log("WARN", f"WebSocket extension Google Flow: {message}")
 
-    def _build_muse_login_page(self) -> QWidget:
+    def _account_login_page(self, panel: QWidget, title: QLabel, view: QWidget, actions) -> QWidget:
+        """Tab Đăng nhập Muse/Meta AI: cột tài khoản bên trái (kéo được độ rộng), trình duyệt cao hết cỡ bên phải."""
         wrapper = QFrame()
         wrapper.setStyleSheet("background:#0e1624;")
-        layout = QVBoxLayout(wrapper)
+        layout = QHBoxLayout(wrapper)
         layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(8)
+        layout.setSpacing(0)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(8)
+        splitter.setStyleSheet("QSplitter::handle { background:transparent; }")
+        splitter.addWidget(panel)
 
-        self.muse_accounts_panel = MuseAccountsPanel(self.muse_accounts, lambda: self.muse_runner.running)
-        layout.addWidget(self.muse_accounts_panel)
-
+        browser = QWidget()
+        browser_layout = QVBoxLayout(browser)
+        browser_layout.setContentsMargins(0, 0, 0, 0)
+        browser_layout.setSpacing(6)
         header = QHBoxLayout()
-        header.setSpacing(8)
-        self.muse_browser_title = QLabel("")
-        self.muse_browser_title.setStyleSheet("background:transparent; color:#aab5c5;")
-        header.addWidget(self.muse_browser_title)
-        header.addStretch(1)
-        open_btn = QPushButton("Mở Muse")
-        open_btn.clicked.connect(self._open_muse_home)
-        header.addWidget(open_btn)
-        check_btn = QPushButton("Kiểm tra đăng nhập")
-        check_btn.clicked.connect(self._check_muse_login)
-        header.addWidget(check_btn)
-        layout.addLayout(header)
+        header.setSpacing(6)
+        title.setStyleSheet("background:transparent; color:#aab5c5;")
+        header.addWidget(title, 1)
+        for text, slot in actions:
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            header.addWidget(button)
+        browser_layout.addLayout(header)
+        view.setMinimumHeight(360)
+        view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
+        browser_layout.addWidget(view, 1)
+        splitter.addWidget(browser)
 
-        self.muse_browser_view.setMinimumHeight(360)
-        self.muse_browser_view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
-        layout.addWidget(self.muse_browser_view, 1)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([380, 1320])
+        layout.addWidget(splitter)
         return wrapper
+
+    def _build_muse_login_page(self) -> QWidget:
+        self.muse_accounts_panel = MuseAccountsPanel(self.muse_accounts, lambda: self.muse_runner.running)
+        self.muse_browser_title = QLabel("")
+        return self._account_login_page(
+            self.muse_accounts_panel, self.muse_browser_title, self.muse_browser_view,
+            (("Mở Muse", self._open_muse_home), ("Kiểm tra đăng nhập", self._check_muse_login)),
+        )
 
     def _open_muse_home(self) -> None:
         self._pending_muse_login_check_after_load = True
@@ -909,7 +946,7 @@ class MainWindow(QMainWindow):
             self.muse_browser_title.setText(f"Trình duyệt Muse · {name}")
         total = len(self.muse_accounts_store.accounts)
         if hasattr(self, "muse_page"):
-            self.muse_page.set_account_text(f"Tài khoản: {name} · {self.muse_accounts.available_count()}/{total} còn hạn mức tuần" if total else "")
+            self.muse_page.set_account_text(f"Tài khoản: {name} · {self.muse_accounts.available_count()}/{self.muse_accounts.rotation_count()} còn hạn mức tuần" if total else "")
         # Vừa đổi tài khoản khi đang xem tab Đăng nhập Muse: mở Muse bằng tài khoản mới.
         if hasattr(self, "page_stack") and self.page_stack.currentWidget() is self.muse_login_page:
             if "muse.ai" not in self.muse_browser.current_url():
@@ -977,33 +1014,12 @@ class MainWindow(QMainWindow):
     # ---------- Meta AI: tab đăng nhập (giống Muse) ----------
 
     def _build_meta_login_page(self) -> QWidget:
-        wrapper = QFrame()
-        wrapper.setStyleSheet("background:#0e1624;")
-        layout = QVBoxLayout(wrapper)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(8)
-
         self.meta_accounts_panel = MetaAccountsPanel(self.meta_accounts, lambda: self.meta_runner.running)
-        layout.addWidget(self.meta_accounts_panel)
-
-        header = QHBoxLayout()
-        header.setSpacing(8)
         self.meta_browser_title = QLabel("")
-        self.meta_browser_title.setStyleSheet("background:transparent; color:#aab5c5;")
-        header.addWidget(self.meta_browser_title)
-        header.addStretch(1)
-        open_btn = QPushButton("Mở Meta AI")
-        open_btn.clicked.connect(self._open_meta_home)
-        header.addWidget(open_btn)
-        check_btn = QPushButton("Kiểm tra đăng nhập")
-        check_btn.clicked.connect(self._check_meta_login)
-        header.addWidget(check_btn)
-        layout.addLayout(header)
-
-        self.meta_browser_view.setMinimumHeight(360)
-        self.meta_browser_view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
-        layout.addWidget(self.meta_browser_view, 1)
-        return wrapper
+        return self._account_login_page(
+            self.meta_accounts_panel, self.meta_browser_title, self.meta_browser_view,
+            (("Mở Meta AI", self._open_meta_home), ("Kiểm tra đăng nhập", self._check_meta_login)),
+        )
 
     def _open_meta_home(self) -> None:
         self._pending_meta_login_check_after_load = True

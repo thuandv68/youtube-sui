@@ -26,6 +26,7 @@ LEGACY_PROFILE = "muse_profile"
 PROFILES_DIR = "muse_profiles"
 # Không đọc được ngày đặt lại thì coi hạn mức tuần quay lại sau chừng này.
 WEEK_SECONDS = 7 * 24 * 3600
+RESET_RECHECK_SECONDS = 3600
 
 STATUS_READY = "ready"
 STATUS_WEEKLY_OUT = "weekly_out"
@@ -51,6 +52,8 @@ class MuseAccount:
     cookie_expires: float = 0.0
     videos_day: str = ""
     videos_today: int = 0
+    # Bỏ chọn = không xoay vòng sang tài khoản này (vẫn dùng được khi chọn tay).
+    enabled: bool = True
 
     def weekly_available(self, now: float) -> bool:
         if self.free_percent is None or self.free_percent < 100:
@@ -72,7 +75,7 @@ class MuseAccount:
 
 
 def earliest_reset(accounts: list[MuseAccount]) -> float:
-    resets = [a.free_reset_at for a in accounts if not a.cookie_invalid and a.free_reset_at]
+    resets = [a.free_reset_at for a in accounts if a.enabled and not a.cookie_invalid and a.free_reset_at]
     return min(resets) if resets else 0.0
 
 
@@ -109,6 +112,9 @@ def apply_usage(account: MuseAccount, rows: list[dict], now: float) -> None:
         account.free_percent = _percent(rows[0])
         reset = parse_reset_date(str(rows[0].get("text") or ""), now)
         if account.free_percent is not None and account.free_percent >= 100:
+            # Ngày đặt lại là hôm nay nhưng vẫn 100%: Muse đặt lại theo giờ trong ngày, chưa tới giờ → kiểm tra lại sau 1 giờ.
+            if reset and reset <= now:
+                reset = now + RESET_RECHECK_SECONDS
             account.free_reset_at = reset or (account.free_reset_at if account.free_reset_at > now else now + WEEK_SECONDS)
         else:
             account.free_reset_at = reset

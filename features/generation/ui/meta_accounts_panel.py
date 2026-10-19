@@ -30,6 +30,7 @@ class MetaAccountsPanel(MuseAccountsPanel):
         f"Mỗi tài khoản tối đa {META_DAILY_CAP} video/ngày."
     )
     CHECK_LABEL = "Kiểm tra đăng nhập"
+    ROTATION_PICK = False
 
     manager: MetaAccountManager
 
