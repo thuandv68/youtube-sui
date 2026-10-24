@@ -68,6 +68,9 @@ from features.footage.domain.models import (
 from features.footage.project.recovery_service import clear_recovery, load_recovery, save_recovery
 from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, normalize_source_provider
 from features.footage.application.download_runner import DownloadRunner
+from features.footage.application.envato_session import EnvatoSessionManager
+from features.footage.ui.envato_session_panel import EnvatoSessionPanel
+from providers.stock.envato.session_store import EnvatoSessionStore
 from infrastructure.browser.controller import BrowserController
 from infrastructure.browser.identity import apply_chrome_identity
 from providers.stock.envato.constants import ENVATO_HOME_URL
@@ -226,6 +229,8 @@ class MainWindow(QMainWindow):
 
         self.browser_view = QWebEngineView()
         self.browser = BrowserController(self.browser_view, browser_profile_dir())
+        # Cookie Envato export từ Chrome: browser nhúng khai báo giống Chrome (như Muse/Meta/Flow) cho phiên khớp hơn.
+        apply_chrome_identity(self.browser.profile)
         self.google_flow_browser_view = QWebEngineView()
         self.google_flow_browser = BrowserController(
             self.google_flow_browser_view,
@@ -298,6 +303,11 @@ class MainWindow(QMainWindow):
         self._connect_runner()
         self._connect_downloader()
         self.browser.load_finished.connect(self._maybe_check_login_after_load)
+        # Envato: một tài khoản, đăng nhập bằng file cookie .txt (vẫn đăng nhập tay trong browser được).
+        self.envato_session = EnvatoSessionManager(EnvatoSessionStore(user_data_dir()), self.browser, self)
+        self.envato_session.is_busy = lambda: self.runner.running or self.downloader.running
+        self.envato_session.log_message.connect(self._append_log)
+        self.envato_session.cookies_imported.connect(self._on_envato_cookies_imported)
         self.google_flow_browser.load_finished.connect(self._maybe_check_google_flow_login_after_load)
 
         self._build_ui()
@@ -318,6 +328,9 @@ class MainWindow(QMainWindow):
         self._append_log("INFO", f"Proxy phiên hiện tại: {proxy_summary(self.settings)}.")
         self._set_login_state(LOGIN_NOT_CHECKED)
         self._set_google_flow_login_state(LOGIN_NOT_CHECKED)
+        # Nạp file cookie mới trước khi mở Envato; trên macOS vẫn trì hoãn
+        # việc khởi động renderer cho tới khi user mở đúng trang Envato.
+        self.envato_session.reload_if_changed_on_start()
         # QtWebEngine trên macOS không ổn định nếu trang renderer nặng được tải trong
         # QStackedWidget còn đang ẩn. Chỉ tải Envato sau khi user mở đúng trang đó.
         if sys.platform != "darwin":
@@ -1142,7 +1155,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
 
         steps = (
-            ("1. Đăng nhập Envato", "Vào menu Login Envato, đăng nhập tài khoản và bấm Check Login để xác nhận trạng thái."),
+            ("1. Đăng nhập Envato", "Vào menu Đăng nhập Envato, bấm Chọn file… để nạp file cookie .txt (hoặc đăng nhập tay trong trình duyệt), tool tự kiểm tra đăng nhập."),
             ("2. Nạp CSV", "Quay lại Tìm footage, chọn file CSV project. Queue sẽ hiển thị từng beat cần tìm footage."),
             ("3. Chạy tìm footage", "Bấm Start Search để tool search, gom candidate và chọn result đại diện cho từng dòng."),
             ("4. Tải result", "Nếu bật auto download, tool tải sau mỗi row. Nếu tắt, chọn card trong Result rồi bấm Download."),
@@ -1167,43 +1180,24 @@ class MainWindow(QMainWindow):
         return wrapper
 
     def _build_envato_page(self) -> QWidget:
-        wrapper = QFrame()
-        wrapper.setStyleSheet("background:#0e1624;")
-        layout = QVBoxLayout(wrapper)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(8)
+        """Cột phiên Envato (file cookie) bên trái, browser Envato bên phải (vẫn chạy nền để search/download)."""
+        self.envato_session_panel = EnvatoSessionPanel(self.envato_session)
+        self.envato_session_panel.check_requested.connect(self._check_envato_login)
+        self.envato_session_panel.set_login_state(self.login_state)
+        title = QLabel("Trình duyệt Envato · chạy nền khi search và download")
+        page = self._account_login_page(
+            self.envato_session_panel, title, self.browser_view,
+            (("Mở Envato", lambda: self.browser.load_url(ENVATO_HOME_URL)),
+             ("Kiểm tra đăng nhập", self._check_envato_login),
+             ("Kiểm tra proxy", self._open_proxy_check_page)),
+        )
+        return page
 
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        title = QLabel("Đăng nhập Envato")
-        title.setStyleSheet(SECTION_TITLE_STYLE)
-        header.addWidget(title)
-        header.addStretch(1)
-
-        open_btn = QPushButton("Mở Envato")
-        open_btn.clicked.connect(lambda: self.browser.load_url(ENVATO_HOME_URL))
-        header.addWidget(open_btn)
-
-        check_btn = QPushButton("Kiểm tra đăng nhập")
-        check_btn.clicked.connect(self._check_envato_login)
-        header.addWidget(check_btn)
-
-        proxy_btn = QPushButton("Kiểm tra proxy")
-        proxy_btn.setIcon(QIcon(str(globe_icon_path())))
-        proxy_btn.setIconSize(QSize(16, 16))
-        proxy_btn.clicked.connect(self._open_proxy_check_page)
-        header.addWidget(proxy_btn)
-        layout.addLayout(header)
-
-        hint = QLabel("Đăng nhập Envato ở đây. Khi quay lại Tìm footage, browser vẫn chạy nền để search và download.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("background:transparent; color:#9aa7bd;")
-        layout.addWidget(hint)
-
-        self.browser_view.setMinimumHeight(360)
-        self.browser_view.setStyleSheet("border:1px solid #27364d; border-radius:8px;")
-        layout.addWidget(self.browser_view, 1)
-        return wrapper
+    def _on_envato_cookies_imported(self) -> None:
+        """Cookie mới vừa ghi vào profile: mở lại Envato để trang dùng phiên mới rồi kiểm tra đăng nhập."""
+        self._pending_login_check_after_load = True
+        self._set_login_state(LOGIN_CHECKING)
+        self.browser.load_url(ENVATO_HOME_URL)
 
     def _build_result_panel(self) -> QWidget:
         wrapper = QFrame()
@@ -2319,6 +2313,8 @@ class MainWindow(QMainWindow):
                 self.login_status_btn.setEnabled(True)
         if hasattr(self, "envato_status_dot"):
             self.envato_status_dot.setStyleSheet(f"background:{dot_color}; border-radius:4px;")
+        if hasattr(self, "envato_session_panel"):
+            self.envato_session_panel.set_login_state(state)
         self._refresh_start_enabled()
 
 

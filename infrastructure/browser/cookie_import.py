@@ -35,25 +35,39 @@ class CookieSpec:
 
 
 def parse_cookies(text: str, default_domain: str) -> list[CookieSpec]:
-    """Đọc JSON (mảng cookie export từ extension) hoặc chuỗi `a=b; c=d`."""
-    text = text.strip()
+    """Đọc JSON (mảng cookie export từ extension), cookies.txt (Netscape) hoặc chuỗi `a=b; c=d`."""
+    text = text.lstrip("﻿").strip()
     if not text:
         raise CookieImportError("Chưa dán cookie.")
-    if text[0] in "[{":
+    if _looks_netscape(text):
+        specs = _specs_from_netscape(text)
+    elif text[0] in "[{":
+        specs = [_spec_from_json(item, default_domain) for item in _json_items(text)]
+    else:
+        specs = _specs_from_header(text, default_domain)
+    if not specs:
+        raise CookieImportError("Không đọc được cookie nào.")
+    return specs
+
+
+def _json_items(text: str) -> list[dict]:
+    """Một hoặc nhiều JSON export nối tiếp nhau (vd. export ở tab app.envato.com rồi account.envato.com)."""
+    decoder = json.JSONDecoder()
+    items: list[dict] = []
+    pos = 0
+    while pos < len(text):
         try:
-            data = json.loads(text)
+            data, pos = decoder.raw_decode(text, pos)
         except json.JSONDecodeError as exc:
             raise CookieImportError(f"JSON cookie không hợp lệ: {exc}") from exc
         if isinstance(data, dict):
             data = data.get("cookies", [data])
         if not isinstance(data, list):
             raise CookieImportError("JSON cookie phải là một mảng.")
-        specs = [_spec_from_json(item, default_domain) for item in data if isinstance(item, dict)]
-    else:
-        specs = _specs_from_header(text, default_domain)
-    if not specs:
-        raise CookieImportError("Không đọc được cookie nào.")
-    return specs
+        items.extend(item for item in data if isinstance(item, dict))
+        while pos < len(text) and text[pos] in " \t\r\n,":
+            pos += 1
+    return items
 
 
 def _spec_from_json(item: dict, default_domain: str) -> CookieSpec:
@@ -78,6 +92,52 @@ def _spec_from_json(item: dict, default_domain: str) -> CookieSpec:
         same_site=str(item.get("sameSite") or "").lower(),
         expires=float(expires) if expires is not None else None,
     )
+
+
+_HTTP_ONLY_PREFIX = "#HttpOnly_"
+
+
+def _looks_netscape(text: str) -> bool:
+    """cookies.txt: dòng `domain<TAB>TRUE<TAB>path<TAB>secure<TAB>expires<TAB>name<TAB>value`, dòng `#` là chú thích."""
+    first = text.splitlines()[0]
+    return first.startswith("# Netscape HTTP Cookie File") or first.startswith("# HTTP Cookie File") or (
+        first.count("\t") >= 6 and not first.lstrip().startswith(("[", "{"))
+    )
+
+
+def _specs_from_netscape(text: str) -> list[CookieSpec]:
+    specs = []
+    for raw in text.splitlines():
+        line = raw.strip("\r\n")
+        http_only = line.startswith(_HTTP_ONLY_PREFIX)
+        if http_only:
+            line = line[len(_HTTP_ONLY_PREFIX):]
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            raise CookieImportError(f"Dòng cookies.txt không đủ 7 cột: {raw[:60]}")
+        domain, include_sub, path, secure, expires, name = (p.strip() for p in parts[:6])
+        value = "\t".join(parts[6:]).strip()
+        if not name:
+            continue
+        try:
+            expiry = float(expires)
+        except ValueError:
+            expiry = 0.0
+        # Cột 2 FALSE = cookie chỉ cho đúng host (không có dấu chấm đầu).
+        host_only = include_sub.upper() != "TRUE" and not domain.startswith(".")
+        specs.append(CookieSpec(
+            name=name,
+            value=value,
+            domain=domain,
+            path=path or "/",
+            secure=secure.upper() == "TRUE",
+            http_only=http_only,
+            host_only=host_only,
+            expires=expiry if expiry > 0 else None,
+        ))
+    return specs
 
 
 def _specs_from_header(text: str, default_domain: str) -> list[CookieSpec]:
