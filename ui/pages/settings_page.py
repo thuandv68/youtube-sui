@@ -210,6 +210,7 @@ class SettingsPage(QWidget):
                 photo_search_url_template=self.photo_search_url_edit.text().strip(),
                 pexels_api_key=self.pexels_api_key_edit.toPlainText().strip(),
                 pixabay_api_key=self.pixabay_api_key_edit.text().strip(),
+                dvids_api_key=self.dvids_api_key_edit.text().strip(),
                 auto_download_results=self.auto_download_check.isChecked(),
                 save_downloads_to_database=self.save_database_check.isChecked(),
                 video_size_limit_enabled=self.video_size_limit_check.isChecked(),
@@ -337,6 +338,12 @@ class SettingsPage(QWidget):
         self.pixabay_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         provider_grid.addWidget(self._create_section_label("Pixabay"), 2, 0)
         provider_grid.addWidget(self.pixabay_api_key_edit, 2, 1)
+
+        self.dvids_api_key_edit = QLineEdit()
+        self.dvids_api_key_edit.setPlaceholderText("API key DVIDS Hub")
+        self.dvids_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        provider_grid.addWidget(self._create_section_label("DVIDS Hub"), 3, 0)
+        provider_grid.addWidget(self.dvids_api_key_edit, 3, 1)
         block_layout.addLayout(provider_grid)
         return page
 
@@ -624,6 +631,7 @@ class SettingsPage(QWidget):
         self.photo_search_url_edit.setText(settings.photo_search_url_template)
         self.pexels_api_key_edit.setPlainText(settings.pexels_api_key)
         self.pixabay_api_key_edit.setText(settings.pixabay_api_key)
+        self.dvids_api_key_edit.setText(settings.dvids_api_key)
         self.auto_download_check.setChecked(settings.auto_download_results)
         self.save_database_check.setChecked(settings.save_downloads_to_database)
         self.proxy_socks5_check.setChecked(settings.proxy_socks5_enabled)

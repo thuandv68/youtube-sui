@@ -38,7 +38,7 @@ from features.footage.domain.models import (
     ROW_SKIPPED,
     SearchInputRow,
 )
-from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, normalize_source_provider
+from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, infer_search_provider
 from ui.widgets.follow_scroll import follow_table_row
 
 
@@ -58,6 +58,8 @@ PROVIDER_BADGE_STYLES = {
     "envato": ("ENV", "#082f49", "#bae6fd", "#0284c7"),
     "pexels": ("PEX", "#052e1b", "#bbf7d0", "#16a34a"),
     "pixabay": ("PIX", "#3b2f0b", "#fde68a", "#d97706"),
+    "wikimedia": ("WIKI", "#3b1d52", "#f3d5ff", "#a855f7"),
+    "dvids": ("DVIDS", "#172554", "#dbeafe", "#3b82f6"),
 }
 
 ROW_STATUS_LABELS = {
@@ -209,7 +211,7 @@ class QueueTableController:
 
     @staticmethod
     def row_provider_key(row: SearchInputRow) -> str:
-        return normalize_source_provider(row.provider) or DEFAULT_SOURCE_PROVIDER
+        return infer_search_provider(row.provider, row.visual_query) or DEFAULT_SOURCE_PROVIDER
 
     @staticmethod
     def create_provider_badge(row: SearchInputRow) -> QWidget:

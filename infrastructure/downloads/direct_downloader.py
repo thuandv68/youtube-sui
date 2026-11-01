@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from PySide6.QtCore import QThread, Signal
@@ -15,6 +18,12 @@ from infrastructure.downloads.accelerated_downloader import (
     format_speed,
 )
 from infrastructure.downloads.download_logger import DownloadLogger
+
+
+WIKIMEDIA_MIN_REQUEST_INTERVAL_SECONDS = 2.5
+HTTP_429_MAX_ATTEMPTS = 3
+_wikimedia_request_lock = threading.Lock()
+_last_wikimedia_request_at = 0.0
 
 
 class DirectDownloader(QThread):
@@ -45,29 +54,9 @@ class DirectDownloader(QThread):
         self.request.output_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            request = Request(
-                self.request.url,
-                headers=self._headers(),
-            )
-            opener = (
-                build_opener(ProxyHandler({"http": self.request.proxy_url, "https": self.request.proxy_url}))
-                if self.request.proxy_url
-                else None
-            )
-            with (opener.open(request, timeout=60) if opener else urlopen(request, timeout=60)) as response:
-                total = _safe_int(response.headers.get("Content-Length"))
-                downloaded = 0
-                with output_path.open("wb") as handle:
-                    while True:
-                        if self._cancelled:
-                            raise RuntimeError("download_cancelled")
-                        chunk = response.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        handle.write(chunk)
-                        downloaded += len(chunk)
-                        self._emit_progress(downloaded, total, started_at)
+            self._download_with_retries(output_path, started_at)
         except Exception as exc:
+            output_path.unlink(missing_ok=True)
             message = f"{self.request.beat}: lỗi tải trực tiếp: {exc}"
             self._write_log("ERROR", message)
             self.download_finished.emit(AcceleratedDownloadResult(False, message))
@@ -97,6 +86,48 @@ class DirectDownloader(QThread):
                 exit_code=0,
             )
         )
+
+    def _download_with_retries(self, output_path, started_at: float) -> None:
+        """Retry HTTP 429 và giãn nhịp riêng cho upload.wikimedia.org."""
+        for attempt in range(1, HTTP_429_MAX_ATTEMPTS + 1):
+            if self._cancelled:
+                raise RuntimeError("download_cancelled")
+            try:
+                _wait_for_request_slot(self.request.url)
+                self._download_once(output_path, started_at)
+                return
+            except HTTPError as exc:
+                output_path.unlink(missing_ok=True)
+                if exc.code != 429 or attempt >= HTTP_429_MAX_ATTEMPTS:
+                    raise
+                delay = _retry_after_seconds(exc, attempt)
+                self._write_log(
+                    "WARN",
+                    f"{self.request.beat}: HTTP 429, chờ {delay:.0f}s rồi thử lại "
+                    f"({attempt + 1}/{HTTP_429_MAX_ATTEMPTS})",
+                )
+                _sleep_cancelable(delay, lambda: self._cancelled)
+
+    def _download_once(self, output_path, started_at: float) -> None:
+        request = Request(self.request.url, headers=self._headers())
+        opener = (
+            build_opener(ProxyHandler({"http": self.request.proxy_url, "https": self.request.proxy_url}))
+            if self.request.proxy_url
+            else None
+        )
+        with (opener.open(request, timeout=60) if opener else urlopen(request, timeout=60)) as response:
+            total = _safe_int(response.headers.get("Content-Length"))
+            downloaded = 0
+            with output_path.open("wb") as handle:
+                while True:
+                    if self._cancelled:
+                        raise RuntimeError("download_cancelled")
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    downloaded += len(chunk)
+                    self._emit_progress(downloaded, total, started_at)
 
     def _headers(self) -> dict[str, str]:
         headers = {"User-Agent": self.request.user_agent or "FootageFinderAI/0.1"}
@@ -130,3 +161,32 @@ def _safe_int(value: object) -> int:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _wait_for_request_slot(url: str) -> None:
+    global _last_wikimedia_request_at
+    host = urlsplit(str(url or "")).netloc.lower()
+    if not host.endswith(".wikimedia.org"):
+        return
+    with _wikimedia_request_lock:
+        elapsed = time.monotonic() - _last_wikimedia_request_at
+        if elapsed < WIKIMEDIA_MIN_REQUEST_INTERVAL_SECONDS:
+            time.sleep(WIKIMEDIA_MIN_REQUEST_INTERVAL_SECONDS - elapsed)
+        _last_wikimedia_request_at = time.monotonic()
+
+
+def _retry_after_seconds(exc: HTTPError, attempt: int) -> float:
+    raw = exc.headers.get("Retry-After", "") if exc.headers else ""
+    try:
+        retry_after = float(raw)
+    except (TypeError, ValueError):
+        retry_after = 0.0
+    return max(retry_after, float(5 * attempt))
+
+
+def _sleep_cancelable(seconds: float, is_cancelled) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if is_cancelled():
+            raise RuntimeError("download_cancelled")
+        time.sleep(min(0.25, deadline - time.monotonic()))

@@ -30,7 +30,7 @@ from features.footage.domain.models import (
     SelectionResult,
 )
 from features.footage.domain.rule_scorer import select_candidate_with_rules
-from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, normalize_source_provider, normalize_source_url, resolve_source_provider
+from features.footage.domain.source_provider import DEFAULT_SOURCE_PROVIDER, infer_search_provider, normalize_source_url, resolve_source_provider
 from infrastructure.browser.controller import BrowserController
 from providers.stock.envato.candidate_mapper import parse_candidates
 from providers.stock.envato.constants import (
@@ -41,13 +41,17 @@ from providers.stock.envato.page_extractor import EXTRACT_WITH_DEBUG_SCRIPT, SCR
 from providers.stock.envato.search_url_builder import build_envato_search_url
 from providers.stock.pexels.provider import search_pexels_assets
 from providers.stock.pixabay.provider import search_pixabay_assets
+from providers.stock.wikimedia.provider import search_wikimedia_assets
+from providers.stock.dvids.provider import search_dvids_assets
 from features.footage.storage.asset_library import AssetLibrary
 
 
 PROVIDER_ENVATO = "envato"
 PROVIDER_PEXELS = "pexels"
 PROVIDER_PIXABAY = "pixabay"
-API_SEARCH_PROVIDERS = (PROVIDER_PEXELS, PROVIDER_PIXABAY)
+PROVIDER_WIKIMEDIA = "wikimedia"
+PROVIDER_DVIDS = "dvids"
+API_SEARCH_PROVIDERS = (PROVIDER_PEXELS, PROVIDER_PIXABAY, PROVIDER_WIKIMEDIA, PROVIDER_DVIDS)
 
 # Row mang 1 trong 2 trạng thái này đã có sẵn asset -> bỏ qua khi chạy queue.
 ROW_ASSET_READY_STATUSES = (ROW_ASSET_PREFILLED, ROW_ASSET_DOWNLOADED, ROW_ASSET_REUSED)
@@ -93,6 +97,10 @@ class ProviderSearchWorker(QThread):
                 )
             elif self.provider == PROVIDER_PIXABAY:
                 candidates = search_pixabay_assets(self.row, self.settings, target_count=self.target_count)
+            elif self.provider == PROVIDER_WIKIMEDIA:
+                candidates = search_wikimedia_assets(self.row, self.settings, target_count=self.target_count)
+            elif self.provider == PROVIDER_DVIDS:
+                candidates = search_dvids_assets(self.row, self.settings, target_count=self.target_count)
             else:
                 raise ValueError(f"Provider chưa hỗ trợ API search: {self.provider}")
         except Exception as exc:
@@ -478,7 +486,7 @@ class JobRunner(QObject):
 
     @staticmethod
     def _row_provider(row: SearchInputRow) -> str:
-        return normalize_source_provider(row.provider) or DEFAULT_SOURCE_PROVIDER
+        return infer_search_provider(row.provider, row.visual_query) or DEFAULT_SOURCE_PROVIDER
 
     def _on_page_loaded(self, ok: bool) -> None:
         if not self.running or not self._waiting_for_page:

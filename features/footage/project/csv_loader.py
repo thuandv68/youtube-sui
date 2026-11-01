@@ -6,7 +6,7 @@ import csv
 from pathlib import Path
 
 from features.footage.domain.models import SearchInputRow, new_id
-from features.footage.domain.source_provider import normalize_source_provider
+from features.footage.domain.source_provider import infer_search_provider
 
 
 class CsvLoadError(ValueError):
@@ -72,7 +72,7 @@ def _build_new_format_row(row_number: int, raw: dict[str, str]) -> SearchInputRo
         min_media_length=(raw.get("min_media_length") or "").strip(),
         max_media_length=(raw.get("max_media_length") or "").strip(),
         script="",
-        provider=normalize_source_provider(raw.get("provider")),
+        provider=infer_search_provider(raw.get("provider"), visual_query),
         path=(raw.get("path") or "").strip(),
         asset_id=asset_id,
     )

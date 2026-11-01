@@ -5,6 +5,7 @@
   "photo_search_url_template": "https://app.envato.com/search?term=tiger&itemType=photos&filter.orientation=Landscape",
   "pexels_api_key": "",
   "pixabay_api_key": "",
+  "dvids_api_key": "",
   "auto_download_results": false,
   "video_size_limit_enabled": true,
   "video_max_size_mb": 100,

@@ -19,12 +19,24 @@ SOURCE_PROVIDER_ALIASES = {
     "pixapay": "pixabay",
     "pixabay": "pixabay",
     "pixabay.com": "pixabay",
+    "wiki": "wikimedia",
+    "wikimedia": "wikimedia",
+    "wikimedia commons": "wikimedia",
+    "commons": "wikimedia",
+    "commons.wikimedia.org": "wikimedia",
+    "dvids": "dvids",
+    "dvids hub": "dvids",
+    "dvidshub": "dvids",
+    "dvidshub.net": "dvids",
 }
 
 PROVIDER_DOMAIN_SUFFIXES = (
     ("envato.com", "envato"),
     ("pexels.com", "pexels"),
     ("pixabay.com", "pixabay"),
+    ("commons.wikimedia.org", "wikimedia"),
+    ("upload.wikimedia.org", "wikimedia"),
+    ("dvidshub.net", "dvids"),
 )
 
 
@@ -38,6 +50,17 @@ def normalize_provider(value: object) -> str:
     """Như `normalize_source_provider` nhưng giữ nguyên giá trị gốc nếu không có alias."""
     provider = str(value or "").strip().lower()
     return normalize_source_provider(provider) or provider
+
+
+def infer_search_provider(value: object, visual_query: object = "") -> str:
+    """Chuẩn hoá provider CSV; tự nhận query beatmap khóa đúng file Wikimedia khi cột nguồn trống."""
+    provider = normalize_source_provider(value)
+    if provider:
+        return provider
+    query = str(visual_query or "").strip().lower()
+    if query.startswith("wikimedia commons file:") or query.startswith("commons file:"):
+        return "wikimedia"
+    return ""
 
 
 def detect_source_provider(source_url: str) -> str:

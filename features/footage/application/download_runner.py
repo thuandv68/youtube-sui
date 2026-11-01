@@ -51,6 +51,9 @@ from infrastructure.browser.controller import BrowserController
 from providers.stock.envato.detail_download_clicker import build_detail_download_script
 from providers.stock.pexels.download_selector import select_pexels_download_url
 from providers.stock.pixabay.download_selector import select_pixabay_download_url
+from providers.stock.wikimedia.download_selector import select_wikimedia_download_url
+from providers.stock.wikimedia.client import USER_AGENT as WIKIMEDIA_USER_AGENT
+from providers.stock.dvids.download_selector import select_dvids_download_url
 from infrastructure.proxy.proxy_service import active_local_http_proxy_url
 from features.footage.storage.asset_library import AssetLibrary
 
@@ -60,9 +63,13 @@ ENGINE_DIRECT = "direct"
 
 PROVIDER_PEXELS = "pexels"
 PROVIDER_PIXABAY = "pixabay"
+PROVIDER_WIKIMEDIA = "wikimedia"
+PROVIDER_DVIDS = "dvids"
 DIRECT_DOWNLOAD_SELECTORS = {
     PROVIDER_PEXELS: select_pexels_download_url,
     PROVIDER_PIXABAY: select_pixabay_download_url,
+    PROVIDER_WIKIMEDIA: select_wikimedia_download_url,
+    PROVIDER_DVIDS: select_dvids_download_url,
 }
 
 
@@ -359,7 +366,11 @@ class DownloadRunner(QObject):
         if self._reject_by_size_if_needed(candidate, download_url, provider):
             return
 
-        original_filename = filename_from_url(download_url, candidate.item_type)
+        original_filename = (
+            candidate.title
+            if provider == PROVIDER_WIKIMEDIA and "." in candidate.title
+            else filename_from_url(download_url, candidate.item_type)
+        )
         final_filename = build_download_filename(candidate.beat_id, original_filename, self.output_dir)
         self._active_download_filename = final_filename
         self._active_download_path = self.output_dir / final_filename
@@ -397,6 +408,9 @@ class DownloadRunner(QObject):
     def _try_start_accelerated_url(self, download_url: str, final_filename: str) -> bool:
         if not self._active_candidate or not self.output_dir:
             return False
+        if self._active_source_provider(self._active_candidate) == PROVIDER_WIKIMEDIA:
+            # Wikimedia giới hạn tải dồn; DirectDownloader có throttle + retry 429 riêng.
+            return False
 
         downloader = AcceleratedDownloader(logger=self._download_logger, parent=self)
         if not downloader.is_available():
@@ -417,7 +431,7 @@ class DownloadRunner(QObject):
             filename=final_filename,
             detail_url=candidate_detail_url(self._active_candidate),
             proxy_url=proxy_url,
-            user_agent=self._browser_user_agent(),
+            user_agent=self._direct_download_user_agent(),
             max_connections=(
                 ARIA2_SINGLE_CONNECTION
                 if requires_single_connection(download_url)
@@ -487,7 +501,7 @@ class DownloadRunner(QObject):
             filename=final_filename,
             detail_url=candidate_detail_url(self._active_candidate),
             proxy_url=proxy_url,
-            user_agent=self._browser_user_agent(),
+            user_agent=self._direct_download_user_agent(),
             max_connections=(
                 ARIA2_SINGLE_CONNECTION
                 if requires_single_connection(download_url)
@@ -533,6 +547,11 @@ class DownloadRunner(QObject):
             f"proxy={'on' if proxy_url else 'off'} | file={final_filename}",
         )
         self._notify_transfer_started()
+
+    def _direct_download_user_agent(self) -> str:
+        if self._active_candidate and self._active_source_provider(self._active_candidate) == PROVIDER_WIKIMEDIA:
+            return WIKIMEDIA_USER_AGENT
+        return self._browser_user_agent()
 
     def _on_page_loaded(self, ok: bool) -> None:
         if not self.running or not self._waiting_for_page:

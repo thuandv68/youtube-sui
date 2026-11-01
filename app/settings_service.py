@@ -43,6 +43,7 @@ class AppSettings:
     photo_search_url_template: str = DEFAULT_ENVATO_PHOTO_SEARCH_URL_TEMPLATE
     pexels_api_key: str = ""
     pixabay_api_key: str = ""
+    dvids_api_key: str = ""
     auto_download_results: bool = False
     save_downloads_to_database: bool = True
     video_size_limit_enabled: bool = DEFAULT_VIDEO_SIZE_LIMIT_ENABLED
@@ -111,6 +112,7 @@ def normalize_settings(settings: AppSettings) -> AppSettings:
     # Pexels cho phép nhiều key (mỗi dòng 1 key) để tự xoay vòng khi hết hạn mức.
     settings.pexels_api_key = "\n".join(parse_api_keys(settings.pexels_api_key))
     settings.pixabay_api_key = str(settings.pixabay_api_key or "").strip()
+    settings.dvids_api_key = str(settings.dvids_api_key or "").strip()
     settings.auto_download_results = bool(settings.auto_download_results)
     settings.save_downloads_to_database = bool(settings.save_downloads_to_database)
     settings.video_size_limit_enabled = bool(settings.video_size_limit_enabled)

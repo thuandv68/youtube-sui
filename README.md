@@ -10,7 +10,7 @@ App có menu riêng cho Tìm footage, Tạo video VEO3, Tạo video Muse/Meta, �
 
 - Import CSV request theo beat.
 - Tìm footage hỗ trợ `item_type=footage` và `item_type=image`; row `item_type=veo3` do trang "Tạo video VEO3" xử lý (lưu vào thư mục `footage/` cạnh CSV, tên file là mã asset). Trang "Tạo video Muse/Meta" cũng đọc các row `item_type=veo3` nhưng tạo video qua chat muse.ai và/hoặc meta.ai (chạy song song được), ghi `provider=muse` hoặc `provider=meta`; row nào đã có file `footage/<asset_id>.mp4` thì bỏ qua, nên hai trang không tạo trùng.
-- Search theo `visual_query` qua Envato, Pexels hoặc Pixabay tùy `provider`/settings.
+- Search theo `visual_query` qua Envato, Pexels, Pixabay hoặc Wikimedia Commons tùy `provider`/settings.
 - Với video, app tự áp `min_media_length` và `max_media_length` theo từng row CSV.
 - Gom top candidate theo setting; OpenAI API scoring mặc định dùng text metadata, chỉ gửi thumbnail `detail=low` khi bật tùy chọn chấm thumbnail.
 - Có thể tự download ngay sau khi chọn xong từng row, hoặc download thủ công các card đang tick trong Result.
@@ -31,7 +31,9 @@ asset_id,item_type,visual_query,min_media_length,max_media_length,avoid,provider
 - `min_media_length`, `max_media_length`: filter thời lượng cho video.
 - `avoid`: nội dung cần tránh khi scoring.
 - `beat_id` và `script`: nếu có trong CSV thì tool bỏ qua, không dùng để định danh hay search.
-- `provider`: app tự điền sau khi asset sẵn sàng, ví dụ `envato`, `pexels`, `pixabay`, `muse`, `meta`.
+- `provider`: app tự điền sau khi asset sẵn sàng, ví dụ `envato`, `pexels`, `pixabay`, `wikimedia`, `dvids`, `muse`, `meta`.
+- Ảnh tham chiếu Muse: thêm cột `ref` (hoặc `reference`) với đường dẫn ảnh; tương thích file cũ ghi
+  `ref/...png` trong cột `path`. App tự gắn ảnh vào tin Muse và gửi riêng prompt đó.
 - `path`: app tự điền đường dẫn tuyệt đối tới file asset; nếu xóa `path`, row sẽ được tìm/tải lại.
 
 ## Settings
@@ -45,6 +47,8 @@ Nhóm `Provider`:
 - `Pexels API key`: dùng khi CSV có `provider=pexels`. Nhập **mỗi dòng 1 key** — app theo dõi cả
   hạn mức giờ (200/giờ) lẫn hạn mức tháng của từng key và tự chuyển sang key kế tiếp khi sắp hết.
 - `Pixabay API key`: dùng khi CSV có `provider=pixabay`.
+- Wikimedia Commons không cần API key; dùng `provider=wikimedia` với `item_type=image`.
+- `DVIDS API key`: dùng khi CSV có `provider=dvids`; hỗ trợ ảnh và video từ DVIDS Hub.
 - `Chấm điểm AI`: API key, model, retry; tùy chọn chấm thumbnail sẽ gửi ảnh cho OpenAI API và có thể tốn thêm chi phí khoảng gấp 5 lần.
 - `Proxy SOCKS5`: host, port, username, password; có thể paste dạng `host:port:username:password`.
 - `Download`: bật/tắt tự động download, giới hạn dung lượng video, và tùy chọn lưu/reuse asset qua database.
@@ -56,7 +60,7 @@ Khi chạy, app chỉ thay query param `term` bằng `visual_query`; các filter
 1. User login Envato trong browser nhúng.
 2. Import CSV.
 3. App chạy lần lượt từng row.
-4. Mỗi row gom candidate từ provider tương ứng. Envato lấy title/thumbnail/video preview ngay từ trang kết quả search, chưa cần mở detail.
+4. Mỗi row gom candidate từ provider tương ứng. Envato lấy title/thumbnail/video preview ngay từ trang kết quả search; Wikimedia lấy thumbnail, file gốc và metadata giấy phép qua MediaWiki API.
 5. App chọn 1 candidate bằng AI scoring hoặc rule-based scoring; nếu bật chấm thumbnail, OpenAI API gửi thumbnail hợp lệ với `detail=low`, text payload chỉ gồm `id/title`.
 6. Card được chọn hiển thị trong Result và lưu vào recovery (để phục hồi nếu app tắt/crash giữa chừng).
 7. Nếu bật lưu database, app kiểm tra SQLite theo `source_provider + source_url` để reuse trước khi download.
@@ -127,7 +131,7 @@ App tổ chức thành các module Python chính:
 | `features/footage/` | Feature đang hoạt động: domain, search/download orchestration, CSV/recovery, asset library, AI scoring và UI footage |
 | `features/generation/` | Tạo video AI từ các row `veo3`: trang "Tạo video VEO3" (khung hàng đợi/recovery, chưa có cơ chế tạo, có chế độ test) và "Tạo video Muse" (muse.ai); tạo ảnh chưa làm |
 | `features/video_builder/` | Boundary dành cho feature dựng video sẽ tích hợp sau |
-| `providers/stock/` | Adapter nguồn stock: Envato, Pexels, Pixabay và helper dùng chung |
+| `providers/stock/` | Adapter nguồn stock: Envato, Pexels, Pixabay, Wikimedia Commons và helper dùng chung |
 | `providers/google_flow/` | Google Flow: đăng nhập (vẫn nối trong `ui/main_window.py`), WebSocket extension và RPC tạo video |
 | `providers/meta_ai/` | meta.ai: điều khiển chat qua DOM (chế độ Suy nghĩ, gửi batch prompt, chờ video, tải file) trên cửa sổ ẩn, mỗi tài khoản một profile |
 | `providers/muse/` | muse.ai: điều khiển chat qua DOM (gửi prompt, chờ video, đọc blob) trên cửa sổ ẩn dùng chung profile Muse |

@@ -9,7 +9,7 @@ Tài liệu này mô tả cấu trúc source code và luồng xử lý hiện t�
 Footage Finder AI là desktop app local dùng để:
 
 - Import CSV project theo từng beat.
-- Tìm asset theo `visual_query` qua Envato, Pexels hoặc Pixabay.
+- Tìm asset theo `visual_query` qua Envato, Pexels, Pixabay hoặc Wikimedia Commons.
 - Hỗ trợ CSV `footage` và `image` (runtime nội bộ vẫn map về `stock-video` và `photos`).
 - Bỏ qua row có `item_type=veo3` hoặc `itemType=veo3`.
 - Chọn 1 card đại diện cho mỗi beat bằng AI scoring hoặc rule-based scoring.
@@ -51,6 +51,7 @@ Nhóm Provider:
 - `URL photo template`: URL search ảnh, app chỉ thay query param `term`.
 - `Pexels API key`: key dùng cho Pexels API khi CSV yêu cầu `provider=pexels`.
 - `Pixabay API key`: key dùng cho Pixabay API khi CSV yêu cầu `provider=pixabay`.
+- `DVIDS API key`: key dùng cho Search/Asset API khi CSV yêu cầu `provider=dvids`.
 
 Nhóm Proxy:
 
@@ -134,6 +135,19 @@ Pixabay dùng khi CSV có `provider=pixabay`.
   mỗi provider chỉ cần cấp hàm gọi API, hàm map candidate và cách nhận biết còn trang sau.
 - `providers/stock/shared/candidate_utils.py`: `to_float`, `title_from_url`, `candidate_asset`.
 - `features/footage/domain/media_filters.py`: `is_landscape_16_9`, `duration_in_range`, `check_remote_file_size`.
+
+## 4.4. Wikimedia Commons Provider
+
+Module `providers/stock/wikimedia/` gọi MediaWiki API và chỉ xử lý ảnh. CSV đặt
+`provider=wikimedia`, `item_type=image`; provider không cần API key. Query thông thường tìm trong
+namespace File. Query dạng `Wikimedia Commons File:<tên file> — <mô tả>` khóa đúng file đã chọn.
+Candidate giữ URL trang Commons, URL ảnh gốc, thumbnail, kích thước, tác giả và giấy phép; download
+dùng ảnh Commons scale tối đa 1920px để đủ Full HD nhưng không gây tải dồn file gốc lên máy chủ.
+
+## 4.5. DVIDS Hub Provider
+
+Module `providers/stock/dvids/` gọi API chính thức của DVIDS Hub. CSV đặt `provider=dvids`;
+hỗ trợ cả ảnh và video, sau search sẽ gọi Asset API để lấy ảnh gốc hoặc MP4 tải trực tiếp.
 
 ## 5. Chọn Card
 
