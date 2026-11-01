@@ -109,6 +109,51 @@ return reply(true, "submitted", "");
 """)
 
 
+def attach_files_js(files: list[dict[str, str]]) -> str:
+    """Nạp ảnh thẳng vào input file của Muse, không mở hộp chọn file của hệ điều hành."""
+    return _wrap(f"const incoming = {json.dumps(files)};\n" + r"""
+const allInputs = [...document.querySelectorAll('input[type="file"]')];
+const input = allInputs.find((el) => {
+  const accept = clean(el.accept).toLowerCase();
+  return !accept || accept.includes("image") || accept.includes("png") || accept.includes("jpeg") || accept.includes("webp");
+});
+if (!input) return reply(false, "no_file_input", "Không thấy ô nhận file ảnh của Muse");
+const transfer = new DataTransfer();
+for (const item of incoming) {
+  const binary = atob(item.data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  transfer.items.add(new File([bytes], item.name, { type: item.mime, lastModified: Date.now() }));
+}
+input.files = transfer.files;
+input.dispatchEvent(new Event("input", { bubbles: true }));
+input.dispatchEvent(new Event("change", { bubbles: true }));
+return reply(true, "files_attached", "", {
+  count: transfer.files.length, accept: input.accept || "", multiple: Boolean(input.multiple),
+});
+""")
+
+
+def attachment_state_js(expected: int) -> str:
+    """Trạng thái thumbnail/upload ảnh trong composer sau khi file picker nhận file."""
+    return _wrap(f"const expected = {int(expected)};\n" + r"""
+const box = composer();
+const root = box && (
+  box.closest("form") || box.closest('[data-hatch-composer-input-row]')?.parentElement || box.parentElement
+);
+if (!root) return reply(false, "no_composer", "Không thấy ô nhập tin của Muse");
+const fileCount = [...root.querySelectorAll('input[type="file"]')]
+  .reduce((total, input) => total + ((input.files || {}).length || 0), 0);
+const previews = root.querySelectorAll(
+  'img[src^="blob:"], img[src^="data:"], [data-hatch-attachment], [data-testid*="attachment"], [data-testid*="upload-preview"]'
+).length;
+const busy = Boolean(root.querySelector('[aria-busy="true"], [role="progressbar"], [data-state="uploading"]'));
+return reply(true, "attachment_state", "", {
+  file_count: fileCount, previews, busy, ready: !busy && Math.max(fileCount, previews) >= expected,
+});
+""")
+
+
 def count_js(key: str) -> str:
     """Số tin người dùng khớp khóa: tăng lên sau khi gửi = Muse đã nhận tin."""
     return _wrap(f"const key = {json.dumps(key)};\n" + r"""

@@ -177,6 +177,8 @@ class VideoJob:
     expected_seconds: int = 60
     label: str = ""
     media: dict[str, object] = field(default_factory=dict)
+    # Ảnh gắn kèm khi gửi prompt lên Muse. Đường dẫn đã được resolve tuyệt đối lúc đọc CSV.
+    reference_paths: list[str] = field(default_factory=list)
     # Người dùng đã xác nhận tạo lại dù asset còn trong file inflight (có thể đã có video trên Flow).
     allow_resubmit: bool = False
 

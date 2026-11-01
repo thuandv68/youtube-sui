@@ -13,8 +13,10 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import mimetypes
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
@@ -42,6 +44,9 @@ FILL_TO_SUBMIT_MS = 500
 SEND_CONFIRM_SEC = 25
 SUBMIT_ATTEMPTS = 6
 SUBMIT_RETRY_MS = 1500
+ATTACH_TIMEOUT_SEC = 45
+ATTACH_RETRY_MS = 500
+ATTACH_FALLBACK_WAIT_MS = 3000
 DOWNLOAD_TIMEOUT_SEC = 120
 CHUNK_CHARS = 1024 * 1024
 USAGE_TIMEOUT_SEC = 8
@@ -374,6 +379,71 @@ class MuseClient(QObject):
             self.run(self.scripts.count_js(key), on_confirm)
 
         self.run(self.scripts.count_js(key), on_count)
+
+    def send_message_with_attachments(
+        self,
+        message: str,
+        key: str,
+        paths: list[str],
+        callback: Callable[[bool, str], None],
+    ) -> None:
+        """Nạp ảnh trực tiếp vào composer Muse rồi gửi tin, không mở file picker."""
+        files = [str(Path(path).resolve()) for path in paths]
+        missing = [path for path in files if not Path(path).is_file()]
+        if missing:
+            callback(False, "Không tìm thấy ảnh ref: " + ", ".join(missing))
+            return
+        if not files:
+            self.send_message(message, key, callback)
+            return
+        deadline = time.time() + ATTACH_TIMEOUT_SEC
+        attached_at = {"value": 0.0}
+        encoded = [
+            {
+                "name": Path(path).name,
+                "mime": mimetypes.guess_type(path)[0] or "image/png",
+                "data": base64.b64encode(Path(path).read_bytes()).decode("ascii"),
+            }
+            for path in files
+        ]
+
+        def fail(text: str) -> None:
+            self.diag.emit(f"gắn ảnh lỗi: {text}")
+            callback(False, text)
+
+        def on_attached(result: dict[str, Any] | None, error: str) -> None:
+            if error or not (result or {}).get("ok"):
+                fail(error or str((result or {}).get("message") or "Muse không nhận ảnh ref"))
+                return
+            attached_at["value"] = time.time()
+            QTimer.singleShot(ATTACH_RETRY_MS, wait_ready)
+
+        def wait_ready() -> None:
+            self.run(self.scripts.attachment_state_js(len(files)), on_attachment_state)
+
+        def on_attachment_state(result: dict[str, Any] | None, error: str) -> None:
+            data = (result or {}).get("data") if isinstance((result or {}).get("data"), dict) else {}
+            if not error and (result or {}).get("ok") and data.get("ready"):
+                self.diag.emit(f"ảnh ref đã sẵn sàng: {', '.join(Path(path).name for path in files)}")
+                self.send_message(message, key, callback)
+                return
+            if time.time() > deadline:
+                fail(error or "Muse tải ảnh ref quá lâu")
+                return
+            # Một số phiên bản Muse không gắn data attribute cho thumbnail. Composer đã nhận file
+            # và DOM không báo đang upload thì chờ ngắn rồi gửi; nút Gửi vẫn tự khóa nếu upload chưa xong.
+            fallback_elapsed = time.time() - attached_at["value"] >= ATTACH_FALLBACK_WAIT_MS / 1000
+            if attached_at["value"] and fallback_elapsed and not data.get("busy"):
+                self.diag.emit("không đọc được thumbnail ảnh ref; tiếp tục sau thời gian chờ an toàn")
+                self.send_message(message, key, callback)
+                return
+            QTimer.singleShot(ATTACH_RETRY_MS, wait_ready)
+
+        self.run(
+            self.scripts.attach_files_js(encoded),
+            on_attached,
+            timeout_ms=ATTACH_TIMEOUT_SEC * 1000,
+        )
 
     def poll(self, key: str, callback: ResultCallback) -> None:
         self.remember_chat_url()

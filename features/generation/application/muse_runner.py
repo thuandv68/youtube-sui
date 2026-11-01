@@ -41,6 +41,7 @@ from features.generation.domain.muse import (
     MUSE_BATCH_DEFAULT,
     MUSE_BATCH_MAX,
     MUSE_BATCH_MIN,
+    MUSE_PROVIDER,
     build_muse_message,
     prompt_match_key,
 )
@@ -76,6 +77,46 @@ POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|r
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
 
 
+def _reference_signature(job: VideoJob) -> tuple[str, ...]:
+    """Khóa ổn định cho một bộ ảnh ref; thứ tự khai báo không làm tách batch."""
+    return tuple(
+        sorted(
+            {
+                os.path.normcase(os.path.realpath(str(path)))
+                for path in job.reference_paths
+                if str(path).strip()
+            }
+        )
+    )
+
+
+def _take_muse_batch_jobs(queue: list[VideoJob], limit: int) -> list[VideoJob]:
+    """Lấy prefix an toàn: không-ref đi cùng không-ref, cùng bộ ref đi cùng nhau.
+
+    Không vượt qua ranh giới đổi ref để một attachment không bị áp nhầm sang prompt khác.
+    """
+    window = queue[: max(1, int(limit))]
+    if not window:
+        return []
+    signature = _reference_signature(window[0])
+    jobs: list[VideoJob] = []
+    for job in window:
+        if _reference_signature(job) != signature:
+            break
+        jobs.append(job)
+    return jobs
+
+
+def _shared_reference_paths(jobs: list[VideoJob]) -> list[str]:
+    """Trả ảnh gắn một lần cho batch khi mọi prompt dùng cùng đúng một bộ ref."""
+    if not jobs or not jobs[0].reference_paths:
+        return []
+    signature = _reference_signature(jobs[0])
+    if not signature or any(_reference_signature(job) != signature for job in jobs[1:]):
+        return []
+    return list(jobs[0].reference_paths)
+
+
 def _guarded(method):
     """Callback từ Qt: lỗi Python bất ngờ ghi vào file log thay vì mất trong stderr."""
 
@@ -95,6 +136,9 @@ class MuseClientLike(Protocol):
     def ensure_ready(self, callback: Any) -> None: ...  # noqa: E704
     def open_new_chat(self, callback: Any) -> None: ...  # noqa: E704
     def send_message(self, message: str, key: str, callback: Any) -> None: ...  # noqa: E704
+    def send_message_with_attachments(
+        self, message: str, key: str, paths: list[str], callback: Any
+    ) -> None: ...  # noqa: E704
     def poll(self, key: str, callback: Any) -> None: ...  # noqa: E704
     def download_video(self, key: str, index: int, callback: Any) -> None: ...  # noqa: E704
 
@@ -367,8 +411,21 @@ class MuseRunner(QObject):
             self._give_up(f"Không dùng được {self.spec.name}: {message}")
             return
         size = self.batch_size if self._chat_batch_mode else 1
-        jobs = self._queue[:size]
-        del self._queue[:size]
+        if self.spec.provider != MUSE_PROVIDER:
+            # Meta AI chưa có luồng gắn file. Khi chạy song song, để nguyên job có ref cho Muse
+            # và lấy các job chữ ở phía sau hàng đợi; chế độ chỉ Meta thì báo rõ thay vì gửi sai.
+            jobs = [job for job in self._queue if not job.reference_paths][:size]
+            if not jobs:
+                self._give_up(f"{self.spec.name} không hỗ trợ ảnh ref; hãy chọn Muse cho các dòng có ref.")
+                return
+            for job in jobs:
+                self._queue.remove(job)
+            self._submit(jobs)
+            return
+        # Chỉ gom các prompt liên tiếp dùng cùng một bộ ref. Khi ref đổi, tách tin để Muse không
+        # áp nhầm attachment; các prompt không ref vẫn batch riêng như trước.
+        jobs = _take_muse_batch_jobs(self._queue, size)
+        del self._queue[: len(jobs)]
         self._submit(jobs)
 
     def _submit(self, jobs: list[VideoJob]) -> None:
@@ -406,11 +463,22 @@ class MuseRunner(QObject):
             self.job_changed.emit(job)
         ids = ", ".join(job.asset_id for job in jobs)
         name = self.spec.name
-        self._log("INFO", f"Gửi {ids} lên {name}." if len(jobs) == 1 else f"Gửi batch {len(jobs)} prompt lên {name}: {ids}.")
+        references = _shared_reference_paths(jobs) if self.spec.provider == MUSE_PROVIDER else []
+        ref_note = f" kèm ảnh ref {', '.join(Path(path).name for path in references)}" if references else ""
+        self._log(
+            "INFO",
+            f"Gửi {ids} lên {name}{ref_note}."
+            if len(jobs) == 1
+            else f"Gửi batch {len(jobs)} prompt lên {name}{ref_note}: {ids}.",
+        )
         rows = ",".join(str(job.row_number) for job in jobs)
         self._diag(f"send {ids} rows={rows} key={self._key!r} message={compact(message)}")
         batch = self._batch
-        self.client.send_message(message, self._key, lambda ok, error: self._on_sent(batch, ok, error))
+        callback = lambda ok, error: self._on_sent(batch, ok, error)
+        if references:
+            self.client.send_message_with_attachments(message, self._key, references, callback)
+        else:
+            self.client.send_message(message, self._key, callback)
 
     @_guarded
     def _on_sent(self, batch: list[VideoJob], ok: bool, error: str) -> None:

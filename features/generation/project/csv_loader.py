@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import re
 from pathlib import Path
 
 from features.generation.domain.models import JOB_DONE, VideoJob
@@ -17,6 +18,9 @@ ITEM_TYPE_COLUMNS = ("item_type", "itemType", "itemtype")
 VEO3_ITEM_TYPE = "veo3"
 # Video VEO3 nằm chung thư mục footage cạnh CSV, giống module Tìm footage.
 OUTPUT_DIR_NAME = "footage"
+REFERENCE_COLUMNS = ("ref", "reference", "reference_image", "reference_images")
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+VIDEO_SUFFIXES = {".mp4", ".webm", ".mov", ".m4v"}
 
 
 def output_dir_for_csv(csv_path: str | Path) -> Path:
@@ -58,8 +62,15 @@ def load_veo3_jobs(path: str | Path) -> list[VideoJob]:
             prompt = (raw.get("visual_query") or "").strip()
             if not asset_id or not prompt:
                 continue
-            job = VideoJob(index=len(jobs) + 1, row_number=row_number, asset_id=asset_id, prompt=prompt)
-            existing = _existing_video(csv_path, asset_id, (raw.get("path") or "").strip())
+            recorded = (raw.get("path") or "").strip()
+            job = VideoJob(
+                index=len(jobs) + 1,
+                row_number=row_number,
+                asset_id=asset_id,
+                prompt=prompt,
+                reference_paths=_reference_paths(csv_path, raw, recorded),
+            )
+            existing = _existing_video(csv_path, asset_id, recorded)
             if existing:
                 job.status = JOB_DONE
                 job.path = existing
@@ -71,10 +82,42 @@ def load_veo3_jobs(path: str | Path) -> list[VideoJob]:
 
 
 def _existing_video(csv_path: Path, asset_id: str, recorded: str) -> str:
-    if recorded and Path(recorded).is_file():
-        return recorded
+    # `path=ref/foo.png` là ảnh đầu vào cho Muse, không phải asset video đã hoàn tất.
+    if recorded and Path(recorded).suffix.lower() in VIDEO_SUFFIXES:
+        path = Path(recorded).expanduser()
+        candidates = [path] if path.is_absolute() else [csv_path.parent / path, path]
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate.resolve())
     default = video_path_for(csv_path, asset_id)
     return str(default) if default.is_file() else ""
+
+
+def _reference_paths(csv_path: Path, raw: dict[str, str], recorded: str) -> list[str]:
+    """Đọc ảnh ref từ cột `ref`/`reference`; tương thích CSV hiện tại dùng `path=ref/...`.
+
+    Đường dẫn `ref/foo.png` trong CSV nằm ở thư mục project (cạnh `beats/`), nên thử cả
+    thư mục chứa CSV và thư mục cha của nó. Giữ cả đường dẫn chưa tồn tại để runner báo lỗi rõ ràng.
+    """
+    values = [raw.get(name) or "" for name in REFERENCE_COLUMNS]
+    if Path(recorded).suffix.lower() in IMAGE_SUFFIXES:
+        values.append(recorded)
+    result: list[str] = []
+    for value in values:
+        for item in re.split(r"[;|\n]+", value):
+            item = item.strip()
+            if not item or Path(item).suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            path = Path(item).expanduser()
+            if path.is_absolute():
+                resolved = path.resolve()
+            else:
+                candidates = [csv_path.parent / path, csv_path.parent.parent / path]
+                resolved = next((p.resolve() for p in candidates if p.is_file()), candidates[0].resolve())
+            text = str(resolved)
+            if text not in result:
+                result.append(text)
+    return result
 
 
 def _item_type(raw: dict[str, str]) -> str:

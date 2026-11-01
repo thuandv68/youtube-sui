@@ -10,6 +10,11 @@ Trạng thái:
   - "Tùy chọn → Chế độ test" đổi sang backend giả lập (`testing/mock_backend.py`) để thử luồng phía app.
   - Kiểm thử tích hợp hiện dùng transport giả; cần cấu hình API/session và extension để chạy thật.
 - **Tạo video Muse đã triển khai** (trang "Tạo video Muse", `application/muse_runner.py`, `ui/muse_page.py`, rule thuần ở `domain/muse.py`).
+  - Ảnh tham chiếu: dòng `veo3` có cột `ref`/`reference` trỏ tới ảnh, hoặc CSV cũ dùng
+    `path=ref/ten-anh.png`, sẽ tự gắn ảnh vào composer Muse trước khi gửi prompt. Đường dẫn tương đối
+    được tìm từ thư mục CSV rồi thư mục project cha (ví dụ CSV ở `beats/`, ảnh ở `ref/`). Các prompt
+    liên tiếp dùng cùng đúng một bộ ảnh ref được gom chung theo cài đặt số prompt/tin; đổi ref hoặc
+    chuyển giữa có-ref/không-ref thì tự tách batch để không ghép nhầm ảnh.
   - Đọc cùng các dòng `item_type=veo3`. Mỗi lần gửi 1 prompt; prompt nào chưa có "Tạo video 16:9" thì thêm tiền tố này vào đầu.
   - Chờ video trong câu trả lời, đọc blob rồi lưu `footage/<asset_id>.mp4` và ghi `provider=muse`.
   - Mỗi lần chạy mở đoạn chat mới (`/thread/new`), cứ 12 video lại đổi đoạn chat. Tin đầu của mỗi đoạn chat nhắc lại quy tắc.
