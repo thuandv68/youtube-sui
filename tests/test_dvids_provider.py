@@ -54,6 +54,23 @@ class DvidsProviderTests(unittest.TestCase):
         self.assertEqual(len(candidates), 1)
         self.assertEqual(select_dvids_download_url(candidates[0]), hd)
 
+    def test_extracts_exact_asset_id_from_beatmap_query(self) -> None:
+        from providers.stock.dvids.provider import extract_exact_dvids_asset_id
+        self.assertEqual(extract_exact_dvids_asset_id("DVIDS image 3473961 \u201cJavelin\u201d (2017) \u2014 close-up"), "image:3473961")
+        self.assertEqual(extract_exact_dvids_asset_id("DVIDS video 960205 \u2014 Marine firing"), "video:960205")
+        self.assertEqual(extract_exact_dvids_asset_id("https://www.dvidshub.net/video/960205/marine"), "video:960205")
+        self.assertEqual(extract_exact_dvids_asset_id("M3 Stuart tank"), "")
+
+    def test_exact_video_skips_duration_filter(self) -> None:
+        response = {"results": [{"id": "video:2", "_asset_detail": {
+            "id": "video:2", "title": "Javelin live fire", "type": "video",
+            "url": "https://www.dvidshub.net/video/2/x", "duration": 67,
+            "files": [{"src": "https://example.test/1080.mp4", "type": "video/mp4", "width": 1920, "height": 1080}],
+        }}]}
+        row = self._row("stock-video"); row.min_media_length, row.max_media_length = "8", "15"
+        self.assertEqual(len(map_dvids_candidates(response, row)), 0)
+        self.assertEqual(len(map_dvids_candidates(response, row, check_duration=False)), 1)
+
     def test_provider_aliases_and_domain_detection(self) -> None:
         self.assertEqual(normalize_source_provider("DVIDS Hub"), "dvids")
         self.assertEqual(detect_source_provider("https://media.dvidshub.net/video/file.mp4"), "dvids")

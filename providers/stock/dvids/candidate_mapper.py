@@ -14,6 +14,7 @@ def map_dvids_candidates(
     row: SearchInputRow,
     limit: int = 10,
     searched_query: str | None = None,
+    check_duration: bool = True,
 ) -> list[StockCandidate]:
     results = raw_response.get("results") if isinstance(raw_response, dict) else None
     if not isinstance(results, list) or limit <= 0:
@@ -28,7 +29,7 @@ def map_dvids_candidates(
         candidate = _map_asset(asset, summary, row, active_query)
         if not candidate or not select_dvids_download_url(candidate):
             continue
-        if candidate.item_type == "stock-video" and not duration_in_range(
+        if check_duration and candidate.item_type == "stock-video" and not duration_in_range(
             asset.get("duration"), row.min_media_length, row.max_media_length
         ):
             continue
