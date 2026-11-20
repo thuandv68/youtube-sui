@@ -95,6 +95,40 @@ return reply(true, "filled", "", { length: box.value.length });
 """)
 
 
+def attach_js(files: list[dict]) -> str:
+    """Đính kèm ảnh vào ô nhập: dựng File từ base64, gán vào input[type=file] ẩn cạnh ô nhập rồi phát `change`.
+
+    `files`: [{name, mime, b64}]. Khảo sát trang thật 2026-11-20: trong [data-hatch-composer-chrome] có
+    <input type="file" multiple class="sr-only"> (nút "Đính kèm file" chỉ bấm vào input này).
+    """
+    return _wrap(f"const files = {json.dumps(files)};\n" + r"""
+const chrome = document.querySelector("[data-hatch-composer-chrome]") || document;
+const input = chrome.querySelector('input[type="file"]') || document.querySelector('input[type="file"]');
+if (!input) return reply(false, "no_file_input", "Không thấy ô chọn file của Muse");
+const dt = new DataTransfer();
+for (const f of files) {
+  const bin = atob(f.b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  dt.items.add(new File([u8], f.name, { type: f.mime }));
+}
+input.files = dt.files;
+input.dispatchEvent(new Event("input", { bubbles: true }));
+input.dispatchEvent(new Event("change", { bubbles: true }));
+return reply(true, "attached", "", { count: dt.files.length });
+""")
+
+
+ATTACH_STATE_JS = _wrap(r"""
+// Ảnh đã đính kèm hiện thành ô xem trước trong khung ô nhập; đang tải lên thì có thanh tiến trình / aria-busy.
+const chrome = document.querySelector("[data-hatch-composer-chrome]");
+if (!chrome) return reply(false, "no_composer", "Không thấy khung ô nhập của Muse");
+const imgs = [...chrome.querySelectorAll("img")].filter((i) => i.getBoundingClientRect().width > 0).length;
+const busy = chrome.querySelectorAll('[role="progressbar"], [aria-busy="true"]').length;
+return reply(true, "attach_state", "", { images: imgs, busy, html: chrome.outerHTML.slice(0, 3000) });
+""")
+
+
 def submit_js(message: str) -> str:
     """Bấm Gửi khi ô nhập đúng là tin cần gửi (tránh gửi nhầm nội dung khác)."""
     return _wrap(f"const message = {json.dumps(message)};\n" + r"""

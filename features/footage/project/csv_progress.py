@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.atomic_io import write_text_atomic
 from app.paths import user_data_dir
 from features.footage.domain.models import (
     CANDIDATE_REUSED,
@@ -90,10 +91,7 @@ class CsvProgress:
             "filled_rows": self.filled_rows,
         }
         try:
-            state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = state_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(state_file)
+            write_text_atomic(state_file, json.dumps(payload, ensure_ascii=False, indent=2))
         except Exception:
             # Chỉ là dữ liệu hiển thị trạng thái; hỏng file không được làm gãy workflow.
             pass

@@ -6,7 +6,7 @@ using System.Windows.Forms;
 
 internal static class FootageFinderLauncher
 {
-    private const string AppTitle = "Footage Finder AI";
+    private const string AppTitle = "Youtube Suite AI";
 
     [STAThread]
     private static int Main(string[] args)
@@ -24,7 +24,7 @@ internal static class FootageFinderLauncher
         if (target == null)
         {
             ShowError(
-                "Khong tim thay Python de chay Footage Finder AI.\n\n" +
+                "Khong tim thay Python de chay Youtube Suite AI.\n\n" +
                 "Launcher da thu:\n" +
                 "- .venv\\Scripts\\pythonw.exe\n" +
                 "- runtime\\python\\pythonw.exe\n" +
@@ -50,7 +50,7 @@ internal static class FootageFinderLauncher
         }
         catch (Exception ex)
         {
-            ShowError("Khong mo duoc Footage Finder AI:\n" + ex.Message);
+            ShowError("Khong mo duoc Youtube Suite AI:\n" + ex.Message);
             return 1;
         }
     }

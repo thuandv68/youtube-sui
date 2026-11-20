@@ -767,7 +767,7 @@ class SettingsPage(QWidget):
             self,
             "Đăng xuất Codex CLI",
             "Đăng xuất sẽ gỡ phiên đăng nhập Codex CLI dùng chung cho TOÀN BỘ project/tool khác đang "
-            "dùng Codex CLI trên máy này, không chỉ riêng Footage Finder AI.\n\n"
+            "dùng Codex CLI trên máy này, không chỉ riêng Youtube Suite AI.\n\n"
             "Bạn có chắc muốn đăng xuất?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,

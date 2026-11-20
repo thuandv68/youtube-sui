@@ -247,6 +247,10 @@ class MuseAccountsPanel(QWidget):
         super().__init__(parent)
         self.manager = manager
         self.is_generating = is_generating
+        # (tài khoản luồng 1, tài khoản luồng 2) khi chạy Muse ×2; ("", "") = không đánh dấu luồng.
+        self.lane_ids: Callable[[], tuple[str, str]] = lambda: ("", "")
+        # Manager luồng Muse 2 (menu "Dùng cho Muse 2"); None = không có luồng 2.
+        self.lane2: MuseAccountManager | None = None
         self._build()
         manager.accounts_changed.connect(self.refresh)
         self.refresh()
@@ -335,9 +339,14 @@ class MuseAccountsPanel(QWidget):
         selected = self._selected_id()
         scroll = self.list.verticalScrollBar().value()
         self.list.clear()
+        lane1, lane2 = self.lane_ids()
         for account in store.accounts:
-            active = account.id == store.current_id
+            active = account.id == store.current_id or (bool(lane2) and account.id == lane2)
             status_text, color = self._status(account, active, now)
+            if lane1 and account.id == lane1:
+                status_text = f"Muse 1 · {status_text}"
+            elif lane2 and account.id == lane2:
+                status_text = f"Muse 2 · {status_text}"
             enabled = getattr(account, "enabled", True) or not self.ROTATION_PICK
             cookie_warn = bool(account.cookie_expires) and account.cookie_expires - now < _COOKIE_WARN_SECONDS
             item = QListWidgetItem()
@@ -384,6 +393,10 @@ class MuseAccountsPanel(QWidget):
         status = account.status(now)
         if status == STATUS_INVALID:
             return "Lỗi cookie · cần cập nhật", _STATUS_COLOR[status]
+        limit_until = getattr(account, "video_limit_until", 0.0)
+        if limit_until > now:
+            until = time.strftime("%H:%M %d/%m", time.localtime(limit_until))
+            return f"Hết lượt video 24h · thử lại {until}", _STATUS_COLOR[STATUS_ALL_OUT]
         if status == STATUS_READY:
             label, color = ("Đang dùng", _ACTIVE_COLOR) if active else ("Sẵn sàng", _READY_COLOR)
             if account.free_percent is None:
@@ -445,6 +458,16 @@ class MuseAccountsPanel(QWidget):
         elif self._rotation_off(account_id):
             use.setText("Dùng tài khoản này (tick ô để bật)")
             use.setEnabled(False)
+        if self.lane2 is not None:
+            lane2 = menu.addAction("Dùng cho Muse 2", lambda: self._use_lane2(account_id))
+            if account_id == self.lane2.current_id:
+                lane2.setText("Đang dùng cho Muse 2")
+                lane2.setEnabled(False)
+            elif account_id == self.manager.store.current_id:
+                lane2.setText("Dùng cho Muse 2 (đang là tài khoản Muse 1)")
+                lane2.setEnabled(False)
+            elif self._rotation_off(account_id):
+                lane2.setEnabled(False)
         menu.addAction(self.CHECK_LABEL, lambda: self._check_one(account_id))
         menu.addAction("Cập nhật cookie", lambda: self._update_cookie(account_id))
         menu.addAction("Đổi tên", lambda: self._rename(account_id))
@@ -500,6 +523,12 @@ class MuseAccountsPanel(QWidget):
         self.manager.switch_to(account_id, "chọn tay")
         # Đọc lại hạn mức/token của tài khoản vừa chọn (Meta: kiểm tra đăng nhập).
         self.manager.check_current(lambda account, error: self._report(account, error))
+
+    def _use_lane2(self, account_id: str) -> None:
+        if self.lane2 is None or self._blocked():
+            return
+        self.lane2.switch_to(account_id, "chọn tay")
+        self.lane2.check_current(lambda account, error: self._report(account, error))
 
     def _check_one(self, account_id: str) -> None:
         if self._blocked():

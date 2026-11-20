@@ -43,6 +43,7 @@ SEND_CONFIRM_SEC = 25
 SUBMIT_ATTEMPTS = 6
 SUBMIT_RETRY_MS = 1500
 DOWNLOAD_TIMEOUT_SEC = 120
+ATTACH_TIMEOUT_SEC = 60
 CHUNK_CHARS = 1024 * 1024
 USAGE_TIMEOUT_SEC = 8
 SINGLE_BAR_CONFIRM_MS = 1500
@@ -374,6 +375,48 @@ class MuseClient(QObject):
             self.run(self.scripts.count_js(key), on_confirm)
 
         self.run(self.scripts.count_js(key), on_count)
+
+    def attach_images(self, paths: list[str], callback: Callable[[bool, str], None]) -> None:
+        """Đính kèm ảnh (tham chiếu chủ thể) vào ô nhập; ok khi ô xem trước hiện đủ ảnh và hết tải lên."""
+        mimes = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+        files = []
+        for p in paths:
+            ext = ("." + p.rsplit(".", 1)[-1]).lower() if "." in p else ""
+            try:
+                with open(p, "rb") as fh:
+                    files.append({"name": p.replace("\\", "/").rsplit("/", 1)[-1], "mime": mimes.get(ext, "image/jpeg"),
+                                  "b64": base64.b64encode(fh.read()).decode("ascii")})
+            except OSError as exc:
+                callback(False, f"Không đọc được ảnh tham chiếu {p}: {exc}")
+                return
+        if not files:
+            callback(True, "")
+            return
+        deadline = time.time() + ATTACH_TIMEOUT_SEC
+
+        def check() -> None:
+            def on_state(result: dict[str, Any] | None, error: str) -> None:
+                data = (result or {}).get("data") or {}
+                images, busy = int(data.get("images") or 0), int(data.get("busy") or 0)
+                if images >= len(files) and not busy:
+                    self.diag.emit(f"đính kèm {images} ảnh tham chiếu xong")
+                    QTimer.singleShot(1500, lambda: callback(True, ""))
+                    return
+                if time.time() > deadline:
+                    self.diag.emit(f"khung ô nhập khi đính kèm: {data.get('html', '')}")
+                    callback(False, f"Đính kèm ảnh tham chiếu quá {ATTACH_TIMEOUT_SEC}s (thấy {images}/{len(files)} ảnh, busy={busy})")
+                    return
+                QTimer.singleShot(1000, check)
+
+            self.run(self.scripts.ATTACH_STATE_JS, on_state)
+
+        def on_attached(result: dict[str, Any] | None, error: str) -> None:
+            if error or not (result or {}).get("ok"):
+                callback(False, error or str((result or {}).get("message")))
+                return
+            QTimer.singleShot(1500, check)
+
+        self.run(self.scripts.attach_js(files), on_attached, timeout_ms=60000)
 
     def poll(self, key: str, callback: ResultCallback) -> None:
         self.remember_chat_url()

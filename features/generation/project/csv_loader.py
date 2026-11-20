@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+from app.atomic_io import CORRUPT_CSV_MESSAGE, ensure_readable_text
 from features.generation.domain.models import JOB_DONE, VideoJob
 from infrastructure.downloads.renamer import sanitize_filename_part
 
@@ -39,31 +40,38 @@ def load_veo3_jobs(path: str | Path) -> list[VideoJob]:
     if not csv_path.is_file():
         raise VideoCsvError(f"Không tìm thấy file CSV: {csv_path}")
 
-    jobs: list[VideoJob] = []
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        fieldnames = set(reader.fieldnames or [])
-        if not fieldnames:
-            raise VideoCsvError("File CSV không có header.")
-        missing = [name for name in ("asset_id", "visual_query") if name not in fieldnames]
-        if not any(name in fieldnames for name in ITEM_TYPE_COLUMNS):
-            missing.append("item_type")
-        if missing:
-            raise VideoCsvError("CSV thiếu cột bắt buộc: " + ", ".join(missing))
+    if ensure_readable_text(csv_path) == "corrupt":
+        raise VideoCsvError(CORRUPT_CSV_MESSAGE.format(path=csv_path))
 
-        for row_number, raw in enumerate(reader, start=2):
-            if _item_type(raw) != VEO3_ITEM_TYPE:
-                continue
-            asset_id = (raw.get("asset_id") or "").strip()
-            prompt = (raw.get("visual_query") or "").strip()
-            if not asset_id or not prompt:
-                continue
-            job = VideoJob(index=len(jobs) + 1, row_number=row_number, asset_id=asset_id, prompt=prompt)
-            existing = _existing_video(csv_path, asset_id, (raw.get("path") or "").strip())
-            if existing:
-                job.status = JOB_DONE
-                job.path = existing
-            jobs.append(job)
+    jobs: list[VideoJob] = []
+    try:
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            fieldnames = set(reader.fieldnames or [])
+            if not fieldnames:
+                raise VideoCsvError("File CSV không có header.")
+            missing = [name for name in ("asset_id", "visual_query") if name not in fieldnames]
+            if not any(name in fieldnames for name in ITEM_TYPE_COLUMNS):
+                missing.append("item_type")
+            if missing:
+                raise VideoCsvError("CSV thiếu cột bắt buộc: " + ", ".join(missing))
+
+            for row_number, raw in enumerate(reader, start=2):
+                if _item_type(raw) != VEO3_ITEM_TYPE:
+                    continue
+                asset_id = (raw.get("asset_id") or "").strip()
+                prompt = (raw.get("visual_query") or "").strip()
+                if not asset_id or not prompt:
+                    continue
+                job = VideoJob(index=len(jobs) + 1, row_number=row_number, asset_id=asset_id, prompt=prompt)
+                existing = _existing_video(csv_path, asset_id, (raw.get("path") or "").strip())
+                if existing:
+                    job.status = JOB_DONE
+                    job.path = existing
+                jobs.append(job)
+    except (csv.Error, UnicodeDecodeError) as exc:
+        # UI chỉ bắt VideoCsvError; lỗi parse lọt ra là app im lặng không báo gì.
+        raise VideoCsvError(f"Không đọc được file CSV ({exc}):\n{csv_path}") from exc
 
     if not jobs:
         raise VideoCsvError("CSV không có dòng item_type=veo3 nào có asset_id và visual_query.")

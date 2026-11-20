@@ -25,6 +25,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from app.atomic_io import write_text_atomic
 from app.paths import user_data_dir
 from providers.stock.shared.api_keys import mask_key, parse_api_keys
 
@@ -169,7 +170,7 @@ class PexelsKeyPool:
                 for key, state in self.states.items()
                 if key in self.keys
             }
-            self.state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            write_text_atomic(self.state_path, json.dumps(payload, ensure_ascii=False, indent=2))
         except Exception:
             # Lưu trạng thái chỉ để tối ưu; hỏng file không được làm gãy luồng search.
             pass

@@ -1,4 +1,4 @@
-﻿# Footage Finder AI
+﻿# Youtube Suite AI
 
 > Project đang được mở rộng thành media production suite. Kiến trúc và quy tắc phát triển xem tại [ARCHITECTURE.md](ARCHITECTURE.md); chỉ mục tài liệu xem tại [DOCUMENTATION.md](DOCUMENTATION.md).
 
@@ -163,3 +163,7 @@ Trên Windows có thể chạy:
 ```bat
 run_windows.bat
 ```
+
+## Bản Quyền
+
+© 2026 Dương Nguyễn. All rights reserved. Xem [COPYRIGHT](COPYRIGHT).

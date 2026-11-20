@@ -20,6 +20,8 @@ from dataclasses import asdict, dataclass, fields
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from app.atomic_io import write_text_atomic
+
 ACCOUNTS_FILE_NAME = "muse_accounts.json"
 # Profile Muse trước khi có nhiều tài khoản: thành tài khoản đầu tiên, không phải đăng nhập lại.
 LEGACY_PROFILE = "muse_profile"
@@ -54,6 +56,8 @@ class MuseAccount:
     videos_today: int = 0
     # Bỏ chọn = không xoay vòng sang tài khoản này (vẫn dùng được khi chọn tay).
     enabled: bool = True
+    # Muse báo hết lượt video 24 giờ: không dùng tài khoản này tới thời điểm này (0 = không bị khóa).
+    video_limit_until: float = 0.0
 
     def weekly_available(self, now: float) -> bool:
         if self.free_percent is None or self.free_percent < 100:
@@ -179,6 +183,8 @@ class MuseAccountStore:
         self.path = data_dir / ACCOUNTS_FILE_NAME
         self.accounts: list[MuseAccount] = []
         self.current_id = ""
+        # Tài khoản của luồng Muse thứ hai (chế độ Muse ×2); "" = luồng 2 tự chọn khi chạy.
+        self.lane2_id = ""
         self.auto_rotate = True
         # Profile của tài khoản đã xóa: đang mở thì chưa xóa được, xóa ở lần mở app sau.
         self.trash: list[str] = []
@@ -196,6 +202,7 @@ class MuseAccountStore:
             if isinstance(item, dict) and item.get("id") and item.get("profile")
         ]
         self.current_id = str(raw.get("current_id") or "")
+        self.lane2_id = str(raw.get("lane2_id") or "")
         self.auto_rotate = bool(raw.get("auto_rotate", True))
         self.trash = [str(p) for p in raw.get("trash") or [] if isinstance(p, str)]
         if self.trash:
@@ -210,13 +217,12 @@ class MuseAccountStore:
     def save(self) -> None:
         payload = {
             "current_id": self.current_id,
+            "lane2_id": self.lane2_id,
             "auto_rotate": self.auto_rotate,
             "trash": self.trash,
             "accounts": [asdict(account) for account in self.accounts],
         }
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        write_text_atomic(self.path, json.dumps(payload, ensure_ascii=False, indent=2), keep_backup=True)
 
     def get(self, account_id: str) -> MuseAccount | None:
         return next((a for a in self.accounts if a.id == account_id), None)
@@ -245,6 +251,8 @@ class MuseAccountStore:
         self.accounts = [a for a in self.accounts if a.id != account_id]
         if self.current_id == account_id:
             self.current_id = self.accounts[0].id if self.accounts else ""
+        if self.lane2_id == account_id:
+            self.lane2_id = ""
         self.save()
 
     def _empty_trash(self) -> None:

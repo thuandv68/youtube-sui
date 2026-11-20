@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog, QWidget
 
+from app.atomic_io import write_text_atomic
 from app.paths import user_data_dir
 
 
@@ -38,10 +38,8 @@ def remember_csv_path(path: str | Path) -> None:
     state = _load_state()
     state["last_csv_dir"] = str(Path(path).resolve().parent)
     target = _state_path()
-    tmp = target.with_name(target.name + ".tmp")
     try:
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, target)
+        write_text_atomic(target, json.dumps(state, ensure_ascii=False, indent=2))
     except OSError:
         pass
 

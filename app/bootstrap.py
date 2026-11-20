@@ -11,6 +11,7 @@ from PySide6.QtCore import QEvent, QObject, QtMsgType, QTimer, qInstallMessageHa
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QWidget
 
+from app.diag_heartbeat import attach_gui_tick, start_heartbeat
 from app.instance_guard import kill_previous_instance, record_current_instance, start_exit_watchdog
 from app.paths import app_icon_path, user_data_dir
 from app.settings_service import AppSettings, load_settings
@@ -86,6 +87,7 @@ def run_app(
 ) -> int:
     """Khởi động QApplication và mở MainWindow."""
     _install_crash_log()
+    start_heartbeat()
     kill_previous_instance()
     record_current_instance()
 
@@ -94,6 +96,7 @@ def run_app(
 
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(app_icon_path())))
+    attach_gui_tick(app)
     # Kết nối trước MainWindow để watchdog chạy trước mọi slot dọn dẹp có thể bị treo.
     app.aboutToQuit.connect(start_exit_watchdog)
 

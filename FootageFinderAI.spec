@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec cho Footage Finder AI (onedir).
+"""PyInstaller spec cho Youtube Suite AI (onedir).
 
 - assets/examples bundle vào _internal (resolve qua sys._MEIPASS).
 - QtWebEngine cần cho browser Envato nhúng.
@@ -37,7 +37,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='FootageFinderAI',
+    name='YoutubeSuiteAI',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -57,5 +57,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='FootageFinderAI',
+    name='YoutubeSuiteAI',
 )
