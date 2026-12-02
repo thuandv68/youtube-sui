@@ -74,10 +74,10 @@ def save_muse_batch_size(size: int) -> None:
 
 
 def load_chat_video_mode(default: str) -> str:
-    """Bên tạo video ở trang Muse/Meta lần trước (khóa `chat_video.mode`): both | muse | muse2 | meta."""
+    """Bên tạo video ở trang Muse/Meta lần trước (khóa `chat_video.mode`): both | muse | muse2 | muse3 | meta."""
     section = _read_settings_file().get("chat_video")
     mode = section.get("mode") if isinstance(section, dict) else None
-    return mode if mode in ("both", "muse", "muse2", "meta") else default
+    return mode if mode in ("both", "muse", "muse2", "muse3", "meta") else default
 
 
 def save_chat_video_mode(mode: str) -> None:

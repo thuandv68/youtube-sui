@@ -65,6 +65,11 @@ MAX_SEND_FAILURES = 3
 # Muse vẫn chưa phản hồi gì (không "đang nhập", không tin trả lời) thì mở đoạn chat mới và gửi lại batch.
 SEND_STUCK_SECONDS = 60
 MAX_STUCK_RETRIES = 2
+# Trang điều khiển có lúc ngừng nhận cập nhật từ server (02/12/2026, batch kèm ảnh tham chiếu: đứng ở "busy,
+# 1 tin trả lời, 0 video" 20 phút trong khi tải lại trang thấy đủ 3 video). Trạng thái poll đứng yên chừng này
+# giây thì tải lại đúng đoạn chat rồi poll tiếp; tối đa chừng này lần mỗi batch (timeout batch vẫn áp dụng).
+STALE_RELOAD_SECONDS = 300
+MAX_STALE_RELOADS = 3
 # Muse báo hết hạn mức ngay trong chat (chữ chính xác chưa ghi nhận được, khớp rộng cả tiếng Anh/Việt).
 QUOTA_REPLY_RE = re.compile(
     r"weekly (usage )?limit|usage limit|reached (your|the) (weekly )?limit|out of (free )?(usage|credits|tokens)"
@@ -86,6 +91,20 @@ VIDEO_LIMIT_RE = re.compile(
 )
 # Mỗi prompt bị trả về vì hết lượt 24h tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
 MAX_LIMIT_RETRIES = 6
+# Muse báo tài khoản không được tạo video ở quốc gia/khu vực của nó ("Tính năng tạo video hiện không khả dụng ở
+# quốc gia/khu vực của tài khoản này", có tài khoản báo tiếng Anh): gửi lại bằng tài khoản này cũng vô ích → bắt ngay
+# khi thấy (không chờ trả lời xong), đưa batch về hàng đợi, khóa tài khoản và đổi sang tài khoản khác.
+REGION_BLOCK_RE = re.compile(
+    r"(không|chưa)\s+(còn\s+)?(khả dụng|hỗ trợ|được hỗ trợ|có sẵn|được phép|hoạt động)[^.!?]{0,60}"
+    r"(quốc gia|khu vực|vùng lãnh thổ|lãnh thổ)"
+    r"|(quốc gia|khu vực|vùng lãnh thổ|lãnh thổ)[^.!?]{0,60}(không|chưa)\s+(được\s+)?(khả dụng|hỗ trợ|có sẵn|cho phép)"
+    r"|(not|n't|un)\s*(yet\s+|currently\s+)?(available|supported|offered|allowed)[^.!?]{0,60}"
+    r"\b(countr(y|ies)|regions?|territor(y|ies)|locations?)\b"
+    r"|\b(countr(y|ies)|regions?|territor(y|ies)|locations?)\b[^.!?]{0,40}(not|n't|un)\s*(yet\s+)?(available|supported)",
+    re.IGNORECASE,
+)
+# Mỗi prompt bị trả về vì hạn chế khu vực tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
+MAX_REGION_RETRIES = 6
 # Prompt bị từ chối thật (nội dung) thì không gửi lại.
 POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
@@ -164,6 +183,9 @@ class MuseRunner(QObject):
         # Trang báo tài khoản hết lượt video 24 giờ: báo bộ quản lý tài khoản (khóa tài khoản, đổi sang tài khoản khác).
         self.on_video_limit: Callable[[], None] | None = None
         self._limit_retries: dict[str, int] = {}
+        # Trang báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: báo bộ quản lý tài khoản (khóa, đổi tài khoản).
+        self.on_region_blocked: Callable[[], None] | None = None
+        self._region_retries: dict[str, int] = {}
         # Chủ thể có thật của tập (footage/anh_tham_chieu/): {"name", "names", "images"} hoặc None.
         self._subject: dict | None = None
         self._batch_subject = False
@@ -191,6 +213,9 @@ class MuseRunner(QObject):
         self._acked = False
         self._stuck_retries = 0
         self._poll_state = ""
+        # Lúc trạng thái poll đổi lần cuối, và số lần đã tải lại đoạn chat cho batch này.
+        self._state_since = 0.0
+        self._stale_reloads = 0
         # allow_resubmit gốc của job trong batch, để trả lại khi phải gửi lại batch bị kẹt.
         self._batch_resubmit: dict[int, bool] = {}
         self._downloads: list[tuple[VideoJob, int]] = []
@@ -278,7 +303,7 @@ class MuseRunner(QObject):
         """Không gửi tiếp được (hết hạn mức, lỗi đăng nhập...). Runner kia còn chạy thì để lại hàng đợi cho nó."""
         self.retired = True
         if self.peer_active is not None and self.peer_active():
-            self._log("WARN", f"{message} Dừng {self.spec.name}, phần còn lại do luồng kia tạo tiếp.")
+            self._log("WARN", f"{message} Dừng {self.spec.name}, phần còn lại do luồng khác tạo tiếp.")
             self.stopping = True
             self._next_timer.stop()
             self._finish_if_idle()
@@ -464,6 +489,8 @@ class MuseRunner(QObject):
         self._sent = False
         self._acked = False
         self._poll_state = ""
+        self._state_since = now
+        self._stale_reloads = 0
         self._downloads = []
         self._batch_resubmit = {id(job): job.allow_resubmit for job in jobs}
         for job in jobs:
@@ -518,6 +545,7 @@ class MuseRunner(QObject):
             self._chat_sent += len(batch)
             self._sent = True
             self._sent_at = time.time()
+            self._state_since = self._sent_at
             self._diag(f"{self.spec.name} đã nhận tin {', '.join(job.asset_id for job in batch)}")
             return
         self._send_failures += 1
@@ -555,6 +583,7 @@ class MuseRunner(QObject):
             return
         if error or not (result or {}).get("ok"):
             self._diag(f"poll {self._batch_ids()} lỗi: {error or compact(result)}")
+            self._reload_if_stale()
             return
         data = (result or {}).get("data") or {}
         texts = [str(t) for t in data.get("texts") or []]
@@ -567,6 +596,8 @@ class MuseRunner(QObject):
         busy = bool(data.get("busy"))
         seq = [item for item in data.get("seq") or [] if isinstance(item, dict)]
         videos = [item for item in seq if "video" in item]
+        if not any(v.get("has_src") for v in videos) and self._handle_region_block(batch, texts, data):
+            return
         replies = int(data.get("reply_count") or 0)
         state = (
             f"busy={busy} sending={bool(data.get('sending'))} status={data.get('status')!r} replies={replies} "
@@ -574,7 +605,10 @@ class MuseRunner(QObject):
         )
         if state != self._poll_state:
             self._poll_state = state
+            self._state_since = time.time()
             self._diag(f"poll {self._batch_ids()} sau {int(time.time() - self._sent_at)}s: {state}")
+        elif self._acked and self._reload_if_stale():
+            return
         if busy or replies:
             self._acked = True
             self._stuck_retries = 0
@@ -596,6 +630,59 @@ class MuseRunner(QObject):
         all_ready = all(match[job.asset_id]["video"] is not None and match[job.asset_id]["has_src"] for job in batch)
         if (all_ready and not busy) or settled:
             self._resolve_batch(batch, match)
+
+    def _handle_region_block(self, batch: list[VideoJob], texts: list[str], data: dict[str, Any]) -> bool:
+        """Muse báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: trả batch về hàng đợi, đổi tài khoản ngay."""
+        notices = [str(t) for t in data.get("notices") or []]
+        hit = next((m for m in (REGION_BLOCK_RE.search(t) for t in texts + notices) if m), None)
+        if hit is None:
+            return False
+        text = hit.string[:200]
+        ids = self._batch_ids()
+        if self.on_region_blocked is None or any(
+            self._region_retries.get(job.asset_id, 0) >= MAX_REGION_RETRIES for job in batch
+        ):
+            for job in list(batch):
+                self._fail(job, f"{self.spec.name} báo hạn chế khu vực: \"{text}\"")
+            self._schedule_next()
+            return True
+        self._log(
+            "WARN",
+            f"{self.spec.name}: tài khoản bị hạn chế tạo video theo quốc gia/khu vực khi tạo {ids} (\"{text}\"). "
+            "Đưa về hàng đợi, đổi tài khoản khác.",
+        )
+        for job in batch:
+            self._region_retries[job.asset_id] = self._region_retries.get(job.asset_id, 0) + 1
+            job.status = JOB_PENDING
+            job.started_at = 0.0
+            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
+        self._batch = []
+        if not self.stopping:
+            self._queue[:0] = batch
+        for job in batch:
+            self.job_changed.emit(job)
+        self._chat_sent = -1
+        self.on_region_blocked()
+        self._schedule_next()
+        return True
+
+    def _reload_if_stale(self) -> bool:
+        """Trạng thái poll đứng yên quá STALE_RELOAD_SECONDS: tải lại đoạn chat (trang live có thể đã ngừng cập nhật)."""
+        if self._stale_reloads >= MAX_STALE_RELOADS or time.time() - self._state_since < STALE_RELOAD_SECONDS:
+            return False
+        reload_chat = getattr(self.client, "reload_chat", None)
+        if reload_chat is None or not reload_chat():
+            return False
+        self._stale_reloads += 1
+        self._state_since = time.time()
+        self._settle_sig = ""
+        self._settle_count = 0
+        self._log(
+            "WARN",
+            f"{self.spec.name} không đổi trạng thái {STALE_RELOAD_SECONDS // 60} phút cho batch {self._batch_ids()}: "
+            f"tải lại đoạn chat để đọc kết quả (lần {self._stale_reloads}/{MAX_STALE_RELOADS}).",
+        )
+        return True
 
     def _resend_stuck(self, batch: list[VideoJob], state: str) -> None:
         """Muse không phản hồi tin vừa gửi: đưa batch về đầu hàng đợi, mở đoạn chat mới rồi gửi lại."""

@@ -207,9 +207,21 @@ const status = nav ? clean(nav.innerText) : "";
 if (/đang tạo/i.test(status)) busy = true;
 // Tin hiện trong chat ngay khi bấm Gửi (optimistic); "Vẫn đang gửi" dưới tin = server chưa nhận.
 const anchorTail = clean((anchor.nextElementSibling || {}).innerText || "") + " " + clean(anchor.innerText).slice(-80);
-const sending = /vẫn đang gửi|đang gửi/i.test(anchorTail) || /vẫn đang gửi/i.test(clean(document.body.innerText).slice(-3000));
+const bodyTail = clean(document.body.innerText).slice(-3000);
+const sending = /vẫn đang gửi|đang gửi/i.test(anchorTail) || /vẫn đang gửi/i.test(bodyTail);
+// Thông báo lỗi có thể hiện ngoài lượt trả lời (toast/banner), vd. tạo video không khả dụng ở quốc gia/khu vực:
+// gom các câu nhắc tới quốc gia/khu vực để runner quyết định (lọc kỹ bằng regex phía Python).
+const notices = [];
+for (const el of document.querySelectorAll('[role="alert"], [role="status"], [aria-live], [data-sonner-toast]')) {
+  const t = clean(el.innerText);
+  if (t) notices.push(t.slice(0, 300));
+}
+for (const part of bodyTail.split(/(?<=[.!?])\s+/)) {
+  if (/quốc gia|khu vực|lãnh thổ|countr|region|territor|location/i.test(part)) notices.push(clean(part).slice(0, 300));
+}
 return reply(true, "poll", "", {
   seq, videos, texts, busy, sending, status: status.slice(0, 80), reply_count: items.length, path: location.pathname,
+  notices: [...new Set(notices)].filter((t) => /quốc gia|khu vực|lãnh thổ|countr|region|territor|location/i.test(t)).slice(0, 5),
 });
 """)
 

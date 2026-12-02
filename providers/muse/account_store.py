@@ -58,6 +58,9 @@ class MuseAccount:
     enabled: bool = True
     # Muse báo hết lượt video 24 giờ: không dùng tài khoản này tới thời điểm này (0 = không bị khóa).
     video_limit_until: float = 0.0
+    # Muse báo tính năng tạo video không khả dụng ở quốc gia/khu vực của tài khoản: không xoay vòng sang tài khoản
+    # này nữa cho tới khi người dùng bấm đặt lại trạng thái.
+    region_blocked: bool = False
 
     def weekly_available(self, now: float) -> bool:
         if self.free_percent is None or self.free_percent < 100:
@@ -183,8 +186,9 @@ class MuseAccountStore:
         self.path = data_dir / ACCOUNTS_FILE_NAME
         self.accounts: list[MuseAccount] = []
         self.current_id = ""
-        # Tài khoản của luồng Muse thứ hai (chế độ Muse ×2); "" = luồng 2 tự chọn khi chạy.
+        # Tài khoản của luồng Muse thứ hai/thứ ba (chế độ Muse ×2/×3); "" = luồng đó tự chọn khi chạy.
         self.lane2_id = ""
+        self.lane3_id = ""
         self.auto_rotate = True
         # Profile của tài khoản đã xóa: đang mở thì chưa xóa được, xóa ở lần mở app sau.
         self.trash: list[str] = []
@@ -203,6 +207,7 @@ class MuseAccountStore:
         ]
         self.current_id = str(raw.get("current_id") or "")
         self.lane2_id = str(raw.get("lane2_id") or "")
+        self.lane3_id = str(raw.get("lane3_id") or "")
         self.auto_rotate = bool(raw.get("auto_rotate", True))
         self.trash = [str(p) for p in raw.get("trash") or [] if isinstance(p, str)]
         if self.trash:
@@ -218,6 +223,7 @@ class MuseAccountStore:
         payload = {
             "current_id": self.current_id,
             "lane2_id": self.lane2_id,
+            "lane3_id": self.lane3_id,
             "auto_rotate": self.auto_rotate,
             "trash": self.trash,
             "accounts": [asdict(account) for account in self.accounts],
@@ -253,6 +259,8 @@ class MuseAccountStore:
             self.current_id = self.accounts[0].id if self.accounts else ""
         if self.lane2_id == account_id:
             self.lane2_id = ""
+        if self.lane3_id == account_id:
+            self.lane3_id = ""
         self.save()
 
     def _empty_trash(self) -> None:

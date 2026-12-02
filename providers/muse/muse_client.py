@@ -213,6 +213,18 @@ class MuseClient(QObject):
             self.chat_url = url
             self.diag.emit(f"đoạn chat hiện tại: {url}")
 
+    def reload_chat(self) -> bool:
+        """Tải lại đúng đoạn chat đang dùng (trang live có lúc ngừng nhận cập nhật từ server).
+
+        False khi chưa biết URL đoạn chat (chưa tạo thread) thì không làm gì.
+        """
+        if not self.chat_url:
+            return False
+        self.diag.emit(f"tải lại đoạn chat {self.chat_url}")
+        self._keep_visible()
+        self.page.load(QUrl(self.chat_url))
+        return True
+
     def reload(self) -> None:
         """Mở lại trang chat (vd. sau khi người dùng vừa đăng nhập ở tab Đăng nhập Muse)."""
         self._set_state(MUSE_IDLE, "")

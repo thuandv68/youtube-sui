@@ -4,9 +4,10 @@ Hàng đợi Muse gọi `gate()` trước mỗi tin: đọc hạn mức tài kho
 hết hạn mức tuần thì chuyển sang tài khoản khác còn hạn mức tuần (theo thứ tự ưu tiên); mọi tài khoản hết tuần
 mới dùng tokens. Sau khi chuyển luôn đọc lại hạn mức để chắc tài khoản mới dùng được.
 
-Chế độ Muse ×2: hai manager (hai luồng) dùng chung danh sách tài khoản, profile và bảng tạm nghỉ; mỗi luồng có
+Chế độ Muse ×2/×3: mỗi luồng một manager, dùng chung danh sách tài khoản, profile và bảng tạm nghỉ; mỗi luồng có
 trang điều khiển riêng và ô "tài khoản đang dùng" riêng trong store (`slot`). Khi chọn tài khoản để chuyển sang,
-một luồng không bao giờ lấy tài khoản luồng kia đang dùng; trùng tài khoản thì luồng 2 nhường (đổi sang tài khoản khác).
+một luồng không bao giờ lấy tài khoản luồng khác đang dùng; trùng tài khoản thì luồng số lớn hơn nhường
+(luồng 1 không nhường, luồng 2 nhường luồng 1, luồng 3 nhường luồng 1 và 2).
 """
 
 from __future__ import annotations
@@ -59,19 +60,23 @@ class MuseAccountManager(QObject):
         *,
         slot: str = "current_id",
         lane_name: str = "",
+        lane_index: int = 1,
         share_with: "MuseAccountManager | None" = None,
     ) -> None:
         super().__init__(parent)
         self.store = store
         self.browser = browser
         self.client = client
-        # Thuộc tính của store giữ tài khoản luồng này đang dùng: "current_id" (luồng 1) hoặc "lane2_id" (luồng 2).
+        # Thuộc tính của store giữ tài khoản luồng này đang dùng: "current_id" (luồng 1), "lane2_id", "lane3_id".
         self.slot = slot
         # Tên luồng ghi trong log ("Muse 2"); "" = luồng chính, log như trước.
         self.lane_name = lane_name
-        # Luồng còn lại (chế độ Muse ×2) và hàm cho biết luồng đó đang được dùng; không dùng thì bỏ qua.
-        self.peer: MuseAccountManager | None = None
-        self.peer_in_use: Callable[[], bool] = lambda: False
+        # Số thứ tự luồng (1, 2, 3): trùng tài khoản thì luồng số lớn hơn nhường.
+        self.lane_index = lane_index
+        # Các luồng còn lại (chế độ Muse ×2/×3).
+        self.peers: list[MuseAccountManager] = []
+        # Luồng này đang tham gia chạy nhiều luồng (theo chế độ đang chọn); luồng không dùng thì bỏ qua khi tránh trùng.
+        self.in_use: Callable[[], bool] = lambda: False
         if share_with is not None:
             # Chung profile (mỗi thư mục profile chỉ được mở bởi một QWebEngineProfile) và chung bảng tạm nghỉ.
             self._profiles = share_with._profiles
@@ -93,11 +98,17 @@ class MuseAccountManager(QObject):
     def current_id(self, account_id: str) -> None:
         setattr(self.store, self.slot, account_id)
 
-    def peer_account_id(self) -> str:
-        """Tài khoản luồng kia đang dùng ("" khi không chạy 2 luồng)."""
-        if self.peer is None or not self.peer_in_use():
-            return ""
-        return self.peer.current_id
+    def peer_account_ids(self, *, higher_only: bool = False) -> set[str]:
+        """Tài khoản các luồng khác đang dùng (rỗng khi không chạy nhiều luồng).
+
+        higher_only: chỉ các luồng ưu tiên hơn (số nhỏ hơn), tức luồng mà luồng này phải nhường khi trùng.
+        """
+        if not self.in_use():
+            return set()
+        return {
+            p.current_id for p in self.peers
+            if p.current_id and p.in_use() and (not higher_only or p.lane_index < self.lane_index)
+        }
 
     def _who(self) -> str:
         return f"[{self.lane_name}] " if self.lane_name else ""
@@ -159,8 +170,9 @@ class MuseAccountManager(QObject):
         if account.id == self.current_id:
             # Trang đang mở giữ phiên cũ: tải lại để dùng cookie mới.
             self.client.reload()
-        if self.peer is not None and account.id == self.peer.current_id:
-            self.peer.client.reload()
+        for peer in self.peers:
+            if account.id == peer.current_id:
+                peer.client.reload()
         self.log_message.emit("INFO", f"Đã cập nhật cookie tài khoản Muse \"{account.name}\".")
         self.accounts_changed.emit()
 
@@ -186,6 +198,7 @@ class MuseAccountManager(QObject):
             account.tokens_note = ""
             account.cookie_invalid = False
             account.video_limit_until = 0.0
+            account.region_blocked = False
             self.store.save()
             self.accounts_changed.emit()
 
@@ -245,9 +258,28 @@ class MuseAccountManager(QObject):
         self.log_message.emit("WARN", f"{self._who()}Tài khoản Muse \"{account.name}\" hết lượt video 24 giờ, không dùng tới {until}.")
         self.accounts_changed.emit()
 
+    def report_region_blocked(self) -> None:
+        """Muse báo tạo video không khả dụng ở quốc gia/khu vực của tài khoản: khóa hẳn (lưu lại), dùng tài khoản khác."""
+        account = self.current()
+        if account is None:
+            return
+        account.region_blocked = True
+        self.store.save()
+        self.log_message.emit(
+            "WARN",
+            f"{self._who()}Tài khoản Muse \"{account.name}\" bị hạn chế tạo video theo quốc gia/khu vực: bỏ khỏi xoay vòng "
+            "(bấm đặt lại trạng thái tài khoản để dùng lại).",
+        )
+        self.accounts_changed.emit()
+
     def cool_until(self, account_id: str) -> float:
-        """Thời điểm tài khoản dùng lại được: tạm nghỉ trong phiên hoặc khóa vì hết lượt video 24 giờ."""
+        """Thời điểm tài khoản dùng lại được: tạm nghỉ trong phiên hoặc khóa vì hết lượt video 24 giờ.
+
+        Tài khoản bị chặn theo khu vực: vô hạn (không bao giờ hết nghỉ, không chờ nó).
+        """
         account = self.store.get(account_id)
+        if account is not None and getattr(account, "region_blocked", False):
+            return float("inf")
         limit = getattr(account, "video_limit_until", 0.0) if account is not None else 0.0
         return max(self._cooldown.get(account_id, 0.0), limit)
 
@@ -257,10 +289,10 @@ class MuseAccountManager(QObject):
     def _wait_cooldown(self, callback: GateCallback, switched: bool) -> bool:
         """Còn tài khoản chỉ vướng tạm nghỉ: chờ tới lúc hết nghỉ sớm nhất rồi kiểm tra lại. False = không có."""
         now = time.time()
-        peer_id = self.peer_account_id()
+        peer_ids = self.peer_account_ids()
         waiting = [
             (self.cool_until(a.id), a) for a in self.store.accounts
-            if a.enabled and a.id != peer_id and self.cooling(a.id, now) and not a.cookie_invalid
+            if a.enabled and a.id not in peer_ids and self.cooling(a.id, now) and not a.cookie_invalid and not a.region_blocked
             and (a.weekly_available(now) or a.tokens_available())
         ]
         if not waiting:
@@ -344,35 +376,42 @@ class MuseAccountManager(QObject):
         step()
 
     def assign_idle(self) -> None:
-        """Lúc không tạo video: luồng 2 chưa có tài khoản hoặc trùng tài khoản luồng 1 → nhận sẵn tài khoản khác,
-        để tab Muse 2 mở được ngay (không chờ tới lúc bấm Bắt đầu tạo)."""
-        if self.slot != "current_id" and self.peer is not None:
-            self._claim_own_account(self.peer.current_id)
+        """Lúc không tạo video: luồng 2/3 chưa có tài khoản hoặc trùng tài khoản luồng ưu tiên hơn → nhận sẵn tài khoản
+        khác, để tab Muse 2/3 mở được ngay (không chờ tới lúc bấm Bắt đầu tạo)."""
+        if self.lane_index <= 1 or not self.peers:
+            return
+        # Luồng ưu tiên hơn luôn được tránh; luồng sau chỉ tránh khi đang dùng (vd. chế độ ×3).
+        higher = {p.current_id for p in self.peers if p.current_id and p.lane_index < self.lane_index}
+        lower = {p.current_id for p in self.peers if p.current_id and p.lane_index > self.lane_index and p.in_use()}
+        self._claim_own_account(higher, higher | lower)
 
-    def _claim_own_account(self, peer_id: str | None = None) -> bool | None:
-        """Luồng 2 chưa có tài khoản hoặc đang trùng tài khoản luồng 1: nhận tài khoản khác (ưu tiên còn hạn mức tuần).
+    def _claim_own_account(self, yield_to: set[str] | None = None, avoid: set[str] | None = None) -> bool | None:
+        """Luồng 2/3 chưa có tài khoản hoặc đang trùng tài khoản luồng ưu tiên hơn: nhận tài khoản khác
+        (ưu tiên còn hạn mức tuần), không lấy tài khoản luồng khác đang dùng.
 
         Trả True nếu vừa đổi tài khoản, False nếu không cần đổi, None nếu không còn tài khoản nào khác.
-        Luồng 1 luôn giữ tài khoản đang chọn (luồng 2 là bên nhường).
+        Luồng 1 luôn giữ tài khoản đang chọn (luồng số lớn hơn là bên nhường).
         """
-        if self.slot == "current_id":
+        if self.lane_index <= 1:
             return False
-        if peer_id is None:
-            peer_id = self.peer_account_id()
+        if yield_to is None:
+            yield_to = self.peer_account_ids(higher_only=True)
+        if avoid is None:
+            avoid = self.peer_account_ids()
         current = self.current()
-        if current is not None and current.id != peer_id:
+        if current is not None and current.id not in yield_to:
             return False
         now = time.time()
-        others = [a for a in self.store.accounts if a.id != peer_id]
+        others = [a for a in self.store.accounts if a.id not in avoid]
         fresh = [a for a in others if a.enabled and not a.cookie_invalid and not self.cooling(a.id, now)]
         target = (
             next((a for a in fresh if a.weekly_available(now)), None)
             or next((a for a in fresh if a.tokens_available()), None)
-            or next((a for a in others if a.enabled and not a.cookie_invalid), None)
+            or next((a for a in others if a.enabled and not a.cookie_invalid and not a.region_blocked), None)
         )
         if target is None:
             return None
-        self.switch_to(target.id, "trùng tài khoản luồng 1" if current is not None else "luồng 2 nhận tài khoản")
+        self.switch_to(target.id, "trùng tài khoản luồng khác" if current is not None else f"luồng {self.lane_index} nhận tài khoản")
         return True
 
     def gate(self, callback: GateCallback) -> None:
@@ -382,10 +421,19 @@ class MuseAccountManager(QObject):
             return
         claimed = self._claim_own_account()
         if claimed is None:
-            callback(False, f"{self._who()}Không còn tài khoản Muse nào khác cho luồng này (Muse ×2 cần ít nhất 2 tài khoản).", False)
+            lanes = 1 + sum(1 for p in self.peers if p.in_use())
+            callback(False, f"{self._who()}Không còn tài khoản Muse nào khác cho luồng này (Muse ×{lanes} cần ít nhất {lanes} tài khoản).", False)
             return
         if not self.store.auto_rotate:
             current = self.current()
+            if current is not None and current.region_blocked:
+                callback(
+                    False,
+                    f"{self._who()}Tài khoản Muse \"{current.name}\" bị hạn chế tạo video theo quốc gia/khu vực. "
+                    "Bật tự xoay vòng hoặc chọn tài khoản khác.",
+                    False,
+                )
+                return
             if current is not None and self.cooling(current.id):
                 until = self.cool_until(current.id)
                 self.log_message.emit("WARN", f"{self._who()}Tài khoản Muse \"{current.name}\" đang tạm nghỉ, chờ tới {time.strftime('%H:%M', time.localtime(until))}.")
@@ -405,10 +453,10 @@ class MuseAccountManager(QObject):
                 return
             tried.add(account.id)
             now = time.time()
-            peer_id = self.peer_account_id()
+            peer_ids = self.peer_account_ids()
             # Đọc được hạn mức và còn hạn mức tuần (hoặc không đọc được nhưng vẫn đăng nhập): dùng tiếp.
             cooling = self.cooling(account.id, now)
-            usable = account.enabled and not account.cookie_invalid and not cooling and account.id != peer_id
+            usable = account.enabled and not account.cookie_invalid and not cooling and account.id not in peer_ids
             if usable and (account.status(now) == STATUS_READY or (error and account.free_percent is None)):
                 if error:
                     self.log_message.emit("WARN", f"Không đọc được hạn mức Muse ({error}), vẫn gửi tiếp.")
@@ -416,7 +464,7 @@ class MuseAccountManager(QObject):
                 return
             untried = [
                 a for a in self.store.accounts
-                if a.enabled and a.id not in tried and a.id != peer_id and not a.cookie_invalid and not self.cooling(a.id, now)
+                if a.enabled and a.id not in tried and a.id not in peer_ids and not a.cookie_invalid and not self.cooling(a.id, now)
             ]
             # Vòng 1: tài khoản khác còn hạn mức tuần. Vòng 2: ở lại tài khoản đang dùng nếu còn tokens, không thì tài khoản khác còn tokens.
             target = next((a for a in untried if a.weekly_available(now)), None)
@@ -432,12 +480,14 @@ class MuseAccountManager(QObject):
                 if not self._wait_cooldown(callback, switched["value"]):
                     callback(False, self.exhausted_message(), switched["value"])
                 return
-            if account.id == peer_id:
-                reason = "luồng kia đang dùng"
+            if account.id in peer_ids:
+                reason = "luồng khác đang dùng"
             elif not account.enabled:
                 reason = "không chọn xoay vòng"
             elif account.cookie_invalid:
                 reason = "cookie hết hiệu lực"
+            elif account.region_blocked:
+                reason = "bị hạn chế khu vực"
             else:
                 reason = "tạm nghỉ" if cooling else "hết hạn mức tuần"
             self.switch_to(target.id, f"\"{account.name}\" {reason}")
@@ -449,7 +499,7 @@ class MuseAccountManager(QObject):
     def exhausted_message(self) -> str:
         reset = earliest_reset(self.store.accounts)
         when = f" Sớm nhất mở lại ngày {format_day(reset)}." if reset else ""
-        return f"{self._who()}Mọi tài khoản Muse được chọn xoay vòng đều đã hết hạn mức (tuần và tokens) hoặc hết hiệu lực cookie, dừng hàng đợi.{when}"
+        return f"{self._who()}Mọi tài khoản Muse được chọn xoay vòng đều đã hết hạn mức (tuần và tokens), hết hiệu lực cookie hoặc bị hạn chế khu vực, dừng hàng đợi.{when}"
 
     def describe_usage(self, account: MuseAccount) -> str:
         parts = []
@@ -464,7 +514,7 @@ class MuseAccountManager(QObject):
     def available_count(self) -> int:
         """Số tài khoản được chọn xoay vòng còn hạn mức tuần."""
         now = time.time()
-        return sum(1 for a in self.store.accounts if a.enabled and a.status(now) == STATUS_READY)
+        return sum(1 for a in self.store.accounts if a.enabled and not a.region_blocked and a.status(now) == STATUS_READY)
 
     def rotation_count(self) -> int:
         return sum(1 for a in self.store.accounts if a.enabled)

@@ -1,4 +1,4 @@
-"""Điều phối tạo video bằng Muse, Muse ×2 (hai tài khoản Muse), Meta AI hoặc Muse + Meta song song trên cùng CSV.
+"""Điều phối tạo video bằng Muse, Muse ×2/×3 (hai/ba tài khoản Muse), Meta AI hoặc Muse + Meta song song trên cùng CSV.
 
 Mọi runner dùng chung một hàng đợi: runner nào rảnh thì lấy batch kế (mỗi bên tự gửi `batch_size` prompt/tin).
 Một bên hết hạn mức/không dùng được thì rút lui (`retired`), bên kia làm nốt; bên kia đã dừng vì tưởng hết việc
@@ -23,18 +23,22 @@ from features.generation.domain.models import JOB_PENDING, VideoJob
 
 MODE_MUSE = "muse"
 MODE_MUSE2 = "muse2"
+MODE_MUSE3 = "muse3"
 MODE_META = "meta"
 MODE_BOTH = "both"
-MODES = (MODE_MUSE, MODE_MUSE2, MODE_BOTH, MODE_META)
+MODES = (MODE_MUSE, MODE_MUSE2, MODE_MUSE3, MODE_BOTH, MODE_META)
 # Chế độ hiện trên giao diện (Meta AI tạm ẩn: chưa dùng được).
-UI_MODES = (MODE_MUSE, MODE_MUSE2)
+UI_MODES = (MODE_MUSE, MODE_MUSE2, MODE_MUSE3)
 MODE_LABELS = {
     MODE_MUSE: "Muse ×1",
     MODE_MUSE2: "Muse ×2 (2 tài khoản song song)",
+    MODE_MUSE3: "Muse ×3 (3 tài khoản song song)",
     MODE_BOTH: "Muse + Meta AI (song song)",
     MODE_META: "Chỉ Meta AI",
 }
-# Luồng thứ hai khởi động lệch chừng này: hai trang không gửi tin/tải video cùng lúc.
+# Chế độ nhiều luồng Muse → số luồng Muse.
+MUSE_LANES = {MODE_MUSE2: 2, MODE_MUSE3: 3}
+# Mỗi luồng sau khởi động lệch thêm chừng này (luồng 2: 8 s, luồng 3: 16 s): các trang không gửi tin/tải video cùng lúc.
 SECOND_LANE_DELAY_MS = 8000
 
 
@@ -46,20 +50,25 @@ class ChatVideoDispatcher(QObject):
 
     def __init__(
         self, muse: MuseRunner, meta: MuseRunner, queue: list[VideoJob], parent: QObject | None = None,
-        *, muse2: MuseRunner | None = None,
+        *, muse2: MuseRunner | None = None, muse3: MuseRunner | None = None,
     ) -> None:
         super().__init__(parent)
         self.muse = muse
         self.muse2 = muse2
+        self.muse3 = muse3
         self.meta = meta
         self._queue = queue
         # Mặc định chỉ Muse: chạy đúng luồng cũ (runner Meta không được dùng).
         self.mode = MODE_MUSE
         self._running = False
         self._user_stopped = False
-        self._stagger_timer = QTimer(self)
-        self._stagger_timer.setSingleShot(True)
-        self._stagger_timer.timeout.connect(self._start_staggered)
+        # Một timer cho mỗi luồng sau luồng đầu (luồng i khởi động sau i × SECOND_LANE_DELAY_MS).
+        self._stagger_timers: list[QTimer] = []
+        for lane in (1, 2):
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda lane=lane: self._start_staggered(lane))
+            self._stagger_timers.append(timer)
         for runner in self.all_runners():
             runner.job_changed.connect(self.job_changed)
             runner.log_message.connect(self.log_message)
@@ -70,7 +79,7 @@ class ChatVideoDispatcher(QObject):
             runner.lane_count = self._lane_count
 
     def all_runners(self) -> list[MuseRunner]:
-        return [r for r in (self.muse, self.muse2, self.meta) if r is not None]
+        return [r for r in (self.muse, self.muse2, self.muse3, self.meta) if r is not None]
 
     # ---------- giao diện giống MuseRunner ----------
 
@@ -88,18 +97,22 @@ class ChatVideoDispatcher(QObject):
         return self.muse.batch_size
 
     def runners(self) -> list[MuseRunner]:
-        if self.mode == MODE_MUSE2 and self.muse2 is not None:
-            return [self.muse, self.muse2]
-        return {MODE_MUSE: [self.muse], MODE_META: [self.meta], MODE_MUSE2: [self.muse]}.get(self.mode, [self.muse, self.meta])
+        if self.mode in MUSE_LANES:
+            lanes = [r for r in (self.muse, self.muse2, self.muse3) if r is not None]
+            return lanes[: MUSE_LANES[self.mode]]
+        return {MODE_MUSE: [self.muse], MODE_META: [self.meta]}.get(self.mode, [self.muse, self.meta])
+
+    def max_muse_lanes(self) -> int:
+        return len([r for r in (self.muse, self.muse2, self.muse3) if r is not None])
 
     def set_mode(self, mode: str) -> None:
         if mode not in MODES or self.running:
             return
-        if mode == MODE_MUSE2 and self.muse2 is None:
-            mode = MODE_MUSE
+        if mode in MUSE_LANES and MUSE_LANES[mode] > self.max_muse_lanes():
+            mode = MODE_MUSE2 if self.max_muse_lanes() >= 2 else MODE_MUSE
         self.mode = mode
-        # Hai luồng Muse: log ghi "Muse 1"/"Muse 2" để biết luồng nào.
-        self.muse.spec = replace(MUSE_SPEC, name="Muse 1") if mode == MODE_MUSE2 else MUSE_SPEC
+        # Nhiều luồng Muse: log ghi "Muse 1"/"Muse 2"/"Muse 3" để biết luồng nào.
+        self.muse.spec = replace(MUSE_SPEC, name="Muse 1") if mode in MUSE_LANES else MUSE_SPEC
 
     def set_batch_size(self, size: int) -> None:
         for runner in self.all_runners():
@@ -107,7 +120,7 @@ class ChatVideoDispatcher(QObject):
 
     def set_project(self, csv_path: str | Path) -> None:
         self.muse.set_project(csv_path)
-        # Chung một file log: dòng của luồng khác có tiền tố riêng ("metaai:", "muse2:") và tên trong nội dung.
+        # Chung một file log: dòng của luồng khác có tiền tố riêng ("metaai:", "muse2:", "muse3:") và tên trong nội dung.
         for runner in self.all_runners()[1:]:
             runner.set_project(csv_path, start_log=False)
 
@@ -129,34 +142,38 @@ class ChatVideoDispatcher(QObject):
             runner.retired = False
         if len(runners) > 1 and added:
             names = " + ".join(r.spec.name for r in runners)
-            self.log_message.emit("INFO", f"Chạy song song {names}: luồng nào rảnh thì lấy batch kế; một luồng hết hạn mức thì luồng kia làm nốt.")
+            self.log_message.emit("INFO", f"Chạy song song {names}: luồng nào rảnh thì lấy batch kế; một luồng hết hạn mức thì các luồng còn lại làm nốt.")
         if len(runners) > 1:
             if first_running:
                 for runner in runners[1:]:
                     runner.resume()
             else:
-                # Luồng sau vào lệch vài giây (luồng đầu vừa mở trang, đọc hạn mức, gửi tin).
-                self._stagger_timer.start(SECOND_LANE_DELAY_MS)
+                # Luồng sau vào lệch vài giây (luồng đầu vừa mở trang, đọc hạn mức, gửi tin); mỗi luồng lệch thêm một nấc.
+                for lane in range(1, len(runners)):
+                    self._stagger_timers[lane - 1].start(SECOND_LANE_DELAY_MS * lane)
         self._sync_running()
         return added
 
-    def _start_staggered(self) -> None:
+    def _start_staggered(self, lane: int) -> None:
         if self._user_stopped:
             return
-        for runner in self.runners()[1:]:
-            runner.resume()
+        runners = self.runners()
+        if lane < len(runners):
+            runners[lane].resume()
         self._sync_running()
 
     def stop(self) -> None:
         self._user_stopped = True
-        self._stagger_timer.stop()
+        for timer in self._stagger_timers:
+            timer.stop()
         for runner in self.all_runners():
             runner.stop()
         self._sync_running()
 
     def shutdown(self) -> None:
         self._user_stopped = True
-        self._stagger_timer.stop()
+        for timer in self._stagger_timers:
+            timer.stop()
         for runner in self.all_runners():
             runner.shutdown()
 
