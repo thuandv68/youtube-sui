@@ -95,6 +95,40 @@ return reply(true, "filled", "", { length: box.value.length });
 """)
 
 
+def attach_js(files: list[dict]) -> str:
+    """Đính kèm ảnh vào ô nhập: dựng File từ base64, gán vào input[type=file] ẩn cạnh ô nhập rồi phát `change`.
+
+    `files`: [{name, mime, b64}]. Khảo sát trang thật 2026-11-20: trong [data-hatch-composer-chrome] có
+    <input type="file" multiple class="sr-only"> (nút "Đính kèm file" chỉ bấm vào input này).
+    """
+    return _wrap(f"const files = {json.dumps(files)};\n" + r"""
+const chrome = document.querySelector("[data-hatch-composer-chrome]") || document;
+const input = chrome.querySelector('input[type="file"]') || document.querySelector('input[type="file"]');
+if (!input) return reply(false, "no_file_input", "Không thấy ô chọn file của Muse");
+const dt = new DataTransfer();
+for (const f of files) {
+  const bin = atob(f.b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  dt.items.add(new File([u8], f.name, { type: f.mime }));
+}
+input.files = dt.files;
+input.dispatchEvent(new Event("input", { bubbles: true }));
+input.dispatchEvent(new Event("change", { bubbles: true }));
+return reply(true, "attached", "", { count: dt.files.length });
+""")
+
+
+ATTACH_STATE_JS = _wrap(r"""
+// Ảnh đã đính kèm hiện thành ô xem trước trong khung ô nhập; đang tải lên thì có thanh tiến trình / aria-busy.
+const chrome = document.querySelector("[data-hatch-composer-chrome]");
+if (!chrome) return reply(false, "no_composer", "Không thấy khung ô nhập của Muse");
+const imgs = [...chrome.querySelectorAll("img")].filter((i) => i.getBoundingClientRect().width > 0).length;
+const busy = chrome.querySelectorAll('[role="progressbar"], [aria-busy="true"]').length;
+return reply(true, "attach_state", "", { images: imgs, busy, html: chrome.outerHTML.slice(0, 3000) });
+""")
+
+
 def submit_js(message: str) -> str:
     """Bấm Gửi khi ô nhập đúng là tin cần gửi (tránh gửi nhầm nội dung khác)."""
     return _wrap(f"const message = {json.dumps(message)};\n" + r"""
@@ -218,9 +252,21 @@ const status = nav ? clean(nav.innerText) : "";
 if (/đang tạo/i.test(status)) busy = true;
 // Tin hiện trong chat ngay khi bấm Gửi (optimistic); "Vẫn đang gửi" dưới tin = server chưa nhận.
 const anchorTail = clean((anchor.nextElementSibling || {}).innerText || "") + " " + clean(anchor.innerText).slice(-80);
-const sending = /vẫn đang gửi|đang gửi/i.test(anchorTail) || /vẫn đang gửi/i.test(clean(document.body.innerText).slice(-3000));
+const bodyTail = clean(document.body.innerText).slice(-3000);
+const sending = /vẫn đang gửi|đang gửi/i.test(anchorTail) || /vẫn đang gửi/i.test(bodyTail);
+// Thông báo lỗi có thể hiện ngoài lượt trả lời (toast/banner), vd. tạo video không khả dụng ở quốc gia/khu vực:
+// gom các câu nhắc tới quốc gia/khu vực để runner quyết định (lọc kỹ bằng regex phía Python).
+const notices = [];
+for (const el of document.querySelectorAll('[role="alert"], [role="status"], [aria-live], [data-sonner-toast]')) {
+  const t = clean(el.innerText);
+  if (t) notices.push(t.slice(0, 300));
+}
+for (const part of bodyTail.split(/(?<=[.!?])\s+/)) {
+  if (/quốc gia|khu vực|lãnh thổ|countr|region|territor|location/i.test(part)) notices.push(clean(part).slice(0, 300));
+}
 return reply(true, "poll", "", {
   seq, videos, texts, busy, sending, status: status.slice(0, 80), reply_count: items.length, path: location.pathname,
+  notices: [...new Set(notices)].filter((t) => /quốc gia|khu vực|lãnh thổ|countr|region|territor|location/i.test(t)).slice(0, 5),
 });
 """)
 

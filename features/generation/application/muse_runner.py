@@ -42,7 +42,12 @@ from features.generation.domain.muse import (
     MUSE_BATCH_MAX,
     MUSE_BATCH_MIN,
     MUSE_PROVIDER,
+    SUBJECT_BATCH_MAX,
+    SUBJECT_DIR_PARTS,
     build_muse_message,
+    build_subject_note,
+    is_subject_prompt,
+    load_subject,
     prompt_match_key,
 )
 from features.generation.project.csv_loader import output_dir_for_csv, video_path_for
@@ -60,6 +65,11 @@ MAX_SEND_FAILURES = 3
 # Muse vẫn chưa phản hồi gì (không "đang nhập", không tin trả lời) thì mở đoạn chat mới và gửi lại batch.
 SEND_STUCK_SECONDS = 60
 MAX_STUCK_RETRIES = 2
+# Trang điều khiển có lúc ngừng nhận cập nhật từ server (02/12/2026, batch kèm ảnh tham chiếu: đứng ở "busy,
+# 1 tin trả lời, 0 video" 20 phút trong khi tải lại trang thấy đủ 3 video). Trạng thái poll đứng yên chừng này
+# giây thì tải lại đúng đoạn chat rồi poll tiếp; tối đa chừng này lần mỗi batch (timeout batch vẫn áp dụng).
+STALE_RELOAD_SECONDS = 300
+MAX_STALE_RELOADS = 3
 # Muse báo hết hạn mức ngay trong chat (chữ chính xác chưa ghi nhận được, khớp rộng cả tiếng Anh/Việt).
 QUOTA_REPLY_RE = re.compile(
     r"weekly (usage )?limit|usage limit|reached (your|the) (weekly )?limit|out of (free )?(usage|credits|tokens)"
@@ -72,6 +82,29 @@ MAX_QUOTA_RETRIES = 2
 # (log 14–16/10/2026), vẫn trừ tokens. Cả batch không có video → đưa về hàng đợi, báo tài khoản tạm lỗi
 # (on_unavailable: đổi tài khoản / chờ); mỗi prompt gửi lại tối đa chừng này lần rồi mới báo lỗi.
 MAX_EMPTY_RETRIES = 3
+# Muse báo tài khoản hết lượt video trong 24 giờ ("[mã] đã hết giới hạn video 24 giờ", ghi nhận 11/2026):
+# gửi lại bằng tài khoản này cũng lỗi → đưa prompt về hàng đợi, báo bộ quản lý tài khoản để đổi tài khoản khác.
+VIDEO_LIMIT_RE = re.compile(
+    r"(giới hạn|hạn mức|lượt)\s*(tạo\s*)?video\s*(trong\s*)?24\s*(giờ|h)"
+    r"|(24[- ]?hour|daily)\s*(video\s*)?(generation\s*)?limit",
+    re.IGNORECASE,
+)
+# Mỗi prompt bị trả về vì hết lượt 24h tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
+MAX_LIMIT_RETRIES = 6
+# Muse báo tài khoản không được tạo video ở quốc gia/khu vực của nó ("Tính năng tạo video hiện không khả dụng ở
+# quốc gia/khu vực của tài khoản này", có tài khoản báo tiếng Anh): gửi lại bằng tài khoản này cũng vô ích → bắt ngay
+# khi thấy (không chờ trả lời xong), đưa batch về hàng đợi, khóa tài khoản và đổi sang tài khoản khác.
+REGION_BLOCK_RE = re.compile(
+    r"(không|chưa)\s+(còn\s+)?(khả dụng|hỗ trợ|được hỗ trợ|có sẵn|được phép|hoạt động)[^.!?]{0,60}"
+    r"(quốc gia|khu vực|vùng lãnh thổ|lãnh thổ)"
+    r"|(quốc gia|khu vực|vùng lãnh thổ|lãnh thổ)[^.!?]{0,60}(không|chưa)\s+(được\s+)?(khả dụng|hỗ trợ|có sẵn|cho phép)"
+    r"|(not|n't|un)\s*(yet\s+|currently\s+)?(available|supported|offered|allowed)[^.!?]{0,60}"
+    r"\b(countr(y|ies)|regions?|territor(y|ies)|locations?)\b"
+    r"|\b(countr(y|ies)|regions?|territor(y|ies)|locations?)\b[^.!?]{0,40}(not|n't|un)\s*(yet\s+)?(available|supported)",
+    re.IGNORECASE,
+)
+# Mỗi prompt bị trả về vì hạn chế khu vực tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
+MAX_REGION_RETRIES = 6
 # Prompt bị từ chối thật (nội dung) thì không gửi lại.
 POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
@@ -117,6 +150,17 @@ def _shared_reference_paths(jobs: list[VideoJob]) -> list[str]:
     return list(jobs[0].reference_paths)
 
 
+def tail_batch_size(remaining: int, size: int, lanes: int) -> int:
+    """Số prompt một luồng lấy khi nhiều luồng chung hàng đợi.
+
+    Còn nhiều hơn một batch nhưng chưa đủ cho mọi luồng một batch đầy: chia đều để các luồng xong gần cùng lúc
+    (vd. còn 6, batch 5, 2 luồng → 3 + 3 thay vì 5 + 1). Phần còn lại sau đó luôn ≤ 1 batch nên luồng sau lấy hết.
+    """
+    if lanes <= 1 or remaining <= size or remaining >= size * lanes:
+        return size
+    return min(size, -(-remaining // lanes))
+
+
 def _guarded(method):
     """Callback từ Qt: lỗi Python bất ngờ ghi vào file log thay vì mất trong stderr."""
 
@@ -139,6 +183,7 @@ class MuseClientLike(Protocol):
     def send_message_with_attachments(
         self, message: str, key: str, paths: list[str], callback: Any
     ) -> None: ...  # noqa: E704
+    def attach_images(self, paths: list[str], callback: Any) -> None: ...  # noqa: E704
     def poll(self, key: str, callback: Any) -> None: ...  # noqa: E704
     def download_video(self, key: str, index: int, callback: Any) -> None: ...  # noqa: E704
 
@@ -179,10 +224,21 @@ class MuseRunner(QObject):
         self.on_quota: Callable[[], None] | None = None
         # Cả batch không có video (lỗi tạm phía trang): báo cho bộ quản lý tài khoản; None = báo lỗi từng mã như cũ.
         self.on_unavailable: Callable[[], None] | None = None
+        # Trang báo tài khoản hết lượt video 24 giờ: báo bộ quản lý tài khoản (khóa tài khoản, đổi sang tài khoản khác).
+        self.on_video_limit: Callable[[], None] | None = None
+        self._limit_retries: dict[str, int] = {}
+        # Trang báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: báo bộ quản lý tài khoản (khóa, đổi tài khoản).
+        self.on_region_blocked: Callable[[], None] | None = None
+        self._region_retries: dict[str, int] = {}
+        # Chủ thể có thật của tập (footage/anh_tham_chieu/): {"name", "names", "images"} hoặc None.
+        self._subject: dict | None = None
+        self._batch_subject = False
         # Số lần mỗi job (theo asset_id) đã bị trả về vì batch trống video.
         self._empty_retries: dict[str, int] = {}
         # Số prompt mỗi tin; đổi giữa chừng thì áp dụng từ batch kế tiếp.
         self.batch_size = MUSE_BATCH_DEFAULT
+        # Số luồng đang cùng lấy việc từ hàng đợi chung (bộ điều phối gán): dùng để chia đều phần cuối hàng đợi.
+        self.lane_count: Callable[[], int] | None = None
         # Hàng đợi có thể dùng chung giữa hai runner: chỉ sửa tại chỗ, không gán list mới.
         self._queue: list[VideoJob] = queue if queue is not None else []
         # Batch đang chờ Muse / đang tải; job xong hoặc lỗi thì rời batch.
@@ -201,6 +257,9 @@ class MuseRunner(QObject):
         self._acked = False
         self._stuck_retries = 0
         self._poll_state = ""
+        # Lúc trạng thái poll đổi lần cuối, và số lần đã tải lại đoạn chat cho batch này.
+        self._state_since = 0.0
+        self._stale_reloads = 0
         # allow_resubmit gốc của job trong batch, để trả lại khi phải gửi lại batch bị kẹt.
         self._batch_resubmit: dict[int, bool] = {}
         self._downloads: list[tuple[VideoJob, int]] = []
@@ -288,7 +347,7 @@ class MuseRunner(QObject):
         """Không gửi tiếp được (hết hạn mức, lỗi đăng nhập...). Runner kia còn chạy thì để lại hàng đợi cho nó."""
         self.retired = True
         if self.peer_active is not None and self.peer_active():
-            self._log("WARN", f"{message} Dừng {self.spec.name}, phần còn lại do luồng kia tạo tiếp.")
+            self._log("WARN", f"{message} Dừng {self.spec.name}, phần còn lại do luồng khác tạo tiếp.")
             self.stopping = True
             self._next_timer.stop()
             self._finish_if_idle()
@@ -339,7 +398,16 @@ class MuseRunner(QObject):
         self._stuck_retries = 0
         self._quota_retries = 0
         self._empty_retries.clear()
+        self._limit_retries.clear()
         self._chat_sent = -1
+        self._subject = load_subject(self.csv_path.parent.joinpath(*SUBJECT_DIR_PARTS))
+        if self._subject:
+            count = sum(1 for job in self._queue if self._is_subject(job))
+            self._log(
+                "INFO",
+                f"Chủ thể có thật: {self._subject['name']} · {len(self._subject['images'])} ảnh thật · {count} clip có "
+                f"chủ thể (ảnh khung đầu sửa từ ảnh thật, tối đa {SUBJECT_BATCH_MAX} clip/tin).",
+            )
         self.running_changed.emit(True)
         self._log("INFO", f"Bắt đầu tạo video bằng {self.spec.name} (16:9, {self.batch_size} prompt/tin), hàng đợi còn {len(self._queue)}.")
         self._poll_timer.start()
@@ -411,22 +479,42 @@ class MuseRunner(QObject):
             self._give_up(f"Không dùng được {self.spec.name}: {message}")
             return
         size = self.batch_size if self._chat_batch_mode else 1
-        if self.spec.provider != MUSE_PROVIDER:
-            # Meta AI chưa có luồng gắn file. Khi chạy song song, để nguyên job có ref cho Muse
-            # và lấy các job chữ ở phía sau hàng đợi; chế độ chỉ Meta thì báo rõ thay vì gửi sai.
-            jobs = [job for job in self._queue if not job.reference_paths][:size]
-            if not jobs:
-                self._give_up(f"{self.spec.name} không hỗ trợ ảnh ref; hãy chọn Muse cho các dòng có ref.")
-                return
-            for job in jobs:
-                self._queue.remove(job)
-            self._submit(jobs)
+        if size > 1 and self.lane_count is not None:
+            size = tail_batch_size(len(self._queue), size, self.lane_count())
+        jobs = self._take_jobs(size)
+        if not jobs:
+            if self.peer_active is not None and self.peer_active():
+                # Chỉ còn clip cần ảnh mà trang này không làm được: để lại cho Muse.
+                self._log("INFO", f"Phần còn lại cần ảnh tham chiếu, để Muse tạo. Dừng {self.spec.name}.")
+                self.retired = True
+                self.stopping = True
+                self._finish_if_idle()
+            else:
+                self._give_up(f"{self.spec.name} không hỗ trợ ảnh tham chiếu; hãy chọn Muse cho các dòng này.")
             return
-        # Chỉ gom các prompt liên tiếp dùng cùng một bộ ref. Khi ref đổi, tách tin để Muse không
-        # áp nhầm attachment; các prompt không ref vẫn batch riêng như trước.
-        jobs = _take_muse_batch_jobs(self._queue, size)
-        del self._queue[: len(jobs)]
         self._submit(jobs)
+
+    def _is_subject(self, job: VideoJob) -> bool:
+        return bool(self._subject) and is_subject_prompt(job.prompt, self._subject["names"])
+
+    def _take_jobs(self, size: int) -> list[VideoJob]:
+        """Lấy batch không trộn clip thường, chủ thể thật, hay các bộ ảnh ref khác nhau."""
+        if self.spec.provider != MUSE_PROVIDER:
+            # Meta AI không có luồng gắn file; các job cần ảnh phải được Muse xử lý.
+            jobs = [job for job in self._queue if not job.reference_paths and not self._is_subject(job)][:size]
+        else:
+            # Giữ thứ tự và dừng ngay khi loại/bộ ảnh đổi để attachment không áp nhầm prompt.
+            candidates = _take_muse_batch_jobs(self._queue, size)
+            subject = self._is_subject(candidates[0]) if candidates else False
+            limit = min(size, SUBJECT_BATCH_MAX) if subject else size
+            jobs = []
+            for job in candidates:
+                if self._is_subject(job) != subject or len(jobs) >= limit:
+                    break
+                jobs.append(job)
+        for job in jobs:
+            self._queue.remove(job)
+        return jobs
 
     def _submit(self, jobs: list[VideoJob]) -> None:
         now = time.time()
@@ -449,6 +537,8 @@ class MuseRunner(QObject):
         self._sent = False
         self._acked = False
         self._poll_state = ""
+        self._state_since = now
+        self._stale_reloads = 0
         self._downloads = []
         self._batch_resubmit = {id(job): job.allow_resubmit for job in jobs}
         for job in jobs:
@@ -474,11 +564,38 @@ class MuseRunner(QObject):
         rows = ",".join(str(job.row_number) for job in jobs)
         self._diag(f"send {ids} rows={rows} key={self._key!r} message={compact(message)}")
         batch = self._batch
-        callback = lambda ok, error: self._on_sent(batch, ok, error)
-        if references:
-            self.client.send_message_with_attachments(message, self._key, references, callback)
-        else:
-            self.client.send_message(message, self._key, callback)
+        subject = self._subject if self.spec.provider == MUSE_PROVIDER and all(self._is_subject(j) for j in jobs) else None
+        self._batch_subject = subject is not None
+        # Ảnh khai báo trên dòng CSV có độ ưu tiên cao hơn bộ ảnh chủ thể dùng chung.
+        refs = references or (list(subject["images"]) if subject else [])
+        if subject:
+            # Lệnh đặt sau phần nhắc quy tắc (nếu có), trước danh sách prompt; gắn ảnh thật ở MỌI tin có chủ thể.
+            note = build_subject_note(subject["name"], [Path(p).name for p in refs])
+            rules_end = message.find("\n\n")
+            message = message[: rules_end + 2] + note + message[rules_end + 2 :] if first_in_chat and rules_end >= 0 else note + message
+
+        def send() -> None:
+            self.client.send_message(message, self._key, lambda ok, error: self._on_sent(batch, ok, error))
+
+        if not refs:
+            send()
+            return
+        if subject:
+            self._log("INFO", f"Clip có chủ thể {subject['name']}: đính kèm {len(refs)} ảnh thật, Muse sửa ảnh làm khung đầu.")
+
+        def on_attached(ok: bool, error: str) -> None:
+            if batch is not self._batch:
+                return
+            if not ok:
+                if references:
+                    # Ref chỉ định rõ trong CSV là đầu vào bắt buộc; không gửi sai yêu cầu khi thiếu ảnh.
+                    self._on_sent(batch, False, error)
+                    return
+                # Bộ ảnh chủ thể là lớp tăng chất lượng: giữ hành vi fallback của luồng cũ.
+                self._log("WARN", f"Không đính kèm được ảnh thật ({error}); gửi tin không kèm ảnh, soát chủ thể kỹ các mã này.")
+            send()
+
+        self.client.attach_images(refs, on_attached)
 
     @_guarded
     def _on_sent(self, batch: list[VideoJob], ok: bool, error: str) -> None:
@@ -489,6 +606,7 @@ class MuseRunner(QObject):
             self._chat_sent += len(batch)
             self._sent = True
             self._sent_at = time.time()
+            self._state_since = self._sent_at
             self._diag(f"{self.spec.name} đã nhận tin {', '.join(job.asset_id for job in batch)}")
             return
         self._send_failures += 1
@@ -526,6 +644,7 @@ class MuseRunner(QObject):
             return
         if error or not (result or {}).get("ok"):
             self._diag(f"poll {self._batch_ids()} lỗi: {error or compact(result)}")
+            self._reload_if_stale()
             return
         data = (result or {}).get("data") or {}
         texts = [str(t) for t in data.get("texts") or []]
@@ -538,6 +657,8 @@ class MuseRunner(QObject):
         busy = bool(data.get("busy"))
         seq = [item for item in data.get("seq") or [] if isinstance(item, dict)]
         videos = [item for item in seq if "video" in item]
+        if not any(v.get("has_src") for v in videos) and self._handle_region_block(batch, texts, data):
+            return
         replies = int(data.get("reply_count") or 0)
         state = (
             f"busy={busy} sending={bool(data.get('sending'))} status={data.get('status')!r} replies={replies} "
@@ -545,7 +666,10 @@ class MuseRunner(QObject):
         )
         if state != self._poll_state:
             self._poll_state = state
+            self._state_since = time.time()
             self._diag(f"poll {self._batch_ids()} sau {int(time.time() - self._sent_at)}s: {state}")
+        elif self._acked and self._reload_if_stale():
+            return
         if busy or replies:
             self._acked = True
             self._stuck_retries = 0
@@ -567,6 +691,59 @@ class MuseRunner(QObject):
         all_ready = all(match[job.asset_id]["video"] is not None and match[job.asset_id]["has_src"] for job in batch)
         if (all_ready and not busy) or settled:
             self._resolve_batch(batch, match)
+
+    def _handle_region_block(self, batch: list[VideoJob], texts: list[str], data: dict[str, Any]) -> bool:
+        """Muse báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: trả batch về hàng đợi, đổi tài khoản ngay."""
+        notices = [str(t) for t in data.get("notices") or []]
+        hit = next((m for m in (REGION_BLOCK_RE.search(t) for t in texts + notices) if m), None)
+        if hit is None:
+            return False
+        text = hit.string[:200]
+        ids = self._batch_ids()
+        if self.on_region_blocked is None or any(
+            self._region_retries.get(job.asset_id, 0) >= MAX_REGION_RETRIES for job in batch
+        ):
+            for job in list(batch):
+                self._fail(job, f"{self.spec.name} báo hạn chế khu vực: \"{text}\"")
+            self._schedule_next()
+            return True
+        self._log(
+            "WARN",
+            f"{self.spec.name}: tài khoản bị hạn chế tạo video theo quốc gia/khu vực khi tạo {ids} (\"{text}\"). "
+            "Đưa về hàng đợi, đổi tài khoản khác.",
+        )
+        for job in batch:
+            self._region_retries[job.asset_id] = self._region_retries.get(job.asset_id, 0) + 1
+            job.status = JOB_PENDING
+            job.started_at = 0.0
+            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
+        self._batch = []
+        if not self.stopping:
+            self._queue[:0] = batch
+        for job in batch:
+            self.job_changed.emit(job)
+        self._chat_sent = -1
+        self.on_region_blocked()
+        self._schedule_next()
+        return True
+
+    def _reload_if_stale(self) -> bool:
+        """Trạng thái poll đứng yên quá STALE_RELOAD_SECONDS: tải lại đoạn chat (trang live có thể đã ngừng cập nhật)."""
+        if self._stale_reloads >= MAX_STALE_RELOADS or time.time() - self._state_since < STALE_RELOAD_SECONDS:
+            return False
+        reload_chat = getattr(self.client, "reload_chat", None)
+        if reload_chat is None or not reload_chat():
+            return False
+        self._stale_reloads += 1
+        self._state_since = time.time()
+        self._settle_sig = ""
+        self._settle_count = 0
+        self._log(
+            "WARN",
+            f"{self.spec.name} không đổi trạng thái {STALE_RELOAD_SECONDS // 60} phút cho batch {self._batch_ids()}: "
+            f"tải lại đoạn chat để đọc kết quả (lần {self._stale_reloads}/{MAX_STALE_RELOADS}).",
+        )
+        return True
 
     def _resend_stuck(self, batch: list[VideoJob], state: str) -> None:
         """Muse không phản hồi tin vừa gửi: đưa batch về đầu hàng đợi, mở đoạn chat mới rồi gửi lại."""
@@ -660,6 +837,9 @@ class MuseRunner(QObject):
             self._download_next()
             return
         if settled and self._last_reply:
+            if VIDEO_LIMIT_RE.search(self._last_reply) and self._requeue_video_limit([job]):
+                self._schedule_next()
+                return
             if self._requeue_for_quota([job]) or self._requeue_empty([job], [self._last_reply]):
                 return
             self._fail(job, f"{self.spec.name} trả lời nhưng không có video: \"{self._last_reply[:300]}\"")
@@ -670,7 +850,21 @@ class MuseRunner(QObject):
         name = self.spec.name
         self._log("INFO", f"{name} trả lời batch {self._batch_ids()} sau {seconds}s.")
         self._diag(f"ghép video batch: {compact(match)}")
-        if not any(match[job.asset_id]["video"] is not None for job in batch):
+        no_video = not any(match[job.asset_id]["video"] is not None for job in batch)
+        # Hết lượt video 24 giờ: theo chữ của từng mã, hoặc cả câu trả lời khi không mã nào có video.
+        limited = [
+            job for job in batch
+            if match[job.asset_id]["video"] is None and VIDEO_LIMIT_RE.search(match[job.asset_id]["note"] or "")
+        ]
+        if no_video and not limited and VIDEO_LIMIT_RE.search(self._last_reply):
+            limited = list(batch)
+        if limited and self._requeue_video_limit(limited):
+            if not self._batch:
+                self._schedule_next()
+                return
+            batch = [job for job in batch if job in self._batch]
+            no_video = False
+        if no_video:
             if self._requeue_for_quota(batch) or self._requeue_empty(batch, [match[job.asset_id]["note"] for job in batch]):
                 return
         quota_jobs: list[VideoJob] = []
@@ -692,6 +886,32 @@ class MuseRunner(QObject):
         if quota_jobs:
             self._requeue_quota_jobs(quota_jobs)
         self._download_next()
+
+    def _requeue_video_limit(self, jobs: list[VideoJob]) -> bool:
+        """Tài khoản hết lượt video 24 giờ: đưa các prompt này về đầu hàng đợi, báo đổi tài khoản.
+
+        False khi không có bộ quản lý tài khoản hoặc prompt đã bị trả về quá nhiều lần (để báo lỗi như thường).
+        """
+        if self.on_video_limit is None:
+            return False
+        if any(self._limit_retries.get(job.asset_id, 0) >= MAX_LIMIT_RETRIES for job in jobs):
+            return False
+        for job in jobs:
+            self._limit_retries[job.asset_id] = self._limit_retries.get(job.asset_id, 0) + 1
+            job.status = JOB_PENDING
+            job.started_at = 0.0
+            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
+            if job in self._batch:
+                self._batch.remove(job)
+        ids = ", ".join(job.asset_id for job in jobs)
+        self._log("WARN", f"{self.spec.name}: tài khoản hết lượt video 24 giờ khi tạo {ids}. Đưa về hàng đợi, đổi tài khoản khác.")
+        if not self.stopping:
+            self._queue[:0] = jobs
+        for job in jobs:
+            self.job_changed.emit(job)
+        self._chat_sent = -1
+        self.on_video_limit()
+        return True
 
     def _requeue_quota_jobs(self, jobs: list[VideoJob]) -> None:
         """Trang ghi "hết quota" cho các mã này: đưa về đầu hàng đợi, báo bộ quản lý tài khoản để đổi tài khoản."""

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import csv
-import os
+import io
 from pathlib import Path
+
+from app.atomic_io import looks_corrupt, restore_from_backup, write_text_atomic
 
 
 ASSET_USAGE_COLUMNS = ("provider", "path")
@@ -21,6 +23,10 @@ def update_beat_asset_usage(
 ) -> None:
     """Write `provider` và `path` vào đúng row asset trong CSV nguồn."""
     source_path = Path(csv_path)
+    if looks_corrupt(source_path):
+        # Không ghi đè gì lên file hỏng; lấy lại bản `.bak` rồi mới cập nhật.
+        if not restore_from_backup(source_path):
+            raise ValueError(f"CSV bị hỏng (có thể do mất điện) và không có bản .bak: {source_path}")
     rows, fieldnames = _read_csv(source_path)
     if not rows:
         return
@@ -78,10 +84,10 @@ def _find_target_row(
 
 
 def _write_csv_atomic(path: Path, fieldnames: list[str], rows: list[dict[str, str]]) -> None:
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
-    with tmp_path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({name: row.get(name, "") for name in fieldnames})
-    os.replace(tmp_path, path)
+    """Ghi lại CSV an toàn khi mất điện; giữ `<csv>.bak` là bản tốt trước đó."""
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({name: row.get(name, "") for name in fieldnames})
+    write_text_atomic(path, buffer.getvalue(), encoding="utf-8-sig", keep_backup=True)

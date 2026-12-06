@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 from urllib.error import HTTPError
@@ -20,10 +21,10 @@ from infrastructure.downloads.accelerated_downloader import (
 from infrastructure.downloads.download_logger import DownloadLogger
 
 
-WIKIMEDIA_MIN_REQUEST_INTERVAL_SECONDS = 2.5
+WIKIMEDIA_POST_DOWNLOAD_DELAY_MIN_SECONDS = 1.0
+WIKIMEDIA_POST_DOWNLOAD_DELAY_MAX_SECONDS = 3.0
 HTTP_429_MAX_ATTEMPTS = 3
-_wikimedia_request_lock = threading.Lock()
-_last_wikimedia_request_at = 0.0
+_wikimedia_download_lock = threading.Lock()
 
 
 class DirectDownloader(QThread):
@@ -54,7 +55,7 @@ class DirectDownloader(QThread):
         self.request.output_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            self._download_with_retries(output_path, started_at)
+            completed_at = self._download_with_provider_throttle(output_path, started_at)
         except Exception as exc:
             output_path.unlink(missing_ok=True)
             message = f"{self.request.beat}: lỗi tải trực tiếp: {exc}"
@@ -62,7 +63,8 @@ class DirectDownloader(QThread):
             self.download_finished.emit(AcceleratedDownloadResult(False, message))
             return
 
-        elapsed = max(0.001, time.monotonic() - started_at)
+        # Không tính cooldown sau download vào thời gian và tốc độ tải thực tế.
+        elapsed = max(0.001, completed_at - started_at)
         size = output_path.stat().st_size if output_path.is_file() else 0
         if size <= 0:
             message = f"{self.request.beat}: lỗi tải trực tiếp: file rỗng"
@@ -87,13 +89,34 @@ class DirectDownloader(QThread):
             )
         )
 
+    def _download_with_provider_throttle(self, output_path, started_at: float) -> float:
+        """Tuần tự hoá Wikimedia và nghỉ 1–3 giây sau khi tải xong."""
+        if not _is_wikimedia_url(self.request.url):
+            self._download_with_retries(output_path, started_at)
+            return time.monotonic()
+
+        # Giữ lock suốt lúc tải và cooldown để lượt Wikimedia kế tiếp không thể
+        # bắt đầu trước khi file hiện tại tải xong rồi nghỉ đủ thời gian.
+        with _wikimedia_download_lock:
+            self._download_with_retries(output_path, started_at)
+            completed_at = time.monotonic()
+            delay = random.uniform(
+                WIKIMEDIA_POST_DOWNLOAD_DELAY_MIN_SECONDS,
+                WIKIMEDIA_POST_DOWNLOAD_DELAY_MAX_SECONDS,
+            )
+            self._write_log(
+                "INFO",
+                f"{self.request.beat}: Wikimedia nghỉ {delay:.1f}s trước lượt tải tiếp theo",
+            )
+            time.sleep(delay)
+            return completed_at
+
     def _download_with_retries(self, output_path, started_at: float) -> None:
-        """Retry HTTP 429 và giãn nhịp riêng cho upload.wikimedia.org."""
+        """Retry HTTP 429 cho direct download."""
         for attempt in range(1, HTTP_429_MAX_ATTEMPTS + 1):
             if self._cancelled:
                 raise RuntimeError("download_cancelled")
             try:
-                _wait_for_request_slot(self.request.url)
                 self._download_once(output_path, started_at)
                 return
             except HTTPError as exc:
@@ -163,16 +186,9 @@ def _safe_int(value: object) -> int:
         return 0
 
 
-def _wait_for_request_slot(url: str) -> None:
-    global _last_wikimedia_request_at
+def _is_wikimedia_url(url: str) -> bool:
     host = urlsplit(str(url or "")).netloc.lower()
-    if not host.endswith(".wikimedia.org"):
-        return
-    with _wikimedia_request_lock:
-        elapsed = time.monotonic() - _last_wikimedia_request_at
-        if elapsed < WIKIMEDIA_MIN_REQUEST_INTERVAL_SECONDS:
-            time.sleep(WIKIMEDIA_MIN_REQUEST_INTERVAL_SECONDS - elapsed)
-        _last_wikimedia_request_at = time.monotonic()
+    return host == "wikimedia.org" or host.endswith(".wikimedia.org")
 
 
 def _retry_after_seconds(exc: HTTPError, attempt: int) -> float:

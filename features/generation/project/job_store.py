@@ -9,6 +9,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from app.atomic_io import write_text_atomic
 from app.paths import recovery_dir, user_data_dir
 from features.generation.domain.models import GenerationFeatures, VideoSettings
 from features.generation.domain.muse import MUSE_BATCH_DEFAULT, MUSE_BATCH_MAX, MUSE_BATCH_MIN
@@ -73,10 +74,10 @@ def save_muse_batch_size(size: int) -> None:
 
 
 def load_chat_video_mode(default: str) -> str:
-    """Bên tạo video ở trang Muse/Meta lần trước (khóa `chat_video.mode`): both | muse | meta."""
+    """Bên tạo video ở trang Muse/Meta lần trước (khóa `chat_video.mode`): both | muse | muse2 | muse3 | meta."""
     section = _read_settings_file().get("chat_video")
     mode = section.get("mode") if isinstance(section, dict) else None
-    return mode if mode in ("both", "muse", "meta") else default
+    return mode if mode in ("both", "muse", "muse2", "muse3", "meta") else default
 
 
 def save_chat_video_mode(mode: str) -> None:
@@ -267,7 +268,4 @@ def _unlink(path: Path) -> None:
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2))

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import random
 import re
+import threading
+import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -14,7 +17,11 @@ WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
 WIKIMEDIA_DEFAULT_TIMEOUT_SECONDS = 30
 WIKIMEDIA_MAX_PER_PAGE = 50
 WIKIMEDIA_DOWNLOAD_WIDTH = 1920
+WIKIMEDIA_API_DELAY_MIN_SECONDS = 1.0
+WIKIMEDIA_API_DELAY_MAX_SECONDS = 3.0
 USER_AGENT = "YouTubeSuite/0.1 (local desktop media workflow)"
+
+_wikimedia_api_lock = threading.Lock()
 
 _FILE_QUERY_PATTERN = re.compile(
     r"^(?:wikimedia\s+commons\s+)?(file\s*:\s*.+?)(?:\s+[—–]\s+.*)?$",
@@ -83,14 +90,20 @@ def _clean_search_query(query: str) -> str:
 def _request_json(params: dict[str, object], timeout_seconds: int) -> dict[str, Any]:
     request_url = f"{WIKIMEDIA_API_URL}?{urlencode(params)}"
     request = Request(request_url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    try:
-        with urlopen(request, timeout=timeout_seconds) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        raise WikimediaApiError(f"Wikimedia API lỗi HTTP {exc.code}: {detail}") from exc
-    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise WikimediaApiError(f"Không gọi được Wikimedia API: {exc}") from exc
+    # Các worker search có thể nối tiếp rất nhanh, nhất là query chính xác
+    # `Wikimedia Commons File:`. Giữ lock cả request lẫn cooldown để request
+    # kế tiếp không thể bắt đầu trước khi lượt hiện tại nghỉ đủ 1–3 giây.
+    with _wikimedia_api_lock:
+        try:
+            with urlopen(request, timeout=timeout_seconds) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            raise WikimediaApiError(f"Wikimedia API lỗi HTTP {exc.code}: {detail}") from exc
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise WikimediaApiError(f"Không gọi được Wikimedia API: {exc}") from exc
+        finally:
+            time.sleep(random.uniform(WIKIMEDIA_API_DELAY_MIN_SECONDS, WIKIMEDIA_API_DELAY_MAX_SECONDS))
 
     if not isinstance(payload, dict):
         raise WikimediaApiError("Wikimedia API trả về dữ liệu không hợp lệ")

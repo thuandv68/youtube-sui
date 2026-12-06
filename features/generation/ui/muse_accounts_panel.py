@@ -247,6 +247,10 @@ class MuseAccountsPanel(QWidget):
         super().__init__(parent)
         self.manager = manager
         self.is_generating = is_generating
+        # (tài khoản luồng 1, luồng 2, luồng 3...) khi chạy nhiều luồng Muse; () = không đánh dấu luồng.
+        self.lane_ids: Callable[[], tuple[str, ...]] = lambda: ()
+        # Các luồng Muse phụ (tên, manager) cho menu "Dùng cho Muse 2/3"; rỗng = chỉ một luồng.
+        self.extra_lanes: list[tuple[str, MuseAccountManager]] = []
         self._build()
         manager.accounts_changed.connect(self.refresh)
         self.refresh()
@@ -335,9 +339,13 @@ class MuseAccountsPanel(QWidget):
         selected = self._selected_id()
         scroll = self.list.verticalScrollBar().value()
         self.list.clear()
+        lane_ids = self.lane_ids()
         for account in store.accounts:
-            active = account.id == store.current_id
+            lane = next((i for i, lane_id in enumerate(lane_ids, start=1) if lane_id and lane_id == account.id), 0)
+            active = account.id == store.current_id or lane > 0
             status_text, color = self._status(account, active, now)
+            if lane:
+                status_text = f"Muse {lane} · {status_text}"
             enabled = getattr(account, "enabled", True) or not self.ROTATION_PICK
             cookie_warn = bool(account.cookie_expires) and account.cookie_expires - now < _COOKIE_WARN_SECONDS
             item = QListWidgetItem()
@@ -384,6 +392,12 @@ class MuseAccountsPanel(QWidget):
         status = account.status(now)
         if status == STATUS_INVALID:
             return "Lỗi cookie · cần cập nhật", _STATUS_COLOR[status]
+        if getattr(account, "region_blocked", False):
+            return "Bị hạn chế khu vực · không tạo được video", _STATUS_COLOR[STATUS_ALL_OUT]
+        limit_until = getattr(account, "video_limit_until", 0.0)
+        if limit_until > now:
+            until = time.strftime("%H:%M %d/%m", time.localtime(limit_until))
+            return f"Hết lượt video 24h · thử lại {until}", _STATUS_COLOR[STATUS_ALL_OUT]
         if status == STATUS_READY:
             label, color = ("Đang dùng", _ACTIVE_COLOR) if active else ("Sẵn sàng", _READY_COLOR)
             if account.free_percent is None:
@@ -445,6 +459,17 @@ class MuseAccountsPanel(QWidget):
         elif self._rotation_off(account_id):
             use.setText("Dùng tài khoản này (tick ô để bật)")
             use.setEnabled(False)
+        for name, lane in self.extra_lanes:
+            action = menu.addAction(f"Dùng cho {name}", lambda lane=lane: self._use_lane(lane, account_id))
+            owner = self._lane_owner(account_id)
+            if account_id == lane.current_id:
+                action.setText(f"Đang dùng cho {name}")
+                action.setEnabled(False)
+            elif owner:
+                action.setText(f"Dùng cho {name} (đang là tài khoản {owner})")
+                action.setEnabled(False)
+            elif self._rotation_off(account_id):
+                action.setEnabled(False)
         menu.addAction(self.CHECK_LABEL, lambda: self._check_one(account_id))
         menu.addAction("Cập nhật cookie", lambda: self._update_cookie(account_id))
         menu.addAction("Đổi tên", lambda: self._rename(account_id))
@@ -500,6 +525,18 @@ class MuseAccountsPanel(QWidget):
         self.manager.switch_to(account_id, "chọn tay")
         # Đọc lại hạn mức/token của tài khoản vừa chọn (Meta: kiểm tra đăng nhập).
         self.manager.check_current(lambda account, error: self._report(account, error))
+
+    def _lane_owner(self, account_id: str) -> str:
+        """Tên luồng đang dùng tài khoản này ("Muse 1", "Muse 2"...), "" nếu không luồng nào."""
+        if account_id == self.manager.store.current_id:
+            return "Muse 1"
+        return next((name for name, lane in self.extra_lanes if lane.current_id == account_id), "")
+
+    def _use_lane(self, lane: MuseAccountManager, account_id: str) -> None:
+        if self._blocked():
+            return
+        lane.switch_to(account_id, "chọn tay")
+        lane.check_current(lambda account, error: self._report(account, error))
 
     def _check_one(self, account_id: str) -> None:
         if self._blocked():

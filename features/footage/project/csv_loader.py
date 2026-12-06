@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+from app.atomic_io import CORRUPT_CSV_MESSAGE, ensure_readable_text
 from features.footage.domain.models import SearchInputRow, new_id
 from features.footage.domain.source_provider import infer_search_provider
 
@@ -24,23 +25,30 @@ def load_search_input_csv(path: str | Path) -> list[SearchInputRow]:
     if not csv_path.is_file():
         raise CsvLoadError(f"Không tìm thấy file CSV: {csv_path}")
 
+    if ensure_readable_text(csv_path) == "corrupt":
+        raise CsvLoadError(CORRUPT_CSV_MESSAGE.format(path=csv_path))
+
     rows: list[SearchInputRow] = []
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if not reader.fieldnames:
-            raise CsvLoadError("File CSV không có header.")
+    try:
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if not reader.fieldnames:
+                raise CsvLoadError("File CSV không có header.")
 
-        fieldnames = set(reader.fieldnames)
-        missing = [name for name in REQUIRED_SEARCH_COLUMNS if name not in fieldnames]
-        if not any(name in fieldnames for name in ITEM_TYPE_COLUMNS):
-            missing.append("item_type")
-        if missing:
-            raise CsvLoadError("CSV thiếu cột bắt buộc: " + ", ".join(missing))
+            fieldnames = set(reader.fieldnames)
+            missing = [name for name in REQUIRED_SEARCH_COLUMNS if name not in fieldnames]
+            if not any(name in fieldnames for name in ITEM_TYPE_COLUMNS):
+                missing.append("item_type")
+            if missing:
+                raise CsvLoadError("CSV thiếu cột bắt buộc: " + ", ".join(missing))
 
-        for row_number, raw in enumerate(reader, start=2):
-            row = _build_new_format_row(row_number, raw)
-            if row:
-                rows.append(row)
+            for row_number, raw in enumerate(reader, start=2):
+                row = _build_new_format_row(row_number, raw)
+                if row:
+                    rows.append(row)
+    except (csv.Error, UnicodeDecodeError) as exc:
+        # Không để lỗi parse lọt ra ngoài: UI chỉ bắt CsvLoadError, lọt là app im lặng.
+        raise CsvLoadError(f"Không đọc được file CSV ({exc}):\n{csv_path}") from exc
 
     if not rows:
         raise CsvLoadError("CSV không có dòng search hợp lệ.")

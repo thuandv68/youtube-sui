@@ -17,6 +17,7 @@ from features.footage.ai.model_catalog import (
     DEFAULT_OPENAI_MODEL,
     OPENAI_MODEL_OPTIONS,
 )
+from app.atomic_io import write_text_atomic
 from app.paths import user_data_dir
 from providers.stock.envato.constants import (
     DEFAULT_ENVATO_PHOTO_SEARCH_URL_TEMPLATE,
@@ -96,8 +97,7 @@ def save_settings(settings: AppSettings) -> None:
     """Lưu settings ra JSON."""
     normalized = normalize_settings(settings)
     path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(normalized), ensure_ascii=False, indent=2), encoding="utf-8")
+    write_text_atomic(path, json.dumps(asdict(normalized), ensure_ascii=False, indent=2), keep_backup=True)
 
 
 def normalize_settings(settings: AppSettings) -> AppSettings:

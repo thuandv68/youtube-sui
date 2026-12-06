@@ -44,7 +44,7 @@ FILL_TO_SUBMIT_MS = 500
 SEND_CONFIRM_SEC = 25
 SUBMIT_ATTEMPTS = 6
 SUBMIT_RETRY_MS = 1500
-ATTACH_TIMEOUT_SEC = 45
+ATTACH_TIMEOUT_SEC = 60
 ATTACH_RETRY_MS = 500
 ATTACH_FALLBACK_WAIT_MS = 3000
 DOWNLOAD_TIMEOUT_SEC = 120
@@ -217,6 +217,18 @@ class MuseClient(QObject):
             self.chat_url = url
             self.diag.emit(f"đoạn chat hiện tại: {url}")
 
+    def reload_chat(self) -> bool:
+        """Tải lại đúng đoạn chat đang dùng (trang live có lúc ngừng nhận cập nhật từ server).
+
+        False khi chưa biết URL đoạn chat (chưa tạo thread) thì không làm gì.
+        """
+        if not self.chat_url:
+            return False
+        self.diag.emit(f"tải lại đoạn chat {self.chat_url}")
+        self._keep_visible()
+        self.page.load(QUrl(self.chat_url))
+        return True
+
     def reload(self) -> None:
         """Mở lại trang chat (vd. sau khi người dùng vừa đăng nhập ở tab Đăng nhập Muse)."""
         self._set_state(MUSE_IDLE, "")
@@ -387,14 +399,21 @@ class MuseClient(QObject):
         paths: list[str],
         callback: Callable[[bool, str], None],
     ) -> None:
-        """Nạp ảnh trực tiếp vào composer Muse rồi gửi tin, không mở file picker."""
+        """Đính kèm ảnh vào composer Muse rồi gửi tin."""
+        self.attach_images(
+            paths,
+            lambda ok, error: self.send_message(message, key, callback) if ok else callback(False, error),
+        )
+
+    def attach_images(self, paths: list[str], callback: Callable[[bool, str], None]) -> None:
+        """Nạp ảnh trực tiếp vào composer và chờ upload xong, không mở file picker."""
         files = [str(Path(path).resolve()) for path in paths]
         missing = [path for path in files if not Path(path).is_file()]
         if missing:
             callback(False, "Không tìm thấy ảnh ref: " + ", ".join(missing))
             return
         if not files:
-            self.send_message(message, key, callback)
+            callback(True, "")
             return
         deadline = time.time() + ATTACH_TIMEOUT_SEC
         attached_at = {"value": 0.0}
@@ -425,7 +444,7 @@ class MuseClient(QObject):
             data = (result or {}).get("data") if isinstance((result or {}).get("data"), dict) else {}
             if not error and (result or {}).get("ok") and data.get("ready"):
                 self.diag.emit(f"ảnh ref đã sẵn sàng: {', '.join(Path(path).name for path in files)}")
-                self.send_message(message, key, callback)
+                callback(True, "")
                 return
             if time.time() > deadline:
                 fail(error or "Muse tải ảnh ref quá lâu")
@@ -435,7 +454,7 @@ class MuseClient(QObject):
             fallback_elapsed = time.time() - attached_at["value"] >= ATTACH_FALLBACK_WAIT_MS / 1000
             if attached_at["value"] and fallback_elapsed and not data.get("busy"):
                 self.diag.emit("không đọc được thumbnail ảnh ref; tiếp tục sau thời gian chờ an toàn")
-                self.send_message(message, key, callback)
+                callback(True, "")
                 return
             QTimer.singleShot(ATTACH_RETRY_MS, wait_ready)
 

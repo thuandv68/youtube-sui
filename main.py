@@ -1,4 +1,7 @@
-"""Điểm vào của Footage Finder AI."""
+"""Điểm vào của Youtube Suite AI.
+
+Copyright (c) 2026 Dương Nguyễn. All rights reserved.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +11,7 @@ from app.bootstrap import run_app
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Footage Finder AI")
+    parser = argparse.ArgumentParser(description="Youtube Suite AI")
     parser.add_argument(
         "--csv",
         help="CSV project cần nạp ngay sau khi khởi động.",

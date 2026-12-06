@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from pathlib import Path
 
 # Giá trị ghi vào cột `provider` của CSV cho video tạo bằng Muse.
 MUSE_PROVIDER = "muse"
@@ -41,6 +42,61 @@ MUSE_BATCH_RULES = (
     "Prompt nào lỗi/bị từ chối thì ghi mã + lý do ngắn. Không cần giải thích gì thêm."
 )
 _CODE_RE = re.compile(r"\[([^\[\]\s]{1,64})\]")
+
+# ---------- chủ thể có thật: ảnh khung đầu sửa từ ảnh thật ----------
+# Test 2026-11-20 (wiki viet-prompt-video-muse, T01–T14): chủ thể ít người biết / mới ra thì chỉ chữ hoặc gắn ảnh
+# tham chiếu đều vẽ sai; cách đạt nhất là Muse Image SỬA ảnh thật (giữ máy, xoá chữ, đổi nền) làm ảnh đầu cho video.
+# Skill chia-beat đặt ảnh thật + chu_the.txt ở <thư mục CSV>/footage/anh_tham_chieu/; không có thư mục = chạy như cũ.
+SUBJECT_DIR_PARTS = ("footage", "anh_tham_chieu")
+SUBJECT_NAMES_FILE = "chu_the.txt"
+SUBJECT_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+# Muse Image tối đa 4 ảnh / lượt trả lời → 3 clip có chủ thể / tin (còn 1 suất sửa lại ảnh).
+SUBJECT_BATCH_MAX = 3
+SUBJECT_IMAGES_MAX = 6
+# Có ảnh đầu vào thì Muse Video ra 1248×704 (ảnh dọc lẫn vào: 1152×752); Muse chuẩn hoá bằng lệnh này trước khi giao.
+MUSE_NORMALIZE_CMD = (
+    'ffmpeg -i in.mp4 -vf "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720" '
+    "-c:v libx264 -pix_fmt yuv420p -r 24 -c:a copy out.mp4"
+)
+
+
+def load_subject(folder: Path) -> dict | None:
+    """Đọc `chu_the.txt` (dòng 1 = tên chủ thể đúng như trong prompt, các dòng sau = tên phụ) + ảnh thật trong thư mục.
+
+    Thiếu tên hoặc thiếu ảnh → None (tool chạy như cũ).
+    """
+    names_file = folder / SUBJECT_NAMES_FILE
+    if not folder.is_dir() or not names_file.is_file():
+        return None
+    names = [line.strip() for line in names_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    images = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in SUBJECT_IMAGE_EXTS)
+    if not names or not images:
+        return None
+    return {"name": names[0], "names": names, "images": [str(p) for p in images[:SUBJECT_IMAGES_MAX]]}
+
+
+def is_subject_prompt(prompt: str, names: list[str]) -> bool:
+    text = re.sub(r"\s+", " ", _fold(prompt))
+    return any(_fold(name) in text for name in names if name)
+
+
+def build_subject_note(name: str, image_names: list[str]) -> str:
+    """Lệnh đặt trước batch có chủ thể: mỗi mã = sửa ảnh thật thành khung đầu → video từ ảnh đó → chuẩn hoá 1280×720."""
+    files = ", ".join(image_names)
+    return (
+        f"CHỦ THỂ CÓ THẬT — áp cho MỌI mã trong tin này: các clip dưới đây có {name}. Ảnh đính kèm là ảnh THẬT của "
+        f"{name}, tên file ghi góc chụp: {files}. Với TỪNG mã làm đúng 4 bước, không hỏi:\n"
+        f"1. Chọn 1 ảnh thật có góc gần nhất với cảnh ĐẦU TIÊN của prompt. Không ảnh nào gần góc thì ở bước 2 tạo ảnh "
+        f"mới, lấy 1–2 ảnh thật làm tham chiếu.\n"
+        f"2. Dùng Muse Image SỬA ảnh đó thành ảnh khung đầu: giữ nguyên chiếc {name} đúng từng chi tiết hình học (số "
+        f"lượng và vị trí TRÊN/DƯỚI của động cơ, quạt, cánh, bánh, gầu, ống khói…); xoá mọi chữ, số, logo, số đăng ký; "
+        f"đổi nền, ánh sáng, bối cảnh theo cảnh đầu của prompt (bỏ từ chuyển động máy quay); không chữ, không logo, "
+        f"không số. Tự xem ảnh: sai dáng, sai số lượng/vị trí hoặc còn chữ thì sửa lại 1 lần.\n"
+        f"3. Tạo video bằng Muse Video với ảnh khung đầu đó là ảnh ĐẦU TIÊN VÀ DUY NHẤT + snapshot_id của ảnh + prompt "
+        f"NGUYÊN VĂN. Đây là ngoại lệ duy nhất của quy tắc nguyên văn: chỉ thêm ảnh, không sửa chữ prompt.\n"
+        f"4. Chuẩn hoá video về đúng 1280x720, 24fps trước khi giao: {MUSE_NORMALIZE_CMD}. Mỗi mã chỉ hiện ĐÚNG 1 "
+        f"video là bản đã chuẩn hoá, ghi [mã] ngay trước video, tên file bắt đầu bằng mã.\n\n"
+    )
 
 
 def _fold(text: str) -> str:

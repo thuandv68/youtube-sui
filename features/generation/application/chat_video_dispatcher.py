@@ -1,6 +1,6 @@
-"""Điều phối tạo video bằng Muse, Meta AI hoặc cả hai song song trên cùng một CSV.
+"""Điều phối tạo video bằng Muse, Muse ×2/×3 (hai/ba tài khoản Muse), Meta AI hoặc Muse + Meta song song trên cùng CSV.
 
-Cả hai runner dùng chung một hàng đợi: runner nào rảnh thì lấy batch kế (mỗi bên tự gửi `batch_size` prompt/tin).
+Mọi runner dùng chung một hàng đợi: runner nào rảnh thì lấy batch kế (mỗi bên tự gửi `batch_size` prompt/tin).
 Một bên hết hạn mức/không dùng được thì rút lui (`retired`), bên kia làm nốt; bên kia đã dừng vì tưởng hết việc
 mà sau đó có prompt bị trả về hàng đợi (vd. Muse hết hạn mức giữa chừng) thì được chạy lại.
 
@@ -12,22 +12,34 @@ from __future__ import annotations
 
 import os
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from features.generation.application.chat_video_spec import MUSE_SPEC
 from features.generation.application.muse_runner import MuseRunner
 from features.generation.domain.models import JOB_PENDING, VideoJob
 
 MODE_MUSE = "muse"
+MODE_MUSE2 = "muse2"
+MODE_MUSE3 = "muse3"
 MODE_META = "meta"
 MODE_BOTH = "both"
-MODES = (MODE_MUSE, MODE_BOTH, MODE_META)
+MODES = (MODE_MUSE, MODE_MUSE2, MODE_MUSE3, MODE_BOTH, MODE_META)
+# Chế độ hiện trên giao diện (Meta AI tạm ẩn: chưa dùng được).
+UI_MODES = (MODE_MUSE, MODE_MUSE2, MODE_MUSE3)
 MODE_LABELS = {
-    MODE_MUSE: "Chỉ Muse",
+    MODE_MUSE: "Muse ×1",
+    MODE_MUSE2: "Muse ×2 (2 tài khoản song song)",
+    MODE_MUSE3: "Muse ×3 (3 tài khoản song song)",
     MODE_BOTH: "Muse + Meta AI (song song)",
     MODE_META: "Chỉ Meta AI",
 }
+# Chế độ nhiều luồng Muse → số luồng Muse.
+MUSE_LANES = {MODE_MUSE2: 2, MODE_MUSE3: 3}
+# Mỗi luồng sau khởi động lệch thêm chừng này (luồng 2: 8 s, luồng 3: 16 s): các trang không gửi tin/tải video cùng lúc.
+SECOND_LANE_DELAY_MS = 8000
 
 
 class ChatVideoDispatcher(QObject):
@@ -36,28 +48,44 @@ class ChatVideoDispatcher(QObject):
     running_changed = Signal(bool)
     alert = Signal(str, str)
 
-    def __init__(self, muse: MuseRunner, meta: MuseRunner, queue: list[VideoJob], parent: QObject | None = None) -> None:
+    def __init__(
+        self, muse: MuseRunner, meta: MuseRunner, queue: list[VideoJob], parent: QObject | None = None,
+        *, muse2: MuseRunner | None = None, muse3: MuseRunner | None = None,
+    ) -> None:
         super().__init__(parent)
         self.muse = muse
+        self.muse2 = muse2
+        self.muse3 = muse3
         self.meta = meta
         self._queue = queue
         # Mặc định chỉ Muse: chạy đúng luồng cũ (runner Meta không được dùng).
         self.mode = MODE_MUSE
         self._running = False
         self._user_stopped = False
-        for runner, other in ((muse, meta), (meta, muse)):
+        # Một timer cho mỗi luồng sau luồng đầu (luồng i khởi động sau i × SECOND_LANE_DELAY_MS).
+        self._stagger_timers: list[QTimer] = []
+        for lane in (1, 2):
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda lane=lane: self._start_staggered(lane))
+            self._stagger_timers.append(timer)
+        for runner in self.all_runners():
             runner.job_changed.connect(self.job_changed)
             runner.log_message.connect(self.log_message)
             runner.alert.connect(self.alert)
             runner.running_changed.connect(lambda running, r=runner: self._on_runner_changed(r, running))
-            # Bên kia còn dùng được (đang ở chế độ song song và chưa rút lui): hết hạn mức thì chỉ rút lui.
-            runner.peer_active = lambda other=other: self.mode == MODE_BOTH and not other.retired
+            # Còn luồng khác dùng được (đang chạy song song và chưa rút lui): hết hạn mức thì chỉ rút lui.
+            runner.peer_active = lambda r=runner: r in self.runners() and any(o is not r and not o.retired for o in self.runners())
+            runner.lane_count = self._lane_count
+
+    def all_runners(self) -> list[MuseRunner]:
+        return [r for r in (self.muse, self.muse2, self.muse3, self.meta) if r is not None]
 
     # ---------- giao diện giống MuseRunner ----------
 
     @property
     def running(self) -> bool:
-        return self.muse.running or self.meta.running
+        return any(r.running for r in self.all_runners())
 
     @property
     def stopping(self) -> bool:
@@ -69,51 +97,88 @@ class ChatVideoDispatcher(QObject):
         return self.muse.batch_size
 
     def runners(self) -> list[MuseRunner]:
+        if self.mode in MUSE_LANES:
+            lanes = [r for r in (self.muse, self.muse2, self.muse3) if r is not None]
+            return lanes[: MUSE_LANES[self.mode]]
         return {MODE_MUSE: [self.muse], MODE_META: [self.meta]}.get(self.mode, [self.muse, self.meta])
 
+    def max_muse_lanes(self) -> int:
+        return len([r for r in (self.muse, self.muse2, self.muse3) if r is not None])
+
     def set_mode(self, mode: str) -> None:
-        if mode in MODES and not self.running:
-            self.mode = mode
+        if mode not in MODES or self.running:
+            return
+        if mode in MUSE_LANES and MUSE_LANES[mode] > self.max_muse_lanes():
+            mode = MODE_MUSE2 if self.max_muse_lanes() >= 2 else MODE_MUSE
+        self.mode = mode
+        # Nhiều luồng Muse: log ghi "Muse 1"/"Muse 2"/"Muse 3" để biết luồng nào.
+        self.muse.spec = replace(MUSE_SPEC, name="Muse 1") if mode in MUSE_LANES else MUSE_SPEC
 
     def set_batch_size(self, size: int) -> None:
-        self.muse.set_batch_size(size)
-        self.meta.set_batch_size(size)
+        for runner in self.all_runners():
+            runner.set_batch_size(size)
 
     def set_project(self, csv_path: str | Path) -> None:
         self.muse.set_project(csv_path)
-        # Chung một file log: dòng của Meta có tiền tố "metaai:" và tên Meta AI trong nội dung.
-        self.meta.set_project(csv_path, start_log=False)
+        # Chung một file log: dòng của luồng khác có tiền tố riêng ("metaai:", "muse2:", "muse3:") và tên trong nội dung.
+        for runner in self.all_runners()[1:]:
+            runner.set_project(csv_path, start_log=False)
 
     def record(self, level: str, message: str) -> None:
         self.muse.record(level, message)
 
+    def diag(self, message: str) -> None:
+        """Chỉ ghi vào log chi tiết (DIAG), không hiện trong Nhật ký."""
+        self.muse._diag(message)
+
     def enqueue(self, jobs: list[VideoJob], *, allow_resubmit: bool = False) -> int:
-        busy = {id(job) for runner in (self.muse, self.meta) for job in runner._batch}
+        busy = {id(job) for runner in self.all_runners() for job in runner._batch}
         jobs = [job for job in jobs if id(job) not in busy]
         runners = self.runners()
         self._user_stopped = False
+        first_running = runners[0].running
         added = runners[0].enqueue(jobs, allow_resubmit=allow_resubmit)
         for runner in runners[1:]:
             runner.retired = False
-            runner.resume()
         if len(runners) > 1 and added:
-            self.log_message.emit("INFO", "Chạy song song Muse + Meta AI: bên nào rảnh thì lấy batch kế; một bên hết hạn mức thì bên kia làm nốt.")
+            names = " + ".join(r.spec.name for r in runners)
+            self.log_message.emit("INFO", f"Chạy song song {names}: luồng nào rảnh thì lấy batch kế; một luồng hết hạn mức thì các luồng còn lại làm nốt.")
+        if len(runners) > 1:
+            if first_running:
+                for runner in runners[1:]:
+                    runner.resume()
+            else:
+                # Luồng sau vào lệch vài giây (luồng đầu vừa mở trang, đọc hạn mức, gửi tin); mỗi luồng lệch thêm một nấc.
+                for lane in range(1, len(runners)):
+                    self._stagger_timers[lane - 1].start(SECOND_LANE_DELAY_MS * lane)
         self._sync_running()
         return added
 
+    def _start_staggered(self, lane: int) -> None:
+        if self._user_stopped:
+            return
+        runners = self.runners()
+        if lane < len(runners):
+            runners[lane].resume()
+        self._sync_running()
+
     def stop(self) -> None:
         self._user_stopped = True
-        for runner in (self.muse, self.meta):
+        for timer in self._stagger_timers:
+            timer.stop()
+        for runner in self.all_runners():
             runner.stop()
         self._sync_running()
 
     def shutdown(self) -> None:
         self._user_stopped = True
-        for runner in (self.muse, self.meta):
+        for timer in self._stagger_timers:
+            timer.stop()
+        for runner in self.all_runners():
             runner.shutdown()
 
     def active_count(self) -> int:
-        return self.muse.active_count() + self.meta.active_count()
+        return sum(r.active_count() for r in self.all_runners())
 
     def queued_count(self) -> int:
         return len(self._queue)
@@ -123,12 +188,16 @@ class ChatVideoDispatcher(QObject):
 
     def provider_of(self, job: VideoJob) -> str:
         """Bên đang tạo job này ("" nếu không bên nào)."""
-        for runner in (self.muse, self.meta):
+        for runner in self.all_runners():
             if job in runner._batch:
                 return runner.spec.name
         return ""
 
     # ---------- nội bộ ----------
+
+    def _lane_count(self) -> int:
+        """Số luồng đang cùng lấy việc (đang chạy, chưa rút lui, chưa dừng)."""
+        return max(1, sum(1 for r in self.runners() if r.running and not r.retired and not r.stopping))
 
     def _on_runner_changed(self, runner: MuseRunner, running: bool) -> None:
         if not running and not self._user_stopped and self._queue:

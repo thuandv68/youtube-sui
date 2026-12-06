@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
 
 from features.footage.domain.models import SearchInputRow
 from features.footage.domain.source_provider import detect_source_provider, infer_search_provider, normalize_source_provider
+from infrastructure.downloads.accelerated_downloader import AcceleratedDownloadRequest
+from infrastructure.downloads.direct_downloader import DirectDownloader, _is_wikimedia_url
 from providers.stock.wikimedia.candidate_mapper import map_wikimedia_candidates
-from providers.stock.wikimedia.client import extract_exact_file_title
+from providers.stock.wikimedia.client import _request_json, extract_exact_file_title
 from providers.stock.wikimedia.download_selector import select_wikimedia_download_url
 
 
@@ -80,6 +85,53 @@ class WikimediaProviderTest(unittest.TestCase):
             detect_source_provider("https://upload.wikimedia.org/wikipedia/commons/a/a1/example.jpg"),
             "wikimedia",
         )
+
+    def test_wikimedia_direct_download_waits_one_to_three_seconds_after_completion(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            request = AcceleratedDownloadRequest(
+                beat="B001",
+                title="Example",
+                url="https://upload.wikimedia.org/example/image.jpg",
+                output_dir=Path(temp_dir),
+                filename="image.jpg",
+                detail_url="https://commons.wikimedia.org/wiki/File:Example.jpg",
+            )
+            downloader = DirectDownloader(request)
+            output_path = Path(temp_dir) / "image.jpg"
+
+            with (
+                patch.object(downloader, "_download_with_retries") as download,
+                patch("infrastructure.downloads.direct_downloader.random.uniform", return_value=2.25) as uniform,
+                patch("infrastructure.downloads.direct_downloader.time.sleep") as sleep,
+                patch("infrastructure.downloads.direct_downloader.time.monotonic", return_value=123.0),
+            ):
+                completed_at = downloader._download_with_provider_throttle(output_path, 100.0)
+
+            download.assert_called_once_with(output_path, 100.0)
+            uniform.assert_called_once_with(1.0, 3.0)
+            sleep.assert_called_once_with(2.25)
+            self.assertEqual(completed_at, 123.0)
+
+    def test_wikimedia_url_detection_does_not_match_lookalike_domain(self) -> None:
+        self.assertTrue(_is_wikimedia_url("https://upload.wikimedia.org/a.jpg"))
+        self.assertFalse(_is_wikimedia_url("https://upload.wikimedia.org.example.com/a.jpg"))
+
+    def test_wikimedia_api_waits_one_to_three_seconds_after_request(self) -> None:
+        response = MagicMock()
+        response.read.return_value = b'{"query":{"pages":[]}}'
+        response_context = MagicMock()
+        response_context.__enter__.return_value = response
+
+        with (
+            patch("providers.stock.wikimedia.client.urlopen", return_value=response_context),
+            patch("providers.stock.wikimedia.client.random.uniform", return_value=1.75) as uniform,
+            patch("providers.stock.wikimedia.client.time.sleep") as sleep,
+        ):
+            payload = _request_json({"action": "query"}, 30)
+
+        self.assertEqual(payload, {"query": {"pages": []}})
+        uniform.assert_called_once_with(1.0, 3.0)
+        sleep.assert_called_once_with(1.75)
 
 
 if __name__ == "__main__":

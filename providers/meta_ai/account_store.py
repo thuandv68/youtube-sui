@@ -19,6 +19,7 @@ import uuid
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
+from app.atomic_io import write_text_atomic
 from features.generation.domain.meta_ai import META_DAILY_CAP, META_QUOTA_COOLDOWN_HOURS
 
 ACCOUNTS_FILE_NAME = "meta_accounts.json"
@@ -123,9 +124,7 @@ class MetaAccountStore:
             "accounts": [asdict(account) for account in self.accounts],
         }
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        write_text_atomic(self.path, json.dumps(payload, ensure_ascii=False, indent=2), keep_backup=True)
 
     def get(self, account_id: str) -> MetaAccount | None:
         return next((a for a in self.accounts if a.id == account_id), None)

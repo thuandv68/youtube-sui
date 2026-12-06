@@ -31,7 +31,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from features.generation.application.chat_video_dispatcher import MODE_BOTH, MODE_LABELS, MODE_META, MODE_MUSE, MODES, ChatVideoDispatcher
+from features.generation.application.chat_video_dispatcher import (
+    MODE_BOTH,
+    MODE_LABELS,
+    MODE_META,
+    MODE_MUSE,
+    MODE_MUSE2,
+    MODE_MUSE3,
+    UI_MODES,
+    ChatVideoDispatcher,
+)
 from features.generation.domain.models import JOB_DONE, JOB_DOWNLOADING, JOB_ERROR, JOB_GENERATING, JOB_PENDING, VideoJob
 from features.generation.domain.muse import MUSE_BATCH_MAX, MUSE_BATCH_MIN, MUSE_BATCH_RECOMMENDED_MAX
 from features.generation.project.csv_loader import VideoCsvError, load_veo3_jobs, output_dir_for_csv
@@ -52,11 +61,14 @@ class MuseVideoPage(QWidget):
     open_login_requested = Signal()
     open_meta_login_requested = Signal()
 
-    def __init__(self, runner: ChatVideoDispatcher, client, meta_client, parent: QWidget | None = None) -> None:
+    def __init__(self, runner: ChatVideoDispatcher, client, meta_client, parent: QWidget | None = None, *, client2=None, client3=None) -> None:
         super().__init__(parent)
         self.runner = runner
         self.client = client
         self.meta_client = meta_client
+        # Trang điều khiển luồng Muse 2/3 (chế độ Muse ×2/×3); None = không có.
+        self.client2 = client2
+        self.client3 = client3
         self.jobs: list[VideoJob] = []
         self.csv_path: Path | None = None
         self.cards: dict[str, VideoCard] = {}
@@ -67,6 +79,12 @@ class MuseVideoPage(QWidget):
         self._build()
         self._set_client_status(client.state, client.message)
         self._set_meta_status(meta_client.state, meta_client.message)
+        if client2 is not None:
+            self._set_client2_status(client2.state, client2.message)
+            client2.state_changed.connect(self._set_client2_status)
+        if client3 is not None:
+            self._set_client3_status(client3.state, client3.message)
+            client3.state_changed.connect(self._set_client3_status)
 
         runner.job_changed.connect(self._on_job_changed)
         runner.log_message.connect(self.log_message)
@@ -84,6 +102,12 @@ class MuseVideoPage(QWidget):
     def set_account_text(self, text: str) -> None:
         """Tài khoản Muse đang dùng (hiện cạnh trạng thái kết nối)."""
         self.account_label.setText(f"· {text}" if text else "")
+
+    def set_account2_text(self, text: str) -> None:
+        self.account2_label.setText(f"· {text}" if text else "")
+
+    def set_account3_text(self, text: str) -> None:
+        self.account3_label.setText(f"· {text}" if text else "")
 
     def set_meta_account_text(self, text: str) -> None:
         self.meta_account_label.setText(f"· {text}" if text else "")
@@ -186,6 +210,8 @@ class MuseVideoPage(QWidget):
         layout.addWidget(self.alert)
 
         self.status_dot, self.status_label, self.account_label, self.muse_status_row = self._status_row(layout)
+        self.status2_dot, self.status2_label, self.account2_label, self.muse2_status_row = self._status_row(layout)
+        self.status3_dot, self.status3_label, self.account3_label, self.muse3_status_row = self._status_row(layout)
         self.meta_status_dot, self.meta_status_label, self.meta_account_label, self.meta_status_row = self._status_row(layout)
 
         # Bên tạo video: song song thì mỗi bên tự lấy batch kế, một bên hết hạn mức thì bên kia làm nốt.
@@ -196,15 +222,20 @@ class MuseVideoPage(QWidget):
         mode_row.addWidget(mode_label)
         mode_row.addStretch(1)
         self.mode_combo = QComboBox()
-        for mode in MODES:
+        for mode in UI_MODES:
+            if (mode == MODE_MUSE2 and self.client2 is None) or (mode == MODE_MUSE3 and (self.client2 is None or self.client3 is None)):
+                continue
             self.mode_combo.addItem(MODE_LABELS[mode], mode)
         self.mode_combo.setToolTip(
-            "Song song: Muse và Meta AI cùng tạo, mỗi bên gửi một tin riêng. Muse hết hạn mức tuần thì Meta AI làm nốt "
-            "(và ngược lại).\nMeta AI: chưa test chạy thực tế trong app."
+            "Muse ×1: một tài khoản Muse tạo lần lượt từng batch.\n"
+            "Muse ×2 / ×3: hai / ba tài khoản Muse cùng tạo (mỗi luồng một trang riêng), luồng nào rảnh thì lấy batch kế; "
+            "một luồng hết hạn mức thì đổi sang tài khoản khác chưa dùng, hết tài khoản thì các luồng còn lại làm nốt.\n"
+            "Muse ×3 cần ít nhất 3 tài khoản Muse."
         )
         self.mode_combo.setStyleSheet("QComboBox { " + FIELD_STYLE + " }")
         self.mode_combo.setMinimumWidth(200)
-        mode = load_chat_video_mode(MODE_MUSE)
+        # Mở app luôn ở Muse ×3 (người dùng chọn Muse ×1/×2 khi cần, chỉ trong phiên đó).
+        mode = next((m for m in (MODE_MUSE3, MODE_MUSE2) if self.mode_combo.findData(m) >= 0), MODE_MUSE)
         self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(mode)))
         self.runner.set_mode(mode)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
@@ -508,6 +539,35 @@ class MuseVideoPage(QWidget):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._relayout_cards)
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        # Card tạo lúc trang đang ẩn (vd. đang ở tab Đăng nhập Muse / Tìm footage) được xếp với kích thước cũ:
+        # mở trang thì xếp lại theo kích thước hiện tại và kéo khung nhìn về chỗ có card.
+        QTimer.singleShot(0, self._on_page_shown)
+
+    def _on_page_shown(self) -> None:
+        if not self.isVisible():
+            return
+        self._relayout_cards()
+        if not self.cards:
+            return
+        bar = self.scroll.verticalScrollBar()
+        before = bar.value()
+        view_top, view_bottom = before, before + self.scroll.viewport().height()
+        shown = [card for card in self.cards.values() if card.isVisible()]
+        bottom = max((card.geometry().bottom() for card in shown), default=0)
+        in_view = sum(1 for card in shown if card.geometry().bottom() >= view_top and card.geometry().top() <= view_bottom)
+        if shown and not in_view:
+            # Khung nhìn kẹt ở khoảng trống bên dưới card (chiều cao nới cho cuộn theo dõi): đưa hàng cuối vào khung.
+            bar.setValue(max(0, bottom - self.scroll.viewport().height() + 8))
+        diag = getattr(self.runner, "diag", None)
+        if diag is not None:
+            diag(
+                f"mở trang Muse: card={len(self.cards)} hiện={len(shown)} trong_khung={in_view} "
+                f"host={self.grid_host.geometry().getRect()} viewport={self.scroll.viewport().size().toTuple()} "
+                f"cuộn={before}->{bar.value()}/{bar.maximum()} empty_label={self.empty_label.isVisible()}"
+            )
+
     def _update_selection(self) -> None:
         selected = [card for card in self.cards.values() if card.is_selected()]
         selectable = [card for card in self.cards.values() if card.is_selectable()]
@@ -610,6 +670,14 @@ class MuseVideoPage(QWidget):
         elif state == MUSE_READY:
             self.alert.hide_kind("login")
 
+    def _set_client2_status(self, state: str, message: str) -> None:
+        self.status2_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
+        self.status2_label.setText(message or "Muse 2 chưa kết nối")
+
+    def _set_client3_status(self, state: str, message: str) -> None:
+        self.status3_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
+        self.status3_label.setText(message or "Muse 3 chưa kết nối")
+
     def _set_meta_status(self, state: str, message: str) -> None:
         self.meta_status_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
         self.meta_status_label.setText(message or "Meta AI chưa kết nối")
@@ -623,8 +691,10 @@ class MuseVideoPage(QWidget):
 
     def _sync_status_rows(self) -> None:
         mode = self.runner.mode
-        self.muse_status_row.setVisible(mode in (MODE_BOTH, MODE_MUSE))
-        self.meta_status_row.setVisible(mode in (MODE_BOTH, MODE_META))
+        self.muse_status_row.setVisible(mode in (MODE_BOTH, MODE_MUSE, MODE_MUSE2, MODE_MUSE3))
+        self.muse2_status_row.setVisible(mode in (MODE_MUSE2, MODE_MUSE3))
+        self.muse3_status_row.setVisible(mode == MODE_MUSE3)
+        self.meta_status_row.setVisible(mode in (MODE_BOTH, MODE_META) and mode in UI_MODES)
 
     def _on_mode_changed(self) -> None:
         mode = self.mode_combo.currentData()
@@ -659,7 +729,10 @@ class MuseVideoPage(QWidget):
         self.batch_hint.setVisible(self.runner.batch_size > MUSE_BATCH_RECOMMENDED_MAX)
 
     def _provider_text(self) -> str:
-        return {MODE_MUSE: "Muse", MODE_META: "Meta AI"}.get(self.runner.mode, "Muse và Meta AI (song song)")
+        return {
+            MODE_MUSE: "Muse", MODE_META: "Meta AI", MODE_MUSE2: "2 tài khoản Muse (song song)",
+            MODE_MUSE3: "3 tài khoản Muse (song song)",
+        }.get(self.runner.mode, "Muse và Meta AI (song song)")
 
     def _start_question(self, count: int) -> str:
         size = self.runner.batch_size
