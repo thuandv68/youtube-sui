@@ -84,9 +84,12 @@ MAX_QUOTA_RETRIES = 2
 MAX_EMPTY_RETRIES = 3
 # Muse báo tài khoản hết lượt video trong 24 giờ ("[mã] đã hết giới hạn video 24 giờ", ghi nhận 11/2026):
 # gửi lại bằng tài khoản này cũng lỗi → đưa prompt về hàng đợi, báo bộ quản lý tài khoản để đổi tài khoản khác.
+# Biến thể ghi nhận 08/12/2026 không có "24h": "Hết giới hạn video", "- đã hết giới hạn video", "- hết giới hạn video".
 VIDEO_LIMIT_RE = re.compile(
     r"(giới hạn|hạn mức|lượt)\s*(tạo\s*)?video\s*(trong\s*)?24\s*(giờ|h)"
-    r"|(24[- ]?hour|daily)\s*(video\s*)?(generation\s*)?limit",
+    r"|(hết|vượt|quá|đạt)\s*(mức\s*)?(giới hạn|hạn mức|lượt)\s*(tạo\s*)?video"
+    r"|(24[- ]?hour|daily)\s*(video\s*)?(generation\s*)?limit"
+    r"|video\s*(generation\s*)?limit\s*(reached|exceeded)",
     re.IGNORECASE,
 )
 # Mỗi prompt bị trả về vì hết lượt 24h tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
