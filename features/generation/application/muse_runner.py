@@ -87,9 +87,13 @@ MAX_EMPTY_RETRIES = 3
 # Biến thể ghi nhận 08/12/2026 không có "24h": "Hết giới hạn video", "- đã hết giới hạn video", "- hết giới hạn video".
 VIDEO_LIMIT_RE = re.compile(
     r"(giới hạn|hạn mức|lượt)\s*(tạo\s*)?video\s*(trong\s*)?24\s*(giờ|h)"
-    r"|(hết|vượt|quá|đạt)\s*(mức\s*)?(giới hạn|hạn mức|lượt)\s*(tạo\s*)?video"
-    r"|(24[- ]?hour|daily)\s*(video\s*)?(generation\s*)?limit"
-    r"|video\s*(generation\s*)?limit\s*(reached|exceeded)",
+    r"|(hết|vượt|quá|đạt)\s*(mức\s*)?(giới hạn|hạn mức|lượt)\s*(tạo\s*)?(video|ảnh|hình)"
+    # Tài khoản báo tiếng Anh: "24-hour video limit reached", "image limit reached" (07/12/2026, ảnh tham chiếu),
+    # cùng các cách viết tương tự ("daily video limit", "you've reached your video limit", "out of video generations").
+    r"|(24[- ]?hours?|daily|per[- ]day)\s*(video|image)?\s*(generation\s*)?(limit|quota|cap)"
+    r"|(video|image)s?\s*(generation\s*)?(limit|quota|cap)\s*(has\s*been\s*|was\s*)?(reached|exceeded|hit|used up)"
+    r"|(reached|hit|exceeded|used up)\s*(your|the)\s*(24[- ]?hours?\s*|daily\s*)?(video|image)\s*(generation\s*)?(limit|quota|cap)"
+    r"|(out of|no (more )?)\s*(video|image)\s*(generations?|credits?|quota)",
     re.IGNORECASE,
 )
 # Mỗi prompt bị trả về vì hết lượt 24h tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
@@ -846,7 +850,7 @@ class MuseRunner(QObject):
             if job in self._batch:
                 self._batch.remove(job)
         ids = ", ".join(job.asset_id for job in jobs)
-        self._log("WARN", f"{self.spec.name}: tài khoản hết lượt video 24 giờ khi tạo {ids}. Đưa về hàng đợi, đổi tài khoản khác.")
+        self._log("WARN", f"{self.spec.name}: tài khoản hết lượt video/ảnh 24 giờ khi tạo {ids}. Đưa về hàng đợi, đổi tài khoản khác.")
         if not self.stopping:
             self._queue[:0] = jobs
         for job in jobs:
