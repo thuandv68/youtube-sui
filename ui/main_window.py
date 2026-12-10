@@ -39,6 +39,7 @@ from app.paths import (
     muse_profile_dir,
     user_data_dir,
 )
+from app.live_control import LiveControl
 from app.run_logger import RunLogger
 from app.settings_service import AppSettings, load_settings, save_settings
 from features.footage.project.csv_loader import CsvLoadError, load_search_input_csv
@@ -217,6 +218,8 @@ class MainWindow(QMainWindow):
         self.queue = QueueTableController()
         self.settings: AppSettings = initial_settings or load_settings()
         self.run_logger = RunLogger()
+        # Log phiên + status.json + HTTP điều khiển (127.0.0.1): giám sát/điều khiển được cả khi người dùng tự mở app.
+        self.live = LiveControl(self)
         self.login_state = LOGIN_NOT_CHECKED
         self.google_flow_login_state = LOGIN_NOT_CHECKED
         self.muse_login_state = LOGIN_NOT_CHECKED
@@ -354,6 +357,8 @@ class MainWindow(QMainWindow):
         self.google_flow_browser.load_finished.connect(self._maybe_check_google_flow_login_after_load)
 
         self._build_ui()
+        self.chat_video.alert.connect(lambda level, text: self.live.log.write("ALERT", f"{level} {text}"))
+        self.live.start()
         self.google_flow_extension_ws.listening_changed.connect(self._on_google_flow_ws_listening_changed)
         self.google_flow_extension_ws.client_connection_changed.connect(self._on_google_flow_ws_client_changed)
         self.google_flow_extension_ws.ping_finished.connect(self._on_google_flow_ws_ping_finished)
@@ -363,6 +368,7 @@ class MainWindow(QMainWindow):
             self._button_cursor_filter = _ButtonPointerCursorFilter(self)
             app.installEventFilter(self._button_cursor_filter)
             app.aboutToQuit.connect(self.google_flow_extension_ws.stop)
+            app.aboutToQuit.connect(self.live.stop)
             app.aboutToQuit.connect(self.google_flow_video_backend.shutdown)
         self._append_log("INFO", f"Proxy phiên hiện tại: {proxy_summary(self.settings)}.")
         self._set_login_state(LOGIN_NOT_CHECKED)
@@ -2788,6 +2794,7 @@ class MainWindow(QMainWindow):
         now = datetime.now().strftime("%H:%M:%S")
         self.log_text.append(f"<span style='color:#9aa7bd'>{now}</span> <b style='color:{color}'>{level}</b> {message}")
         self.run_logger.write(level, message)
+        self.live.log.write(level, message)
 
     @staticmethod
     def _candidate_requires_envato_login(candidate: StockCandidate) -> bool:
