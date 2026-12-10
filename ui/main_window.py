@@ -166,6 +166,10 @@ GOOGLE_FLOW_CHECK_LOGIN_SCRIPT = r"""
 """
 
 SHOW_TEMP_IMPORT_DB_BUTTON = False
+# Menu tạm ẩn (trang vẫn tồn tại, vẫn mở được bằng code/ctl.py show): Tạo video VEO3, Đăng nhập Google Flow, Đăng nhập Meta AI.
+SHOW_VEO3_MENU = False
+SHOW_GOOGLE_FLOW_MENU = False
+SHOW_META_LOGIN_MENU = False
 
 SEARCH_PROGRESS_DONE_STATUSES = {
     ROW_FOUND,
@@ -632,8 +636,9 @@ class MainWindow(QMainWindow):
         self.video_page_btn = self._sidebar_button("Tạo video VEO3", self._tabler_icon_path("player-play.svg"))
         self.video_page_btn.clicked.connect(self._show_video_page)
         layout.addWidget(self.video_page_btn)
+        self.video_page_btn.setVisible(SHOW_VEO3_MENU)
 
-        self.muse_page_btn = self._sidebar_button("Tạo video Muse/Meta", self._tabler_icon_path("player-play.svg"))
+        self.muse_page_btn = self._sidebar_button("Tạo video Muse", self._tabler_icon_path("player-play.svg"))
         self.muse_page_btn.clicked.connect(self._show_muse_page)
         layout.addWidget(self.muse_page_btn)
 
@@ -664,6 +669,7 @@ class MainWindow(QMainWindow):
         self.google_flow_status_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         google_flow_layout.addWidget(self.google_flow_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(google_flow_wrap)
+        google_flow_wrap.setVisible(SHOW_GOOGLE_FLOW_MENU)
 
         muse_wrap = QFrame()
         muse_wrap.setStyleSheet("background:transparent; border:0;")
@@ -694,6 +700,7 @@ class MainWindow(QMainWindow):
         self.meta_status_dot.setStyleSheet("background:#6f7c91; border-radius:4px;")
         meta_layout.addWidget(self.meta_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(meta_wrap)
+        meta_wrap.setVisible(SHOW_META_LOGIN_MENU)
 
         manage_label = QLabel("QUẢN LÝ")
         manage_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:10px; font-weight:900; margin-top:8px;")
