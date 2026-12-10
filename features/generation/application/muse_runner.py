@@ -43,12 +43,19 @@ from features.generation.domain.muse import (
     MUSE_BATCH_MIN,
     MUSE_PROVIDER,
     SUBJECT_BATCH_MAX,
+    FIRST_FRAME_DIR_PARTS,
     SUBJECT_DIR_PARTS,
+    build_first_frame_note,
     build_muse_message,
     build_subject_note,
+    current_aspect,
+    find_first_frame,
+    frame_size,
     is_subject_prompt,
+    load_aspect,
     load_subject,
     prompt_match_key,
+    set_aspect,
 )
 from features.generation.project.csv_loader import output_dir_for_csv, video_path_for
 from features.generation.project.job_store import acquire_run_lock, refresh_run_lock, release_run_lock
@@ -363,6 +370,11 @@ class MuseRunner(QObject):
         self._empty_retries.clear()
         self._limit_retries.clear()
         self._chat_sent = -1
+        set_aspect(load_aspect(self.csv_path.parent))
+        self._frame_dir = self.csv_path.parent.joinpath(*FIRST_FRAME_DIR_PARTS)
+        framed = sum(1 for job in self._queue if self._first_frame(job))
+        if framed:
+            self._log("INFO", f"Ảnh khung đầu riêng: {framed} clip (mỗi clip 1 tin, Muse giữ nguyên ảnh làm khung đầu).")
         self._subject = load_subject(self.csv_path.parent.joinpath(*SUBJECT_DIR_PARTS))
         if self._subject:
             count = sum(1 for job in self._queue if self._is_subject(job))
@@ -372,7 +384,7 @@ class MuseRunner(QObject):
                 f"chủ thể (ảnh khung đầu sửa từ ảnh thật, tối đa {SUBJECT_BATCH_MAX} clip/tin).",
             )
         self.running_changed.emit(True)
-        self._log("INFO", f"Bắt đầu tạo video bằng {self.spec.name} (16:9, {self.batch_size} prompt/tin), hàng đợi còn {len(self._queue)}.")
+        self._log("INFO", f"Bắt đầu tạo video bằng {self.spec.name} ({current_aspect()}, {self.batch_size} prompt/tin), hàng đợi còn {len(self._queue)}.")
         self._poll_timer.start()
         self._next()
 
@@ -457,8 +469,19 @@ class MuseRunner(QObject):
     def _is_subject(self, job: VideoJob) -> bool:
         return bool(self._subject) and is_subject_prompt(job.prompt, self._subject["names"])
 
+    def _first_frame(self, job: VideoJob) -> str | None:
+        folder = getattr(self, "_frame_dir", None)
+        if folder is None or self.spec.provider != MUSE_PROVIDER or not folder.is_dir():
+            return None
+        return find_first_frame(folder, job.asset_id)
+
     def _take_jobs(self, size: int) -> list[VideoJob]:
         """Lấy batch kế: clip có chủ thể và clip thường không trộn một tin (ảnh gắn kèm làm chủ thể lọt sang clip thường)."""
+        # Clip có ảnh khung đầu riêng: luôn 1 clip / tin (ảnh đính kèm chỉ thuộc về clip đó).
+        framed = [job for job in self._queue if self._first_frame(job)]
+        if framed:
+            self._queue.remove(framed[0])
+            return [framed[0]]
         if not self._subject:
             jobs = self._queue[:size]
         elif self.spec.provider != MUSE_PROVIDER:
@@ -519,9 +542,16 @@ class MuseRunner(QObject):
         subject = self._subject if self.spec.provider == MUSE_PROVIDER and all(self._is_subject(j) for j in jobs) else None
         self._batch_subject = subject is not None
         refs = list(subject["images"]) if subject else []
-        if subject:
+        frame = self._first_frame(jobs[0]) if len(jobs) == 1 else None
+        if frame:
+            subject = {"name": f"khung đầu {jobs[0].asset_id}"}
+            refs = [frame]
+            note = build_first_frame_note(Path(frame).name)
+            rules_end = message.find("\n\n")
+            message = message[: rules_end + 2] + note + message[rules_end + 2 :] if first_in_chat and rules_end >= 0 else note + message
+        elif subject:
             # Lệnh đặt sau phần nhắc quy tắc (nếu có), trước danh sách prompt; gắn ảnh thật ở MỌI tin có chủ thể.
-            note = build_subject_note(subject["name"], [Path(p).name for p in refs])
+            note = build_subject_note(subject["name"], [Path(p).name for p in refs], subject.get("guide", ""))
             rules_end = message.find("\n\n")
             message = message[: rules_end + 2] + note + message[rules_end + 2 :] if first_in_chat and rules_end >= 0 else note + message
 
@@ -921,7 +951,7 @@ class MuseRunner(QObject):
         if not mp4.get("ok"):
             self._fail(job, f"File video {self.spec.name} trả về không hợp lệ")
             return
-        expected = expected_frame_size("16:9", "720p")
+        expected = frame_size()
         if (mp4.get("width"), mp4.get("height")) != expected:
             self._log("WARN", f"{job.asset_id}: kích thước {mp4.get('width')}×{mp4.get('height')} khác chuẩn {expected[0]}×{expected[1]}.")
         assert self.csv_path is not None
