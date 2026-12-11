@@ -41,6 +41,24 @@ const replyOf = (anchor) => {
 };
 const reply = (ok, code, message, data) => JSON.stringify({ ok, code, message, data: data ?? null });
 const store = () => (window.__ytsMuse = window.__ytsMuse || {});
+// Thẻ video ghi thời lượng ("0:10") khi video đã tạo xong.
+const hasDuration = (wrapper) => /\b\d+:\d{2}\b/.test(clean(wrapper.textContent));
+// Trình xem media (bấm thẻ video trong chat): [role=dialog] có <video> src blob và nút "Đóng".
+const viewerVideo = () => {
+  for (const d of document.querySelectorAll('[role="dialog"]')) {
+    const v = d.querySelector("video");
+    if (v) return v;
+  }
+  return null;
+};
+const closeViewer = () => {
+  for (const d of document.querySelectorAll('[role="dialog"]')) {
+    if (!d.querySelector("video")) continue;
+    const btn = [...d.querySelectorAll("button")].find((b) => /^(đóng|close)$/i.test(clean(b.getAttribute("aria-label"))));
+    if (btn) btn.click();
+    else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+  }
+};
 """
 
 
@@ -184,10 +202,15 @@ for (const m of items) {
         if (c.hasAttribute("data-hatch-video-wrapper")) {
           flush();
           const v = c.querySelector("video");
+          const inline = Boolean(v && (v.currentSrc || v.src));
+          // Từ 2026-12-11 thẻ video trong chat có thể chỉ là ô giữ chỗ (chat-video-placeholder) không có <video>;
+          // video đã xong khi thẻ có thời lượng. Lúc tải thì bấm thẻ để mở trình xem rồi đọc blob trong đó.
+          const viewer = !inline && hasDuration(c);
           const video = {
             video: videos.length,
             label: clean(c.getAttribute("aria-label")).slice(0, 200),
-            has_src: Boolean(v && (v.currentSrc || v.src)),
+            has_src: inline || viewer,
+            viewer,
             ready_state: v ? v.readyState : -1,
           };
           videos.push(video);
@@ -237,11 +260,36 @@ const wrapper = wrappers[index];
 if (!wrapper) return reply(false, "no_video", "Không thấy video trong câu trả lời của Muse");
 wrapper.scrollIntoView({ block: "center" });
 const video = wrapper.querySelector("video");
-const src = video ? (video.currentSrc || video.src || (video.querySelector("source") || {}).src || "") : "";
-if (!src) return reply(false, "no_src", "Video chưa có dữ liệu");
+const srcOf = (v) => (v ? (v.currentSrc || v.src || (v.querySelector("source") || {}).src || "") : "");
+const inlineSrc = srcOf(video);
+const useViewer = !inlineSrc && hasDuration(wrapper);
+if (!inlineSrc && !useViewer) return reply(false, "no_src", "Video chưa có dữ liệu");
 const slot = { state: "loading", started_at: Date.now(), label: clean(wrapper.getAttribute("aria-label")) };
 store()[token] = slot;
-fetch(src)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Thẻ chỉ là ô giữ chỗ: đóng trình xem cũ (nếu còn mở), bấm thẻ, chờ <video> của trình xem có src blob mới.
+const resolveSrc = async () => {
+  if (inlineSrc) return inlineSrc;
+  // Trình xem cũ (đang mở hoặc đang chạy hiệu ứng đóng) chặn cú bấm: chờ nó biến mất hẳn.
+  for (let i = 0; i < 20 && viewerVideo(); i++) {
+    if (i % 5 === 0) closeViewer();
+    await sleep(250);
+  }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    wrapper.scrollIntoView({ block: "center" });
+    wrapper.click();
+    for (let i = 0; i < 16; i++) {
+      await sleep(250);
+      const s = srcOf(viewerVideo());
+      if (s) return s;
+    }
+    closeViewer();
+    await sleep(800);
+  }
+  throw new Error("Trình xem Muse không hiện video");
+};
+resolveSrc()
+  .then((src) => { slot.src_scheme = src.split(":")[0]; return fetch(src); })
   .then((r) => {
     if (!r.ok) throw new Error("HTTP " + r.status);
     return r.blob();
@@ -261,8 +309,9 @@ fetch(src)
   .catch((e) => {
     slot.state = "error";
     slot.error = String(e && e.message || e);
-  });
-return reply(true, "started", "", { label: slot.label, src_scheme: src.split(":")[0] });
+  })
+  .finally(() => { if (useViewer) closeViewer(); });
+return reply(true, "started", "", { label: slot.label, src_scheme: inlineSrc ? inlineSrc.split(":")[0] : "viewer" });
 """)
 
 
