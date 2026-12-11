@@ -646,6 +646,17 @@ class MuseRunner(QObject):
             self._diag(f"poll {self._batch_ids()} sau {int(time.time() - self._sent_at)}s: {state}")
         elif self._acked and self._reload_if_stale():
             return
+        elif self._broken_after_reloads(busy, videos):
+            self._log(
+                "WARN",
+                f"{self.spec.name}: batch {self._batch_ids()} có thẻ video nhưng file không mở được sau "
+                f"{MAX_STALE_RELOADS} lần tải lại — chốt batch, video hỏng báo lỗi để chạy lại.",
+            )
+            if self._batch_mode:
+                self._resolve_batch(batch, self.spec.match(seq, [job.asset_id for job in batch]))
+            else:
+                self._resolve_single(batch[0], videos, True)
+            return
         if busy or replies:
             self._acked = True
             self._stuck_retries = 0
@@ -702,6 +713,16 @@ class MuseRunner(QObject):
         self.on_region_blocked()
         self._schedule_next()
         return True
+
+    def _broken_after_reloads(self, busy: bool, videos: list[dict[str, Any]]) -> bool:
+        """Đã tải lại đủ lần mà Muse rảnh, có thẻ video nhưng thẻ nào chưa đọc được cũng vẫn đứng yên:
+        thẻ không thời lượng + trình xem quay mãi = file hỏng phía Muse (gặp 2026-12-11). Không chờ tới hết giờ batch."""
+        return (
+            not busy
+            and bool(videos)
+            and self._stale_reloads >= MAX_STALE_RELOADS
+            and time.time() - self._state_since >= STALE_RELOAD_SECONDS
+        )
 
     def _reload_if_stale(self) -> bool:
         """Trạng thái poll đứng yên quá STALE_RELOAD_SECONDS: tải lại đoạn chat (trang live có thể đã ngừng cập nhật)."""
@@ -854,6 +875,11 @@ class MuseRunner(QObject):
                 continue
             if slot["conflict"]:
                 reason = f"Không chắc video nào thuộc {job.asset_id}: {slot['conflict']}"
+            elif slot["video"] is not None:
+                reason = (
+                    f"{name} có thẻ video cho {job.asset_id} nhưng file không mở được (không thời lượng, "
+                    f"trình xem không tải) — video hỏng phía {name}, chạy lại để tạo mới."
+                )
             elif slot["note"]:
                 reason = f"{name} báo: {slot['note'][:300]}"
             else:
