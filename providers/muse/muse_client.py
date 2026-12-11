@@ -19,8 +19,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QWidget
@@ -104,6 +104,7 @@ class MuseClient(QObject):
             Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.view.setMouseTracking(True)
         # Không giữ app sống sau khi đóng cửa sổ chính.
         self.view.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self._attach_page(self.page)
@@ -119,6 +120,7 @@ class MuseClient(QObject):
         self._ready_timer = QTimer(self)
         self._ready_timer.setSingleShot(True)
         self._ready_timer.timeout.connect(self._probe_ready)
+        self._hovering_missing_video = False
 
     def _attach_page(self, page: QWebEnginePage) -> None:
         self.view.setPage(page)
@@ -466,7 +468,56 @@ class MuseClient(QObject):
 
     def poll(self, key: str, callback: ResultCallback) -> None:
         self.remember_chat_url()
-        self.run(self.scripts.poll_js(key), callback)
+        def on_polled(result: dict[str, Any] | None, error: str) -> None:
+            callback(result, error)
+            if error or not (result or {}).get("ok") or self._hovering_missing_video:
+                return
+            videos = ((result or {}).get("data") or {}).get("videos") or []
+            if not any(isinstance(video, dict) and not video.get("has_src") for video in videos):
+                return
+            hover_script = getattr(self.scripts, "hover_missing_video_js", None)
+            if hover_script is None:
+                return
+            self._hovering_missing_video = True
+            self.run(hover_script(key), self._on_missing_video_hovered)
+
+        self.run(self.scripts.poll_js(key), on_polled)
+
+    def _on_missing_video_hovered(self, result: dict[str, Any] | None, error: str) -> None:
+        self._hovering_missing_video = False
+        if error or not (result or {}).get("ok"):
+            message = error or (result or {}).get("message") or "không rõ lỗi"
+            self.diag.emit(f"không hover được ô video: {message}")
+            return
+        data = (result or {}).get("data") or {}
+        if "x" not in data or "y" not in data:
+            return
+        self._send_mouse_move(float(data["x"]), float(data["y"]))
+        self.diag.emit(
+            f"hover ô video {int(data.get('video') or 0) + 1} "
+            f"({int(data.get('missing') or 0)} ô đang chờ dữ liệu)"
+        )
+
+    def _send_mouse_move(self, x: float, y: float) -> None:
+        """Gửi input chuột vào Chromium mà không di chuyển con trỏ thật của người dùng."""
+        width = max(2, self.view.width())
+        height = max(2, self.view.height())
+        x = max(1.0, min(float(width - 2), x))
+        y = max(1.0, min(float(height - 2), y))
+        # Đi qua một điểm lân cận trước để Chromium luôn nhận được chuyển động, kể cả nhiều
+        # wrapper sau khi scroll đều có tâm ở cùng một tọa độ viewport.
+        for local in (QPointF(max(1.0, x - 3.0), max(1.0, y - 3.0)), QPointF(x, y)):
+            global_pos = QPointF(self.view.mapToGlobal(QPoint(round(local.x()), round(local.y()))))
+            event = QMouseEvent(
+                QEvent.Type.MouseMove,
+                local,
+                local,
+                global_pos,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(self.view, event)
 
     # ---------- tải video ----------
 

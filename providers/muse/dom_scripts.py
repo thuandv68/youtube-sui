@@ -271,6 +271,53 @@ return reply(true, "poll", "", {
 """)
 
 
+def hover_missing_video_js(key: str) -> str:
+    """Cuộn tới và hover lần lượt các ô video chưa có src.
+
+    Muse hiện chỉ hydrate player sau khi con trỏ đi qua ô kết quả. Script lo phần cuộn/xác định
+    tọa độ và phát event DOM; MuseClient còn gửi một mouse-move qua QWebEngineView để Chromium
+    cập nhật trạng thái :hover bằng input của trang, kể cả khi cửa sổ điều khiển nằm ngoài màn hình.
+    """
+    return _wrap(f"const key = {json.dumps(key)};\n" + r"""
+const matches = userMatches(key);
+if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
+const wrappers = replyOf(matches[matches.length - 1])
+  .flatMap((m) => [...m.querySelectorAll("[data-hatch-video-wrapper]")]);
+const missing = wrappers.filter((wrapper) => {
+  const video = wrapper.querySelector("video");
+  const source = video && (video.currentSrc || video.src || (video.querySelector("source") || {}).src || "");
+  return !source;
+});
+if (!missing.length) return reply(true, "nothing_to_hover", "", { missing: 0 });
+
+const state = store();
+const cursorKey = "hover:" + key;
+const cursor = Number(state[cursorKey] || 0) % missing.length;
+state[cursorKey] = cursor + 1;
+const wrapper = missing[cursor];
+wrapper.scrollIntoView({ block: "center", inline: "center" });
+const rect = wrapper.getBoundingClientRect();
+if (rect.width <= 0 || rect.height <= 0) {
+  return reply(false, "hidden_video", "Ô video chưa có kích thước", { missing: missing.length });
+}
+const x = Math.max(1, Math.min(innerWidth - 2, rect.left + rect.width / 2));
+const y = Math.max(1, Math.min(innerHeight - 2, rect.top + rect.height / 2));
+const target = document.elementFromPoint(x, y) || wrapper;
+const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y };
+if (typeof PointerEvent === "function") {
+  for (const type of ["pointerover", "pointerenter", "pointermove"]) {
+    target.dispatchEvent(new PointerEvent(type, { ...init, pointerType: "mouse", isPrimary: true }));
+  }
+}
+for (const type of ["mouseover", "mouseenter", "mousemove"]) {
+  target.dispatchEvent(new MouseEvent(type, init));
+}
+return reply(true, "hovered_video", "", {
+  x, y, missing: missing.length, video: wrappers.indexOf(wrapper),
+});
+""")
+
+
 def start_download_js(key: str, index: int, token: str) -> str:
     """Đọc blob của video thứ `index` trong lượt trả lời → base64 vào window.__ytsMuse[token]."""
     return _wrap(
