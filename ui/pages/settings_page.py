@@ -178,6 +178,7 @@ class SettingsPage(QWidget):
 
     save_requested = Signal()
     reset_requested = Signal()
+    browser_cache_clear_requested = Signal()
 
     def __init__(self, settings: AppSettings, parent=None) -> None:
         super().__init__(parent)
@@ -249,6 +250,7 @@ class SettingsPage(QWidget):
         self.pages.addWidget(self._build_proxy_page())
         self.pages.addWidget(self._build_ai_page())
         self.pages.addWidget(self._build_download_page())
+        self.pages.addWidget(self._build_browser_page())
 
         content_layout.addWidget(sidebar)
         content_layout.addWidget(self.pages, 1)
@@ -270,6 +272,7 @@ class SettingsPage(QWidget):
             ("Proxy", "proxy", "#a78bfa"),
             ("Chấm điểm AI", "ai", "#f472b6"),
             ("Tải về", "download", "#22c55e"),
+            ("Trình duyệt", "envato", "#38bdf8"),
         )
         for index, (text, icon_kind, color) in enumerate(items):
             button = SettingsNavButton(text, icon_kind, color)
@@ -557,6 +560,26 @@ class SettingsPage(QWidget):
         download_grid.addWidget(hint, 6, 0, 1, 4)
 
         block_layout.addLayout(download_grid)
+        return page
+
+    def _build_browser_page(self) -> QWidget:
+        page, block_layout = self._create_page("Trình duyệt nhúng")
+        hint = QLabel(
+            "Xóa bộ nhớ đệm HTTP của các hồ sơ trình duyệt đã mở trong phiên này. "
+            "Cookie và phiên đăng nhập được giữ lại."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(MUTED_LABEL_STYLE)
+        block_layout.addWidget(hint)
+
+        button = QPushButton("Xóa cache trình duyệt")
+        button.clicked.connect(self.browser_cache_clear_requested.emit)
+        block_layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self.browser_cache_status = QLabel()
+        self.browser_cache_status.setWordWrap(True)
+        self.browser_cache_status.setStyleSheet(MUTED_LABEL_STYLE)
+        block_layout.addWidget(self.browser_cache_status)
         return page
 
     def _create_page(self, title_text: str) -> tuple[QWidget, QVBoxLayout]:

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtWebEngineCore import QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication,
@@ -1290,9 +1291,45 @@ class MainWindow(QMainWindow):
         self.settings_panel = SettingsPage(self.settings, self)
         self.settings_panel.save_requested.connect(self._save_settings_from_page)
         self.settings_panel.reset_requested.connect(self._reload_settings_page)
+        self.settings_panel.browser_cache_clear_requested.connect(self._clear_browser_cache)
+        self._pending_browser_cache_profiles: set[QWebEngineProfile] = set()
 
         layout.addWidget(self.settings_panel, 1)
         return wrapper
+
+    def _clear_browser_cache(self) -> None:
+        if self._pending_browser_cache_profiles:
+            return
+
+        runners = (
+            self.runner, self.downloader, self.video_runner,
+            self.muse_runner, self.muse2_runner, self.muse3_runner, self.meta_runner,
+        )
+        account_managers = (self.muse_accounts, self.muse2_accounts, self.muse3_accounts, self.meta_accounts)
+        status = self.settings_panel.browser_cache_status
+        if any(runner.running for runner in runners) or any(manager.busy for manager in account_managers):
+            status.setText("Hãy đợi tác vụ đang chạy hoàn tất rồi thử lại.")
+            return
+
+        profiles = self.findChildren(QWebEngineProfile)
+        if not profiles:
+            status.setText("Chưa có hồ sơ trình duyệt nào được mở.")
+            return
+
+        status.setText("Đang xóa cache trình duyệt…")
+        self._pending_browser_cache_profiles.update(profiles)
+        self.centralWidget().setEnabled(False)
+        for profile in profiles:
+            profile.clearHttpCacheCompleted.connect(self._on_browser_cache_cleared)
+            profile.clearHttpCache()
+
+    def _on_browser_cache_cleared(self) -> None:
+        profile = self.sender()
+        profile.clearHttpCacheCompleted.disconnect(self._on_browser_cache_cleared)
+        self._pending_browser_cache_profiles.remove(profile)
+        if not self._pending_browser_cache_profiles:
+            self.centralWidget().setEnabled(True)
+            self.settings_panel.browser_cache_status.setText("Đã xóa cache trình duyệt.")
 
     def _save_settings_from_page(self) -> None:
         if not hasattr(self, "settings_panel"):
