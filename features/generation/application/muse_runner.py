@@ -59,6 +59,15 @@ POLL_INTERVAL_MS = 5000
 # Muse hết bận mà câu trả lời đứng yên chừng này lần poll thì coi là đã trả lời xong
 # (vd. chỉ báo lỗi bằng chữ, không có video): báo lỗi ngay thay vì chờ hết timeout.
 SETTLE_POLLS = 4
+# Muse đôi khi trả một câu xác nhận trước rồi mới tạo video. Đây chưa phải kết quả cuối;
+# nếu coi danh sách video rỗng là "tất cả đã sẵn sàng" (all([]) == True), runner sẽ bỏ
+# đoạn chat và không tải các video xuất hiện muộn.
+INTERIM_REPLY_RE = re.compile(
+    r"^\s*(?:(?:\.\.\.|…)(?:\s*\|\s*(?:\.\.\.|…))*|"
+    r".*(?:đã\s+nhận|tôi\s+(?:sẽ|đang)\s+tạo|i(?:'ll|\s+will)\s+(?:create|generate)|"
+    r"(?:received|got)\b.*\bprompts?)\b.*)\s*$",
+    re.IGNORECASE,
+)
 # Gửi lỗi liên tiếp (mất đăng nhập, Muse không nhận tin...) thì dừng hàng đợi.
 MAX_SEND_FAILURES = 3
 # Tin hiện trong chat ngay khi bấm Gửi nhưng có thể kẹt "Vẫn đang gửi" (mất kết nối): sau chừng này giây
@@ -108,6 +117,20 @@ MAX_REGION_RETRIES = 6
 # Prompt bị từ chối thật (nội dung) thì không gửi lại.
 POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
+
+
+def _reply_has_settled(videos: list[dict[str, Any]], reply: str, settle_count: int) -> bool:
+    """Chỉ coi lượt trả lời đứng yên là xong khi có media sẵn sàng hoặc chữ kết quả cuối.
+
+    Câu xác nhận nhận prompt và dấu ``...`` là trạng thái trung gian của Muse. Đặc biệt
+    không dùng ``all(videos)`` trực tiếp vì ``all([])`` trả True.
+    """
+    if settle_count < SETTLE_POLLS:
+        return False
+    if videos:
+        return all(video.get("has_src") for video in videos)
+    text = str(reply or "").strip()
+    return bool(text) and INTERIM_REPLY_RE.search(text) is None
 
 
 def _reference_signature(job: VideoJob) -> tuple[str, ...]:
@@ -683,7 +706,7 @@ class MuseRunner(QObject):
             self._settle_count = 0
         else:
             self._settle_count += 1
-        settled = self._settle_count >= SETTLE_POLLS and all(v.get("has_src") for v in videos)
+        settled = _reply_has_settled(videos, reply, self._settle_count)
         if not self._batch_mode:
             self._resolve_single(batch[0], videos, settled)
             return
