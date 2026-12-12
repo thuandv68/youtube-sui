@@ -16,7 +16,8 @@ class CsvLoadError(ValueError):
 
 REQUIRED_SEARCH_COLUMNS = ("asset_id", "visual_query", "avoid")
 ITEM_TYPE_COLUMNS = ("item_type", "itemType", "itemtype")
-SKIPPED_ITEM_TYPES = {"veo3"}
+# veo3: Muse/Veo3 tạo; 3d: skill mo-hinh-3d dựng — trang tìm footage bỏ qua cả hai.
+SKIPPED_ITEM_TYPES = {"veo3", "3d"}
 
 
 def load_search_input_csv(path: str | Path) -> list[SearchInputRow]:
