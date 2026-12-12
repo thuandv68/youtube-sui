@@ -43,6 +43,9 @@ const reply = (ok, code, message, data) => JSON.stringify({ ok, code, message, d
 const store = () => (window.__ytsMuse = window.__ytsMuse || {});
 // Thẻ video ghi thời lượng ("0:10") khi video đã tạo xong.
 const hasDuration = (wrapper) => /\b\d+:\d{2}\b/.test(clean(wrapper.textContent));
+// Ô giữ chỗ (chat-video-placeholder): từ 2026-12-12 Muse có lúc không vẽ được thời lượng trong trình duyệt nhúng
+// (lỗi giải mã, video error 4) dù file mp4 thật vẫn nằm trong trình xem → vẫn phải mở trình xem để tải.
+const isPlaceholder = (wrapper) => Boolean(wrapper.querySelector('[data-testid="chat-video-placeholder"]'));
 // Trình xem media (bấm thẻ video trong chat): [role=dialog] có <video> src blob và nút "Đóng".
 const viewerVideo = () => {
   for (const d of document.querySelectorAll('[role="dialog"]')) {
@@ -211,6 +214,7 @@ for (const m of items) {
             label: clean(c.getAttribute("aria-label")).slice(0, 200),
             has_src: inline || viewer,
             viewer,
+            placeholder: !inline && !viewer && isPlaceholder(c),
             ready_state: v ? v.readyState : -1,
           };
           videos.push(video);
@@ -232,6 +236,9 @@ if (/đang tạo/i.test(status)) busy = true;
 const anchorTail = clean((anchor.nextElementSibling || {}).innerText || "") + " " + clean(anchor.innerText).slice(-80);
 const bodyTail = clean(document.body.innerText).slice(-3000);
 const sending = /vẫn đang gửi|đang gửi/i.test(anchorTail) || /vẫn đang gửi/i.test(bodyTail);
+// Muse đã trả lời xong mà thẻ vẫn là ô giữ chỗ không thời lượng: thử tải qua trình xem (file hỏng thật — blob ảnh —
+// bị bước kiểm file phía Python chặn).
+if (!busy && !sending) for (const v of videos) if (v.placeholder) { v.has_src = true; v.viewer = true; }
 // Thông báo lỗi có thể hiện ngoài lượt trả lời (toast/banner), vd. tạo video không khả dụng ở quốc gia/khu vực:
 // gom các câu nhắc tới quốc gia/khu vực để runner quyết định (lọc kỹ bằng regex phía Python).
 const notices = [];
@@ -262,7 +269,7 @@ wrapper.scrollIntoView({ block: "center" });
 const video = wrapper.querySelector("video");
 const srcOf = (v) => (v ? (v.currentSrc || v.src || (v.querySelector("source") || {}).src || "") : "");
 const inlineSrc = srcOf(video);
-const useViewer = !inlineSrc && hasDuration(wrapper);
+const useViewer = !inlineSrc && (hasDuration(wrapper) || isPlaceholder(wrapper));
 if (!inlineSrc && !useViewer) return reply(false, "no_src", "Video chưa có dữ liệu");
 const slot = { state: "loading", started_at: Date.now(), label: clean(wrapper.getAttribute("aria-label")) };
 store()[token] = slot;
