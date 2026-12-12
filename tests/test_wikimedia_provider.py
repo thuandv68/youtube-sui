@@ -4,13 +4,22 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 from features.footage.domain.models import SearchInputRow
 from features.footage.domain.source_provider import detect_source_provider, infer_search_provider, normalize_source_provider
 from infrastructure.downloads.accelerated_downloader import AcceleratedDownloadRequest
-from infrastructure.downloads.direct_downloader import DirectDownloader, _is_wikimedia_url
+from infrastructure.downloads.direct_downloader import (
+    DirectDownloader,
+    WIKIMEDIA_REQUEST_LOCK as DOWNLOAD_REQUEST_LOCK,
+    _is_wikimedia_url,
+)
 from providers.stock.wikimedia.candidate_mapper import map_wikimedia_candidates
-from providers.stock.wikimedia.client import _request_json, extract_exact_file_title
+from providers.stock.wikimedia.client import (
+    WIKIMEDIA_REQUEST_LOCK as API_REQUEST_LOCK,
+    _request_json,
+    extract_exact_file_title,
+)
 from providers.stock.wikimedia.download_selector import select_wikimedia_download_url
 
 
@@ -116,6 +125,9 @@ class WikimediaProviderTest(unittest.TestCase):
         self.assertTrue(_is_wikimedia_url("https://upload.wikimedia.org/a.jpg"))
         self.assertFalse(_is_wikimedia_url("https://upload.wikimedia.org.example.com/a.jpg"))
 
+    def test_wikimedia_search_and_download_share_one_request_lock(self) -> None:
+        self.assertIs(API_REQUEST_LOCK, DOWNLOAD_REQUEST_LOCK)
+
     def test_wikimedia_api_waits_one_to_three_seconds_after_request(self) -> None:
         response = MagicMock()
         response.read.return_value = b'{"query":{"pages":[]}}'
@@ -132,6 +144,34 @@ class WikimediaProviderTest(unittest.TestCase):
         self.assertEqual(payload, {"query": {"pages": []}})
         uniform.assert_called_once_with(1.0, 3.0)
         sleep.assert_called_once_with(1.75)
+
+    def test_wikimedia_api_retries_http_429_with_backoff(self) -> None:
+        throttled = HTTPError(
+            "https://commons.wikimedia.org/w/api.php",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "7"},
+            None,
+        )
+        throttled.read = MagicMock(return_value=b"too many requests")
+        response = MagicMock()
+        response.read.return_value = b'{"query":{"pages":[]}}'
+        response_context = MagicMock()
+        response_context.__enter__.return_value = response
+
+        with (
+            patch(
+                "providers.stock.wikimedia.client.urlopen",
+                side_effect=[throttled, response_context],
+            ) as urlopen,
+            patch("providers.stock.wikimedia.client.random.uniform", return_value=1.25),
+            patch("providers.stock.wikimedia.client.time.sleep") as sleep,
+        ):
+            payload = _request_json({"action": "query"}, 30)
+
+        self.assertEqual(payload, {"query": {"pages": []}})
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [7.0, 1.25, 1.25])
 
 
 if __name__ == "__main__":

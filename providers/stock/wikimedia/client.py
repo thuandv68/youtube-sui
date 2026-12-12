@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import random
 import re
-import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+from providers.stock.wikimedia.throttle import WIKIMEDIA_REQUEST_LOCK
 
 
 WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
@@ -19,9 +20,8 @@ WIKIMEDIA_MAX_PER_PAGE = 50
 WIKIMEDIA_DOWNLOAD_WIDTH = 1920
 WIKIMEDIA_API_DELAY_MIN_SECONDS = 1.0
 WIKIMEDIA_API_DELAY_MAX_SECONDS = 3.0
+WIKIMEDIA_API_MAX_ATTEMPTS = 3
 USER_AGENT = "YouTubeSuite/0.1 (local desktop media workflow)"
-
-_wikimedia_api_lock = threading.Lock()
 
 _FILE_QUERY_PATTERN = re.compile(
     r"^(?:wikimedia\s+commons\s+)?(file\s*:\s*.+?)(?:\s+[—–]\s+.*)?$",
@@ -93,17 +93,8 @@ def _request_json(params: dict[str, object], timeout_seconds: int) -> dict[str, 
     # Các worker search có thể nối tiếp rất nhanh, nhất là query chính xác
     # `Wikimedia Commons File:`. Giữ lock cả request lẫn cooldown để request
     # kế tiếp không thể bắt đầu trước khi lượt hiện tại nghỉ đủ 1–3 giây.
-    with _wikimedia_api_lock:
-        try:
-            with urlopen(request, timeout=timeout_seconds) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-            raise WikimediaApiError(f"Wikimedia API lỗi HTTP {exc.code}: {detail}") from exc
-        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise WikimediaApiError(f"Không gọi được Wikimedia API: {exc}") from exc
-        finally:
-            time.sleep(random.uniform(WIKIMEDIA_API_DELAY_MIN_SECONDS, WIKIMEDIA_API_DELAY_MAX_SECONDS))
+    with WIKIMEDIA_REQUEST_LOCK:
+        payload = _request_json_with_retries(request, timeout_seconds)
 
     if not isinstance(payload, dict):
         raise WikimediaApiError("Wikimedia API trả về dữ liệu không hợp lệ")
@@ -111,6 +102,35 @@ def _request_json(params: dict[str, object], timeout_seconds: int) -> dict[str, 
     if isinstance(api_error, dict):
         raise WikimediaApiError(str(api_error.get("info") or api_error.get("code") or "Lỗi không xác định"))
     return payload
+
+
+def _request_json_with_retries(request: Request, timeout_seconds: int) -> dict[str, Any]:
+    """Retry HTTP 429 trong khi giữ lock để worker khác không request chồng lên backoff."""
+    for attempt in range(1, WIKIMEDIA_API_MAX_ATTEMPTS + 1):
+        try:
+            with urlopen(request, timeout=timeout_seconds) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            if exc.code != 429 or attempt >= WIKIMEDIA_API_MAX_ATTEMPTS:
+                raise WikimediaApiError(f"Wikimedia API lỗi HTTP {exc.code}: {detail}") from exc
+            time.sleep(_retry_after_seconds(exc, attempt))
+            continue
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise WikimediaApiError(f"Không gọi được Wikimedia API: {exc}") from exc
+        finally:
+            time.sleep(random.uniform(WIKIMEDIA_API_DELAY_MIN_SECONDS, WIKIMEDIA_API_DELAY_MAX_SECONDS))
+        return payload
+    raise WikimediaApiError("Wikimedia API lỗi HTTP 429 sau nhiều lần thử")
+
+
+def _retry_after_seconds(exc: HTTPError, attempt: int) -> float:
+    raw = exc.headers.get("Retry-After", "") if exc.headers else ""
+    try:
+        retry_after = float(raw)
+    except (TypeError, ValueError):
+        retry_after = 0.0
+    return max(retry_after, float(5 * attempt))
 
 
 def _clamp_per_page(value: int) -> int:

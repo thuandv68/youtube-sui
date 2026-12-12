@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import random
-import threading
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -19,12 +18,12 @@ from infrastructure.downloads.accelerated_downloader import (
     format_speed,
 )
 from infrastructure.downloads.download_logger import DownloadLogger
+from providers.stock.wikimedia.throttle import WIKIMEDIA_REQUEST_LOCK
 
 
 WIKIMEDIA_POST_DOWNLOAD_DELAY_MIN_SECONDS = 1.0
 WIKIMEDIA_POST_DOWNLOAD_DELAY_MAX_SECONDS = 3.0
 HTTP_429_MAX_ATTEMPTS = 3
-_wikimedia_download_lock = threading.Lock()
 
 
 class DirectDownloader(QThread):
@@ -97,7 +96,7 @@ class DirectDownloader(QThread):
 
         # Giữ lock suốt lúc tải và cooldown để lượt Wikimedia kế tiếp không thể
         # bắt đầu trước khi file hiện tại tải xong rồi nghỉ đủ thời gian.
-        with _wikimedia_download_lock:
+        with WIKIMEDIA_REQUEST_LOCK:
             self._download_with_retries(output_path, started_at)
             completed_at = time.monotonic()
             delay = random.uniform(
