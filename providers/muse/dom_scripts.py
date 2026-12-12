@@ -269,7 +269,8 @@ wrapper.scrollIntoView({ block: "center" });
 const video = wrapper.querySelector("video");
 const srcOf = (v) => (v ? (v.currentSrc || v.src || (v.querySelector("source") || {}).src || "") : "");
 const inlineSrc = srcOf(video);
-const useViewer = !inlineSrc && (hasDuration(wrapper) || isPlaceholder(wrapper));
+// Thẻ chưa có <video> sẵn: luôn thử trình xem (thẻ có thể đang chuyển giữa ô giữ chỗ / ảnh xem trước / có thời lượng).
+const useViewer = !inlineSrc;
 if (!inlineSrc && !useViewer) return reply(false, "no_src", "Video chưa có dữ liệu");
 const slot = { state: "loading", started_at: Date.now(), label: clean(wrapper.getAttribute("aria-label")) };
 store()[token] = slot;
@@ -295,12 +296,23 @@ const resolveSrc = async () => {
   }
   throw new Error("Trình xem Muse không hiện video");
 };
-resolveSrc()
-  .then((src) => { slot.src_scheme = src.split(":")[0]; return fetch(src); })
-  .then((r) => {
+// Trình xem gắn trước blob ảnh webp xem trước, vài giây sau mới đổi sang blob mp4 (2026-12-12): đọc lại tới khi
+// blob là MP4 thật (hộp "ftyp" ở byte 4–8), tối đa ~20 s; vẫn là ảnh thì trả blob đó để Python báo lỗi như cũ.
+const isMp4 = async (b) => String.fromCharCode(...new Uint8Array(await b.slice(4, 8).arrayBuffer())) === "ftyp";
+const fetchVideo = async (firstSrc) => {
+  let src = firstSrc, blob = null;
+  for (let i = 0; i < 40; i++) {
+    const r = await fetch(src);
     if (!r.ok) throw new Error("HTTP " + r.status);
-    return r.blob();
-  })
+    blob = await r.blob();
+    if (inlineSrc || await isMp4(blob)) return blob;
+    await sleep(500);
+    src = srcOf(viewerVideo()) || src;
+  }
+  return blob;
+};
+resolveSrc()
+  .then((src) => { slot.src_scheme = src.split(":")[0]; return fetchVideo(src); })
   .then((blob) => new Promise((resolve, reject) => {
     slot.mime = blob.type || "video/mp4";
     slot.size = blob.size;
