@@ -436,7 +436,9 @@ class MuseClient(QObject):
 
     # ---------- tải video ----------
 
-    def download_video(self, key: str, index: int, callback: Callable[[bytes | None, str, dict[str, Any]], None]) -> None:
+    def download_video(
+        self, key: str, index: int, callback: Callable[[bytes | None, str, dict[str, Any]], None], asset_id: str = ""
+    ) -> None:
         """Đọc blob video thứ `index` trong câu trả lời; callback(bytes|None, lỗi, info)."""
         token = uuid.uuid4().hex
         deadline = time.time() + DOWNLOAD_TIMEOUT_SEC
@@ -484,4 +486,4 @@ class MuseClient(QObject):
             except (binascii.Error, ValueError) as exc:
                 finish(None, f"Dữ liệu video lỗi: {exc}")
 
-        self.run(self.scripts.start_download_js(key, index, token), on_started)
+        self.run(self.scripts.start_download_js(key, index, token, asset_id), on_started)

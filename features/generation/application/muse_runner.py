@@ -155,7 +155,7 @@ class MuseClientLike(Protocol):
     def open_new_chat(self, callback: Any) -> None: ...  # noqa: E704
     def send_message(self, message: str, key: str, callback: Any) -> None: ...  # noqa: E704
     def poll(self, key: str, callback: Any) -> None: ...  # noqa: E704
-    def download_video(self, key: str, index: int, callback: Any) -> None: ...  # noqa: E704
+    def download_video(self, key: str, index: int, callback: Any, asset_id: str = "") -> None: ...  # noqa: E704
 
 
 class MuseRunner(QObject):
@@ -957,7 +957,10 @@ class MuseRunner(QObject):
             return
         job, index = self._downloads.pop(0)
         self._downloading = True
-        self.client.download_video(self._key, index, lambda payload, err, info, job=job: self._on_downloaded(job, payload, err, info))
+        self.client.download_video(
+            self._key, index, lambda payload, err, info, job=job: self._on_downloaded(job, payload, err, info),
+            asset_id=job.asset_id,
+        )
 
     @_guarded
     def _on_downloaded(self, job: VideoJob, payload: bytes | None, error: str, info: dict[str, Any]) -> None:

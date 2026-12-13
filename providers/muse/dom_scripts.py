@@ -256,14 +256,23 @@ return reply(true, "poll", "", {
 """)
 
 
-def start_download_js(key: str, index: int, token: str) -> str:
-    """Đọc blob của video thứ `index` trong lượt trả lời → base64 vào window.__ytsMuse[token]."""
+def start_download_js(key: str, index: int, token: str, asset_id: str = "") -> str:
+    """Đọc blob video của `asset_id` (thẻ có "[asset_id]" trong nhãn; không có thì video thứ `index` trong lượt trả
+    lời) → base64 vào window.__ytsMuse[token]."""
     return _wrap(
-        f"const key = {json.dumps(key)}; const index = {int(index)}; const token = {json.dumps(token)};\n" + r"""
-const matches = userMatches(key);
-if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
-const wrappers = replyOf(matches[matches.length - 1]).flatMap((m) => [...m.querySelectorAll("[data-hatch-video-wrapper]")]);
-const wrapper = wrappers[index];
+        f"const key = {json.dumps(key)}; const index = {int(index)}; const token = {json.dumps(token)};"
+        f" const assetId = {json.dumps(asset_id)};\n" + r"""
+// Chọn thẻ theo mã trong nhãn trước (2026-12-13, 1213_cfk): sau khi tải lại đoạn chat, phần trả lời có thể lẫn thẻ của
+// batch trước trong cùng đoạn chat → lấy theo vị trí bấm nhầm thẻ (ô giữ chỗ chưa có video, hoặc vượt số thẻ).
+const byLabel = assetId ? [...document.querySelectorAll('[data-message-item="true"] [data-hatch-video-wrapper]')]
+  .filter((w) => (w.getAttribute("aria-label") || "").includes("[" + assetId + "]")) : [];
+let wrapper = byLabel.length ? byLabel[byLabel.length - 1] : null;
+if (!wrapper) {
+  const matches = userMatches(key);
+  if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
+  const wrappers = replyOf(matches[matches.length - 1]).flatMap((m) => [...m.querySelectorAll("[data-hatch-video-wrapper]")]);
+  wrapper = wrappers[index];
+}
 if (!wrapper) return reply(false, "no_video", "Không thấy video trong câu trả lời của Muse");
 wrapper.scrollIntoView({ block: "center" });
 const video = wrapper.querySelector("video");
