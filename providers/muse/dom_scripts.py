@@ -232,7 +232,9 @@ for (const m of items) {
           const video = {
             video: videos.length,
             label: clean(c.getAttribute("aria-label")).slice(0, 200),
-            has_src: Boolean(v && (v.currentSrc || v.src)),
+            // Muse 2026-12: ô kết quả chỉ có poster (data-hatch-video-poster); <video> chỉ mount trong
+            // media viewer. Có poster = video đã tạo xong, start_download_js sẽ mở viewer để đọc blob.
+            has_src: Boolean((v && (v.currentSrc || v.src)) || c.hasAttribute("data-hatch-video-poster")),
             ready_state: v ? v.readyState : -1,
           };
           videos.push(video);
@@ -304,16 +306,30 @@ const x = Math.max(1, Math.min(innerWidth - 2, rect.left + rect.width / 2));
 const y = Math.max(1, Math.min(innerHeight - 2, rect.top + rect.height / 2));
 const target = document.elementFromPoint(x, y) || wrapper;
 const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y };
-if (typeof PointerEvent === "function") {
-  for (const type of ["pointerover", "pointerenter", "pointermove"]) {
-    target.dispatchEvent(new PointerEvent(type, { ...init, pointerType: "mouse", isPrimary: true }));
+// Muse bind hover ở nhiều lớp khác nhau tùy phiên bản UI: có bản nghe ở
+// wrapper, có bản nghe ở player con. Phát event cho cả hai để player hydrate.
+for (const node of [...new Set([target, wrapper])]) {
+  if (typeof PointerEvent === "function") {
+    for (const type of ["pointerover", "pointerenter", "pointermove"]) {
+      node.dispatchEvent(new PointerEvent(type, { ...init, pointerType: "mouse", isPrimary: true }));
+    }
+  }
+  for (const type of ["mouseover", "mouseenter", "mousemove"]) {
+    node.dispatchEvent(new MouseEvent(type, init));
   }
 }
-for (const type of ["mouseover", "mouseenter", "mousemove"]) {
-  target.dispatchEvent(new MouseEvent(type, init));
+// Một số bản Muse chỉ mount player sau focus/click vào ô kết quả, không phản hồi
+// synthetic mouse event. Click/focus ở mức wrapper và control con là fallback an toàn.
+try { wrapper.focus({ preventScroll: true }); } catch (_) {}
+try { target.focus({ preventScroll: true }); } catch (_) {}
+try { wrapper.click(); } catch (_) {}
+try { target.click(); } catch (_) {}
+for (const control of wrapper.querySelectorAll('button, [role="button"]')) {
+  try { control.click(); } catch (_) {}
 }
 return reply(true, "hovered_video", "", {
   x, y, missing: missing.length, video: wrappers.indexOf(wrapper),
+  snapshot: wrapper.outerHTML.slice(0, 5000),
 });
 """)
 
@@ -328,7 +344,31 @@ const wrappers = replyOf(matches[matches.length - 1]).flatMap((m) => [...m.query
 const wrapper = wrappers[index];
 if (!wrapper) return reply(false, "no_video", "Không thấy video trong câu trả lời của Muse");
 wrapper.scrollIntoView({ block: "center" });
-const video = wrapper.querySelector("video");
+// Muse 2026-12 render poster-only cards: <video> chỉ mount trong media viewer (lightbox). Player trong
+// QtWebEngine không giải mã được (DEMUXER_ERROR_NO_SUPPORTED_STREAMS) nhưng blob mp4 vẫn đọc được bytes.
+let video = wrapper.querySelector("video");
+if (!video) {
+  const name = ((clean(wrapper.getAttribute("aria-label")).match(/[^\s\/\\]+\.mp4/i)) || [""])[0].toLowerCase();
+  const dialog = [...document.querySelectorAll('[role="dialog"]')].find((d) => d.dataset.state !== "closed" && d.querySelector("video, [data-hatch-filmstrip-index]"));
+  if (!dialog) {
+    try { wrapper.click(); } catch (_) {}
+    return reply(true, "viewer_opened", "", { step: "open", name });
+  }
+  const title = clean((dialog.querySelector("h2") || {}).textContent).toLowerCase();
+  if (name && title !== name) {
+    const nav = [...dialog.querySelectorAll("[data-hatch-filmstrip-index]")]
+      .find((b) => clean(b.getAttribute("aria-label")).toLowerCase().includes(name));
+    if (!nav) return reply(true, "viewer_opened", "", { step: "no_filmstrip", name, title });
+    nav.click();
+    return reply(true, "viewer_opened", "", { step: "navigate", name, title });
+  }
+  const v = dialog.querySelector("video");
+  const vsrc = v ? (v.currentSrc || v.src || "") : "";
+  // video cũ còn trên viewer trong lúc đổi sang video mới: chờ blob khác với lần đọc trước.
+  if (!vsrc || vsrc === store().__lastViewerSrc) return reply(true, "viewer_opened", "", { step: "wait_src", name, title });
+  store().__lastViewerSrc = vsrc;
+  video = v;
+}
 const src = video ? (video.currentSrc || video.src || (video.querySelector("source") || {}).src || "") : "";
 if (!src) return reply(false, "no_src", "Video chưa có dữ liệu");
 const slot = { state: "loading", started_at: Date.now(), label: clean(wrapper.getAttribute("aria-label")) };
@@ -373,7 +413,19 @@ return reply(true, "chunk", "", {
 
 
 def release_js(token: str) -> str:
-    return _wrap(f"const token = {json.dumps(token)};\ndelete store()[token];\nreturn reply(true, 'released', '');")
+    """Xóa dữ liệu tạm và đóng media viewer (nếu đang mở) để lần tải sau mở lại sạch."""
+    return _wrap(f"const token = {json.dumps(token)};\n" + r"""
+delete store()[token];
+const dialog = [...document.querySelectorAll('[role="dialog"][data-hatch-media-lightbox]')]
+  .find((d) => d.dataset.state !== "closed");
+if (dialog) {
+  const close = [...dialog.querySelectorAll("button")]
+    .find((b) => /close|đóng/i.test(b.getAttribute("aria-label") || ""));
+  if (close) close.click();
+  else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+}
+return reply(true, "released", "");
+""")
 
 
 # Hộp thoại Cài đặt (mở bằng phím Ctrl+, thật; sự kiện JS giả không mở được menu/hộp thoại).

@@ -14,6 +14,7 @@ class MuseVideoHoverScriptTests(unittest.TestCase):
         self.assertIn('scrollIntoView({ block: "center", inline: "center" })', script)
         self.assertIn('new PointerEvent(type', script)
         self.assertIn('new MouseEvent(type', script)
+        self.assertIn('new Set([target, wrapper])', script)
         self.assertIn('const key = "batch-key"', script)
 
     def test_hover_key_is_json_escaped(self) -> None:
