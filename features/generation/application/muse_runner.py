@@ -77,6 +77,9 @@ MAX_STUCK_RETRIES = 2
 # giây thì tải lại đúng đoạn chat rồi poll tiếp; tối đa chừng này lần mỗi batch (timeout batch vẫn áp dụng).
 STALE_RELOAD_SECONDS = 300
 MAX_STALE_RELOADS = 3
+# Thẻ video còn "Đang tải video..." sau khi tải lại đoạn chat (2026-12-15, 1216_pri): Muse còn xử lý file, ~20 phút
+# sau mới mở được trong trình xem. Chờ rồi tải lại đoạn chat + tải lại video thay vì báo lỗi ngay (gửi lại = tốn hạn mức).
+VIEWER_RETRY_DELAYS_S = (90, 240, 480, 600)
 # Muse báo hết hạn mức ngay trong chat (chữ chính xác chưa ghi nhận được, khớp rộng cả tiếng Anh/Việt).
 QUOTA_REPLY_RE = re.compile(
     r"weekly (usage )?limit|usage limit|reached (your|the) (weekly )?limit|out of (free )?(usage|credits|tokens)"
@@ -234,6 +237,9 @@ class MuseRunner(QObject):
         self._batch_resubmit: dict[int, bool] = {}
         self._downloads: list[tuple[VideoJob, int]] = []
         self._downloading = False
+        # Số lần đã chờ tải lại theo mã, và số video đang chờ hẹn giờ tải lại (chặn poll trong lúc chờ).
+        self._viewer_retries: dict[str, int] = {}
+        self._viewer_waiting = 0
         self._send_failures = 0
         # Số prompt đã gửi trong đoạn chat hiện tại; -1 = chưa mở đoạn chat nào cho phiên này.
         self._chat_sent = -1
@@ -600,7 +606,7 @@ class MuseRunner(QObject):
                 refresh_run_lock(self.csv_path, self._lock_owner)
             except OSError as exc:
                 self._diag(f"không làm mới được khóa CSV: {exc!r}")
-        if not self._batch or self._polling or not self._sent or self._downloading or self._downloads:
+        if not self._batch or self._polling or not self._sent or self._downloading or self._downloads or self._viewer_waiting:
             return
         timeout = self.spec.timeout(self._batch_count)
         if time.time() - self._batch_started > timeout:
@@ -616,7 +622,7 @@ class MuseRunner(QObject):
     @_guarded
     def _on_poll(self, batch: list[VideoJob], result: dict[str, Any] | None, error: str) -> None:
         self._polling = False
-        if batch is not self._batch or self._downloads or self._downloading:
+        if batch is not self._batch or self._downloads or self._downloading or self._viewer_waiting:
             return
         if error or not (result or {}).get("ok"):
             self._diag(f"poll {self._batch_ids()} lỗi: {error or compact(result)}")
@@ -958,18 +964,58 @@ class MuseRunner(QObject):
         job, index = self._downloads.pop(0)
         self._downloading = True
         self.client.download_video(
-            self._key, index, lambda payload, err, info, job=job: self._on_downloaded(job, payload, err, info),
+            self._key, index, lambda payload, err, info, job=job, index=index: self._on_downloaded(job, payload, err, info, index),
             asset_id=job.asset_id,
         )
 
     @_guarded
-    def _on_downloaded(self, job: VideoJob, payload: bytes | None, error: str, info: dict[str, Any]) -> None:
+    def _on_downloaded(
+        self, job: VideoJob, payload: bytes | None, error: str, info: dict[str, Any], index: int = 0
+    ) -> None:
         self._downloading = False
         try:
-            if job in self._batch:
+            if job in self._batch and not self._wait_viewer(job, index, error):
                 self._save_video(job, payload, error, info)
         finally:
             self._download_next()
+
+    def _wait_viewer(self, job: VideoJob, index: int, error: str) -> bool:
+        """Trình xem chưa hiện video (Muse còn xử lý file): hẹn giờ tải lại đoạn chat rồi tải lại, không báo lỗi ngay."""
+        if "không hiện video" not in (error or "") or self.stopping:
+            return False
+        n = self._viewer_retries.get(job.asset_id, 0)
+        if n >= len(VIEWER_RETRY_DELAYS_S):
+            return False
+        self._viewer_retries[job.asset_id] = n + 1
+        delay = VIEWER_RETRY_DELAYS_S[n]
+        self._viewer_waiting += 1
+        self._log(
+            "WARN",
+            f"{self.spec.name}: {job.asset_id} chưa hiện trong trình xem Muse (file còn đang xử lý) — "
+            f"chờ {delay}s rồi tải lại đoạn chat và tải lại (lần {n + 1}/{len(VIEWER_RETRY_DELAYS_S)}).",
+        )
+        QTimer.singleShot(delay * 1000, lambda job=job, index=index: self._viewer_reload(job, index))
+        return True
+
+    @_guarded
+    def _viewer_reload(self, job: VideoJob, index: int) -> None:
+        if job not in self._batch or not self.running:
+            self._viewer_waiting = max(0, self._viewer_waiting - 1)
+            self._finish_if_idle()
+            return
+        reload_chat = getattr(self.client, "reload_chat", None)
+        if reload_chat is not None and not self._downloading:
+            reload_chat()
+        QTimer.singleShot(20_000, lambda job=job, index=index: self._viewer_requeue(job, index))
+
+    @_guarded
+    def _viewer_requeue(self, job: VideoJob, index: int) -> None:
+        self._viewer_waiting = max(0, self._viewer_waiting - 1)
+        if job not in self._batch or not self.running:
+            self._finish_if_idle()
+            return
+        self._downloads.append((job, index))
+        self._download_next()
 
     def _save_video(self, job: VideoJob, payload: bytes | None, error: str, info: dict[str, Any]) -> None:
         self._diag(f"download {job.asset_id}: error={error!r} bytes={len(payload or b'')} info={compact(info)}")
