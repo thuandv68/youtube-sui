@@ -30,6 +30,7 @@ from providers.muse.account_store import (
     earliest_reset,
 )
 from providers.muse.muse_client import MUSE_NOT_LOGGED_IN, MuseClient
+from providers.muse.otp_login import MuseOtpLogin
 
 # Cookie phiên đăng nhập của Muse (Hatch); không có thì cookie dán vào không đăng nhập được.
 SESSION_COOKIE = "hatch_sess"
@@ -41,6 +42,8 @@ UNAVAILABLE_COOLDOWN_SECONDS = 8 * 60
 # Muse báo hết lượt video 24 giờ: không biết giờ mở lại chính xác (cửa sổ trượt 24h), khóa tài khoản chừng này
 # rồi thử lại; vẫn hết thì lại khóa tiếp.
 VIDEO_LIMIT_COOLDOWN_SECONDS = 3 * 3600
+# Tự đăng nhập (email + OTP) lỗi thì không tự thử lại tài khoản đó trong chừng này (vẫn bấm tay được).
+AUTO_LOGIN_RETRY_SECONDS = 30 * 60
 
 
 def format_day(ts: float) -> str:
@@ -81,12 +84,16 @@ class MuseAccountManager(QObject):
             # Chung profile (mỗi thư mục profile chỉ được mở bởi một QWebEngineProfile) và chung bảng tạm nghỉ.
             self._profiles = share_with._profiles
             self._cooldown = share_with._cooldown
+            self._login_failed = share_with._login_failed
         else:
             # Profile tạo sẵn của tab Đăng nhập Muse chính là profile cũ (muse_profile): dùng lại, không tạo trùng.
             self._profiles: dict[str, QWebEngineProfile] = {LEGACY_PROFILE: browser.profile}
             # Tài khoản tạm nghỉ vì Muse không trả video (chỉ trong phiên chạy app): id → hết nghỉ lúc.
             self._cooldown: dict[str, float] = {}
+            # Tài khoản tự đăng nhập lỗi: id → lúc lỗi (không tự thử lại ngay).
+            self._login_failed: dict[str, float] = {}
         self.busy = False
+        self._login: MuseOtpLogin | None = None
         # Đã báo "dùng tokens" cho tài khoản này: không báo lại mỗi tin.
         self._tokens_notice = ""
 
@@ -143,6 +150,9 @@ class MuseAccountManager(QObject):
         if account is None:
             return False
         changed = account.id != self.current_id
+        if changed:
+            # Đang tự đăng nhập tài khoản cũ trên trang điều khiển: dừng trước khi trang đổi sang profile khác.
+            self.cancel_login()
         self.current_id = account.id
         self.store.save()
         profile = self.profile_for(account)
@@ -335,8 +345,11 @@ class MuseAccountManager(QObject):
 
     # ---------- hạn mức ----------
 
-    def check_current(self, callback: Callable[[MuseAccount | None, str], None]) -> None:
-        """Đọc hạn mức tài khoản đang dùng và ghi lại; callback(account, lỗi)."""
+    def check_current(self, callback: Callable[[MuseAccount | None, str], None], *, auto_login: bool = True) -> None:
+        """Đọc hạn mức tài khoản đang dùng và ghi lại; callback(account, lỗi).
+
+        Chưa đăng nhập (cookie hết hạn) mà tài khoản có email + link OTP: tự đăng nhập lại rồi đọc lại hạn mức.
+        """
         account = self.current()
         if account is None:
             callback(None, "Chưa có tài khoản Muse nào")
@@ -348,6 +361,10 @@ class MuseAccountManager(QObject):
                 return
             if rows is None:
                 if self.client.state == MUSE_NOT_LOGGED_IN:
+                    if auto_login and self.can_auto_login(account) and self.current_id == account.id:
+                        self.log_message.emit("WARN", f"{self._who()}Tài khoản Muse \"{account.name}\" hết phiên đăng nhập, tự đăng nhập lại bằng email + OTP...")
+                        self.login_with_otp(lambda ok, _err: self.check_current(callback, auto_login=False))
+                        return
                     account.cookie_invalid = True
                     self.store.save()
                     self.log_message.emit("WARN", f"{self._who()}Tài khoản Muse \"{account.name}\" chưa đăng nhập (cookie hết hiệu lực?).")
@@ -362,6 +379,64 @@ class MuseAccountManager(QObject):
             callback(account, "")
 
         self.client.read_usage(on_usage)
+
+    # ---------- tự đăng nhập email + OTP ----------
+
+    def can_auto_login(self, account: MuseAccount, *, manual: bool = False) -> bool:
+        if not (account.email and account.otp_url):
+            return False
+        failed = self._login_failed.get(account.id, 0.0)
+        return manual or time.time() - failed > AUTO_LOGIN_RETRY_SECONDS
+
+    @property
+    def logging_in(self) -> bool:
+        return self._login is not None
+
+    def login_with_otp(self, done: Callable[[bool, str], None], *, fresh: bool = False) -> None:
+        """Đăng nhập tài khoản đang dùng bằng email + mã OTP đọc từ link đã lưu; done(ok, lỗi).
+
+        `fresh=True` (bấm tay "Đăng nhập lại"): xóa phiên cũ trong profile trước, luôn đăng nhập mới.
+        """
+        account = self.current()
+        if account is None or not (account.email and account.otp_url):
+            done(False, "Tài khoản chưa có email + link OTP")
+            return
+        if self._login is not None:
+            done(False, "Đang tự đăng nhập")
+            return
+
+        def finished(ok: bool, error: str) -> None:
+            cancelled = self._login is not None and self._login.cancelled
+            self._login = None
+            if cancelled:
+                self.client.diag.emit(f"[{account.name}] hủy tự đăng nhập (đổi tài khoản)")
+            elif ok:
+                self._login_failed.pop(account.id, None)
+                account.cookie_invalid = False
+                account.cookie_expires = 0.0
+                self.store.save()
+                self.log_message.emit("SUCCESS", f"{self._who()}Đã tự đăng nhập lại tài khoản Muse \"{account.name}\".")
+                # Trang điều khiển đang ở trạng thái "chưa đăng nhập": mở lại từ đầu với phiên mới.
+                self.client.reload()
+            else:
+                self._login_failed[account.id] = time.time()
+                account.cookie_invalid = True
+                self.store.save()
+                self.log_message.emit("WARN", f"{self._who()}Tự đăng nhập tài khoản Muse \"{account.name}\" không được: {error}")
+            self.accounts_changed.emit()
+            done(ok, error)
+
+        if fresh:
+            self.profile_for(account).cookieStore().deleteAllCookies()
+        self._login = MuseOtpLogin(
+            self.client, account.email, account.otp_url, finished,
+            lambda text: self.client.diag.emit(f"[{account.name}] {text}"),
+        )
+        self._login.start()
+
+    def cancel_login(self) -> None:
+        if self._login is not None:
+            self._login.cancel()
 
     def refresh_after_run(self) -> None:
         """Hàng đợi Muse vừa dừng: đọc lại hạn mức/token tài khoản đang dùng (batch cuối chưa được trừ trên bảng).

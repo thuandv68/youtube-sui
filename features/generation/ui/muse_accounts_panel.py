@@ -374,6 +374,8 @@ class MuseAccountsPanel(QWidget):
             expires = time.strftime("%d/%m/%y", time.localtime(account.cookie_expires))
             soon = " (sắp hết hạn, nên cập nhật)" if account.cookie_expires - now < _COOKIE_WARN_SECONDS else ""
             lines.append(f"Cookie đến: {expires}{soon}")
+        if getattr(account, "email", "") and getattr(account, "otp_url", ""):
+            lines.append(f"Email: {account.email} · cookie hết hạn thì tự đăng nhập lại bằng OTP")
         tick = "Ô tick: bật/tắt tài khoản · " if self.ROTATION_PICK else ""
         lines.append(f"{tick}nhấp đúp: dùng · kéo thả: đổi thứ tự · ⋯ hoặc chuột phải: sửa")
         return "\n".join(lines)
@@ -475,6 +477,15 @@ class MuseAccountsPanel(QWidget):
                 action.setEnabled(False)
         menu.addAction(self.CHECK_LABEL, lambda: self._check_one(account_id))
         menu.addAction("Cập nhật cookie", lambda: self._update_cookie(account_id))
+        if self.QUICK_ADD:
+            account = self.manager.store.get(account_id)
+            relogin = menu.addAction("Đăng nhập lại (email + OTP)", lambda: self._relogin(account_id))
+            if account is None or not (account.email and account.otp_url):
+                relogin.setText("Đăng nhập lại (cần dán dòng có email + link OTP)")
+                relogin.setEnabled(False)
+            elif self.manager.logging_in:
+                relogin.setText("Đang tự đăng nhập...")
+                relogin.setEnabled(False)
         menu.addAction("Đổi tên", lambda: self._rename(account_id))
         menu.addAction("Đặt lại trạng thái", lambda: self.manager.reset_status(account_id))
         menu.addSeparator()
@@ -553,6 +564,15 @@ class MuseAccountsPanel(QWidget):
             self.manager.update_cookies(account_id, answer[1])
         if not self.is_generating() and not self.manager.busy:
             self._check_one(account_id)
+
+    def _relogin(self, account_id: str) -> None:
+        if self._blocked() or self.manager.logging_in:
+            return
+        self.manager.switch_to(account_id, "đăng nhập lại")
+        self.manager.login_with_otp(
+            lambda ok, _error: ok and self.manager.check_current(lambda account, error: self._report(account, error), auto_login=False),
+            fresh=True,
+        )
 
     def _use(self, account_id: str) -> None:
         if account_id == self.manager.store.current_id or self._rotation_off(account_id) or self._blocked():
