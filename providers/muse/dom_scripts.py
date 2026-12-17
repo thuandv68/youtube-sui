@@ -92,7 +92,11 @@ const loginInput = [...document.querySelectorAll("input")].some((i) => {
   const hint = [i.type, i.name, i.autocomplete, i.placeholder, i.getAttribute("aria-label")].join(" ").toLowerCase();
   return /email|tel|phone|di động|điện thoại|one-time-code|mã|code|username/.test(hint);
 });
-const loginSignals = ["đăng nhập hoặc tạo tài khoản", "số di động hoặc email", "log in or create", "mobile number or email", "mã xác minh", "verification code", "confirmation code"];
+// Thêm 17/12/2026: màn "Chào mừng bạn đến với Muse" (Facebook / Instagram / Dùng email hoặc số di động) và màn
+// "Đăng nhập vào Muse" với thẻ tài khoản đã nhớ (Đăng nhập / Dùng tài khoản khác).
+const loginSignals = ["đăng nhập hoặc tạo tài khoản", "số di động hoặc email", "log in or create", "mobile number or email", "mã xác minh", "verification code", "confirmation code",
+  "chào mừng bạn đến với muse", "dùng email hoặc số di động", "tiếp tục bằng facebook", "welcome to muse", "use email or mobile", "continue with facebook",
+  "đăng nhập vào muse", "dùng tài khoản khác", "log in to muse", "use another account"];
 const loginText = loginSignals.some((s) => text.includes(s));
 const loginUrl = /login|signin|sign-in|auth|onboard/i.test(location.pathname);
 const loginForm = loginInput || loginText || loginUrl;

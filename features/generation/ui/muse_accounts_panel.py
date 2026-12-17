@@ -401,6 +401,12 @@ class MuseAccountsPanel(QWidget):
         """
         status = account.status(now)
         if status == STATUS_INVALID:
+            if getattr(account, "login_checkpoint", False):
+                return "Meta bắt xác minh · đăng nhập tay rồi Đặt lại trạng thái", _STATUS_COLOR[status]
+            if getattr(account, "email", "") and getattr(account, "otp_url", ""):
+                if self.manager.can_auto_login(account):
+                    return "Hết phiên · tự đăng nhập lại khi tới lượt", _STATUS_COLOR[status]
+                return "Hết phiên · tự đăng nhập lỗi, thử lại sau 30 phút", _STATUS_COLOR[status]
             return "Lỗi cookie · cần cập nhật", _STATUS_COLOR[status]
         if getattr(account, "region_blocked", False):
             return "Bị hạn chế khu vực · không tạo được video", _STATUS_COLOR[STATUS_ALL_OUT]

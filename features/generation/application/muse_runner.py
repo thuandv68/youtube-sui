@@ -95,19 +95,25 @@ MAX_EMPTY_RETRIES = 3
 # Muse báo tài khoản hết lượt video trong 24 giờ ("[mã] đã hết giới hạn video 24 giờ", ghi nhận 11/2026):
 # gửi lại bằng tài khoản này cũng lỗi → đưa prompt về hàng đợi, báo bộ quản lý tài khoản để đổi tài khoản khác.
 # Biến thể ghi nhận 08/12/2026 không có "24h": "Hết giới hạn video", "- đã hết giới hạn video", "- hết giới hạn video".
+# Theo tuần (17/12/2026): "Bạn đã đạt giới hạn tạo video hàng tuần", "giới hạn video 7 ngày đã hết".
 VIDEO_LIMIT_RE = re.compile(
-    r"(giới hạn|hạn mức|lượt)\s*(tạo\s*)?video\s*(trong\s*)?24\s*(giờ|h)"
+    r"(giới hạn|hạn mức|lượt)\s*(tạo\s*)?video\s*(trong\s*)?(24\s*(giờ|h)|7\s*ngày|(hàng|hằng)\s*tuần)"
     r"|(hết|vượt|quá|đạt)\s*(mức\s*)?(giới hạn|hạn mức|lượt)\s*(tạo\s*)?(video|ảnh|hình)"
     # Tài khoản báo tiếng Anh: "24-hour video limit reached", "image limit reached" (07/12/2026, ảnh tham chiếu),
     # cùng các cách viết tương tự ("daily video limit", "you've reached your video limit", "out of video generations").
-    r"|(24[- ]?hours?|daily|per[- ]day)\s*(video|image)?\s*(generation\s*)?(limit|quota|cap)"
+    r"|(24[- ]?hours?|daily|per[- ]day|weekly|7[- ]?days?)\s*(video|image)?\s*(generation\s*)?(limit|quota|cap)"
     r"|(video|image)s?\s*(generation\s*)?(limit|quota|cap)\s*(has\s*been\s*|was\s*)?(reached|exceeded|hit|used up)"
     r"|(reached|hit|exceeded|used up)\s*(your|the)\s*(24[- ]?hours?\s*|daily\s*)?(video|image)\s*(generation\s*)?(limit|quota|cap)"
     r"|(out of|no (more )?)\s*(video|image)\s*(generations?|credits?|quota)",
     re.IGNORECASE,
 )
-# Mỗi prompt bị trả về vì hết lượt 24h tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
-MAX_LIMIT_RETRIES = 6
+# Giới hạn video theo TUẦN ("Bạn đã đạt giới hạn tạo video hàng tuần", "giới hạn video 7 ngày", ghi nhận 17/12/2026):
+# khóa tài khoản tới ngày đặt lại hạn mức tuần thay vì vài giờ.
+WEEKLY_LIMIT_RE = re.compile(r"(hàng|hằng)\s*tuần|7\s*ngày|weekly|7[- ]?days?|per week", re.IGNORECASE)
+# Mỗi prompt bị trả về vì tài khoản hết lượt tối đa chừng này lần rồi mới báo lỗi. Lỗi do tài khoản, không do prompt:
+# mỗi lần tài khoản đó bị khóa, hết tài khoản thì bộ quản lý dừng hàng đợi — nên đặt cao (17/12/2026: 6 lần
+# làm clip bị báo lỗi oan khi nhiều tài khoản liên tiếp hết lượt tuần).
+MAX_LIMIT_RETRIES = 40
 # Muse báo tài khoản không được tạo video ở quốc gia/khu vực của nó ("Tính năng tạo video hiện không khả dụng ở
 # quốc gia/khu vực của tài khoản này", có tài khoản báo tiếng Anh): gửi lại bằng tài khoản này cũng vô ích → bắt ngay
 # khi thấy (không chờ trả lời xong), đưa batch về hàng đợi, khóa tài khoản và đổi sang tài khoản khác.
@@ -206,7 +212,8 @@ class MuseRunner(QObject):
         # Cả batch không có video (lỗi tạm phía trang): báo cho bộ quản lý tài khoản; None = báo lỗi từng mã như cũ.
         self.on_unavailable: Callable[[], None] | None = None
         # Trang báo tài khoản hết lượt video 24 giờ: báo bộ quản lý tài khoản (khóa tài khoản, đổi sang tài khoản khác).
-        self.on_video_limit: Callable[[], None] | None = None
+        # on_video_limit(weekly): True = hết lượt video theo tuần (khóa tới ngày đặt lại tuần).
+        self.on_video_limit: Callable[[bool], None] | None = None
         self._limit_retries: dict[str, int] = {}
         # Trang báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: báo bộ quản lý tài khoản (khóa, đổi tài khoản).
         self.on_region_blocked: Callable[[], None] | None = None
@@ -667,6 +674,8 @@ class MuseRunner(QObject):
         videos = [item for item in seq if "video" in item]
         if not any(v.get("has_src") for v in videos) and self._handle_region_block(batch, texts, data):
             return
+        if not videos and self._handle_limit_early(batch, texts):
+            return
         replies = int(data.get("reply_count") or 0)
         state = (
             f"busy={busy} sending={bool(data.get('sending'))} status={data.get('status')!r} replies={replies} "
@@ -900,8 +909,10 @@ class MuseRunner(QObject):
             job for job in batch
             if match[job.asset_id]["video"] is None and VIDEO_LIMIT_RE.search(match[job.asset_id]["note"] or "")
         ]
-        if no_video and not limited and VIDEO_LIMIT_RE.search(self._last_reply):
-            limited = list(batch)
+        if VIDEO_LIMIT_RE.search(self._last_reply):
+            # Muse báo hết lượt là dừng cả batch: mọi mã chưa có video đều do tài khoản, không chỉ mã có chữ "giới hạn"
+            # ngay cạnh (17/12/2026: "[B006_A011] [B006_A012] [B007_A014] | Bạn đã đạt giới hạn..." → 2 mã bị báo lỗi oan).
+            limited = [job for job in batch if match[job.asset_id]["video"] is None]
         if limited and self._requeue_video_limit(limited):
             if not self._batch:
                 self._schedule_next()
@@ -936,6 +947,17 @@ class MuseRunner(QObject):
             self._requeue_quota_jobs(quota_jobs)
         self._download_next()
 
+    def _handle_limit_early(self, batch: list[VideoJob], texts: list[str]) -> bool:
+        """Muse vừa báo tài khoản hết lượt video (chưa có thẻ video nào): trả batch về hàng đợi, đổi tài khoản ngay,
+        không chờ câu trả lời đứng yên (tiết kiệm ~30-70 s mỗi tài khoản hết lượt)."""
+        if not any(VIDEO_LIMIT_RE.search(t) for t in texts):
+            return False
+        self._log("INFO", f"{self.spec.name} báo hết lượt video ngay khi tạo {self._batch_ids()}: đổi tài khoản, không chờ trả lời xong.")
+        if not self._requeue_video_limit(list(batch)):
+            return False
+        self._schedule_next()
+        return True
+
     def _requeue_video_limit(self, jobs: list[VideoJob]) -> bool:
         """Tài khoản hết lượt video 24 giờ: đưa các prompt này về đầu hàng đợi, báo đổi tài khoản.
 
@@ -953,13 +975,15 @@ class MuseRunner(QObject):
             if job in self._batch:
                 self._batch.remove(job)
         ids = ", ".join(job.asset_id for job in jobs)
-        self._log("WARN", f"{self.spec.name}: tài khoản hết lượt video/ảnh 24 giờ khi tạo {ids}. Đưa về hàng đợi, đổi tài khoản khác.")
+        weekly = bool(WEEKLY_LIMIT_RE.search(self._last_reply))
+        kind = "hết lượt video tuần" if weekly else "hết lượt video/ảnh 24 giờ"
+        self._log("WARN", f"{self.spec.name}: tài khoản {kind} khi tạo {ids}. Đưa về hàng đợi, đổi tài khoản khác.")
         if not self.stopping:
             self._queue[:0] = jobs
         for job in jobs:
             self.job_changed.emit(job)
         self._chat_sent = -1
-        self.on_video_limit()
+        self.on_video_limit(weekly)
         return True
 
     def _requeue_quota_jobs(self, jobs: list[VideoJob]) -> None:

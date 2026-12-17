@@ -33,10 +33,17 @@ OTP_WAIT_SEC = 60
 # Đã nhập mã mà vẫn ở màn nhập mã quá chừng này: mã sai/hết hạn.
 CODE_ACCEPT_SEC = 25
 EMAIL_ATTEMPTS = 2
+# Mỗi màn chọn cách đăng nhập / tài khoản đã nhớ bấm tối đa chừng này lần.
+MAX_CLICKS = 3
 
 LoginCallback = Callable[[bool, str], None]
 
-_PROBE_JS = dom_scripts._wrap(r"""
+# Ba kiểu màn đăng nhập Muse (ghi nhận 17/12/2026):
+#   A. ô email "Số di động hoặc email" + nút Tiếp tục (màn chính, xử lý ở bước "email");
+#   B. "Chào mừng bạn đến với Muse": Tiếp tục bằng Facebook / Instagram / "Dùng email hoặc số di động" (bấm nút cuối → A);
+#   C. "Đăng nhập vào Muse": thẻ tài khoản đã nhớ (tên + email) với nút "Đăng nhập" / "Dùng tài khoản khác"
+#      (gặp sau khi nhập mã OTP xong + "Nhớ thiết bị này"): đúng email thì bấm Đăng nhập, khác thì Dùng tài khoản khác.
+_PROBE_BODY = r"""
 const visible = (el) => Boolean(el && el.offsetParent && el.getBoundingClientRect().width > 0);
 const inputs = [...document.querySelectorAll("input")].filter(visible);
 const code = inputs.find((i) => /one-time-code/i.test(i.autocomplete || "") ||
@@ -46,21 +53,60 @@ const user = inputs.find((i) => !i.closest("[data-hatch-composer-input-row], nav
    /email|di động|mobile/i.test((i.getAttribute("aria-label") || "") + " " + (i.placeholder || ""))));
 const box = composer();
 const composerReady = Boolean(box && box.getBoundingClientRect().width > 0 && Object.keys(box).some((k) => k.startsWith("__reactProps")));
+const clickables = [...document.querySelectorAll("button, a, [role=button]")].filter(visible);
+const label = (b) => clean(b.innerText || b.getAttribute("aria-label") || "").toLowerCase();
+// B: nút "Dùng email hoặc số di động" (tiếng Anh: "Use email or mobile number", "Continue with email").
+const useEmail = clickables.find((b) => /^(dùng|sử dụng|use|continue with|tiếp tục (bằng|với))\s.*(email|e-mail)/.test(label(b)));
+// C: thẻ tài khoản đã nhớ. Tìm phần tử chứa đúng email rồi đi lên tới khối có nút "Đăng nhập"/"Log in"/"Continue".
+const loginWord = /^(đăng nhập|log in|login|sign in|continue|tiếp tục)$/;
+const otherWord = /^(dùng tài khoản khác|use (another|a different) account|switch account|đổi tài khoản)$/;
+let savedBtn = null, savedEmail = "";
+const emailNode = [...document.querySelectorAll("div, span, p")].find((e) => visible(e) && e.children.length === 0 && /@/.test(e.textContent || "") && /^\S+@\S+\.\S+$/.test(clean(e.textContent)));
+if (emailNode) {
+  savedEmail = clean(emailNode.textContent).toLowerCase();
+  for (let n = emailNode.parentElement; n && n !== document.body && !savedBtn; n = n.parentElement) {
+    savedBtn = [...n.querySelectorAll("button, [role=button]")].filter(visible).find((b) => loginWord.test(label(b))) || null;
+  }
+}
+const otherBtn = clickables.find((b) => otherWord.test(label(b)));
 const submit = [...document.querySelectorAll('button[type="submit"]')].find(visible);
 const alertText = [...document.querySelectorAll('[role="alert"], [aria-live="assertive"]')].map((e) => clean(e.textContent)).filter(Boolean).join(" | ");
 let stage = "unknown";
-if (code) stage = "code";
+// Trạm kiểm tra bảo mật của Meta (auth.meta.com/checkpoints, facebook.com/checkpoint): phải xác minh tay.
+if (/\/checkpoints?\//i.test(location.pathname)) stage = "checkpoint";
+else if (code) stage = "code";
 else if (user) stage = "email";
 else if (composerReady) stage = "logged_in";
+else if (savedBtn || otherBtn) stage = "saved";
+else if (useEmail) stage = "choose";
+const act = window.__ytsLoginAct;
+if (act && act.stage === stage) {
+  window.__ytsLoginAct = null;
+  if (stage === "choose" && useEmail) { useEmail.click(); return reply(true, "clicked", "use_email"); }
+  if (stage === "saved") {
+    if (savedBtn && savedEmail === act.email) { savedBtn.click(); return reply(true, "clicked", "saved_login"); }
+    if (otherBtn) { otherBtn.click(); return reply(true, "clicked", "other_account"); }
+  }
+  return reply(false, "no_click", "Không thấy nút để bấm ở bước " + stage);
+}
 return reply(true, stage, "", {
   url: location.href,
   loading: document.readyState !== "complete",
   submit_enabled: Boolean(submit && !submit.disabled && submit.getAttribute("aria-disabled") !== "true"),
   value: (code || user || {}).value || "",
+  saved_email: savedEmail,
   alert: alertText.slice(0, 300),
   text: clean(document.body ? document.body.innerText : "").slice(0, 400),
 });
-""")
+"""
+_PROBE_JS = dom_scripts._wrap(_PROBE_BODY)
+
+
+def _click_js(stage: str, email: str) -> str:
+    """Bấm nút của màn B ("Dùng email...") hoặc C (thẻ tài khoản đã nhớ) nếu trang vẫn đang ở đúng màn đó."""
+    return dom_scripts._wrap(
+        "window.__ytsLoginAct = " + json.dumps({"stage": stage, "email": email.lower()}) + ";\n" + _PROBE_BODY
+    )
 
 
 def _fill_js(kind: str, value: str, submit: bool) -> str:
@@ -137,6 +183,8 @@ class MuseOtpLogin(QObject):
         self.deadline = 0.0
         self.done = False
         self.cancelled = False
+        # Dừng vì Meta bắt xác minh tài khoản (checkpoint), không phải lỗi tạm thời.
+        self.checkpoint = False
         self.page_loaded = False
         self.old_otp: tuple[str, str] | None = None  # (mã, receivedAt) trước khi bấm Continue
         self.email_sent_at = 0.0
@@ -144,6 +192,8 @@ class MuseOtpLogin(QObject):
         self.resent = False
         self.code_sent_at = 0.0
         self.code = ""
+        self.code_stamp = ""
+        self.clicks: dict[str, int] = {}
         self.fetching = False
         self.last_stage = ""
 
@@ -201,8 +251,10 @@ class MuseOtpLogin(QObject):
             return
         stage = (result or {}).get("code") or "unknown"
         data = (result or {}).get("data") or {}
-        if stage != self.last_stage:
-            self.log(f"tự đăng nhập: bước {stage} url={data.get('url')} {('lỗi trang: ' + data['alert']) if data.get('alert') else ''}")
+        entered = stage != self.last_stage
+        if entered:
+            extra = f" email đã nhớ={data.get('saved_email')}" if data.get("saved_email") else ""
+            self.log(f"tự đăng nhập: bước {stage} url={data.get('url')}{extra} {('lỗi trang: ' + data['alert']) if data.get('alert') else ''}")
             self.last_stage = stage
         if error or data.get("loading"):
             self._next()
@@ -210,12 +262,38 @@ class MuseOtpLogin(QObject):
         now = time.time()
         if stage == "logged_in":
             self._finish(True, "")
+        elif stage == "checkpoint":
+            self.checkpoint = True
+            self._finish(False, "Meta yêu cầu xác minh tài khoản (checkpoint: xác nhận là người thật) — cần đăng nhập tay một lần")
         elif stage == "email":
             self._on_email_stage(now, data)
         elif stage == "code":
+            if entered and self.code_sent_at:
+                # Muse hỏi mã lần nữa (vd. sau màn tài khoản đã nhớ): chờ mã mới, không dùng lại mã cũ.
+                self.log("Muse hỏi mã lần nữa, chờ mã OTP mới")
+                self.old_otp = (self.code, self.code_stamp)
+                self.code = ""
+                self.code_sent_at = 0.0
+                self.email_sent_at = now
             self._on_code_stage(now, data)
+        elif stage in ("choose", "saved"):
+            self._click(stage)
         else:
             self._next()
+
+    def _click(self, stage: str) -> None:
+        """Màn B/C: bấm nút (tối đa MAX_CLICKS lần mỗi màn, tránh lặp vô hạn)."""
+        count = self.clicks.get(stage, 0)
+        if count >= MAX_CLICKS:
+            self._finish(False, f"Bấm qua màn đăng nhập '{stage}' {count} lần vẫn không vào được Muse")
+            return
+        self.clicks[stage] = count + 1
+
+        def done(result: dict[str, Any] | None, error: str) -> None:
+            self.log(f"bấm ở bước {stage}: {(result or {}).get('message') or error or (result or {}).get('code')}")
+            self._next(TICK_MS * 2)
+
+        self.client.run(_click_js(stage, self.email), done)
 
     def _on_email_stage(self, now: float, data: dict[str, Any]) -> None:
         if self.code_sent_at:
@@ -233,7 +311,7 @@ class MuseOtpLogin(QObject):
         if self.email_attempts > 1:
             self._type("email")
         else:
-            self.client.run(_fill_js("email", self.email, True), self._after_fill("email"))
+            self._fill_then_submit("email", self.email)
 
     def _on_code_stage(self, now: float, data: dict[str, Any]) -> None:
         if not self.email_sent_at:
@@ -246,7 +324,7 @@ class MuseOtpLogin(QObject):
             return
         if self.code:
             self.code_sent_at = now
-            self.client.run(_fill_js("code", self.code, True), self._after_fill("code"))
+            self._fill_then_submit("code", self.code)
             return
         if now - self.email_sent_at > OTP_WAIT_SEC and not self.resent:
             self.resent = True
@@ -270,7 +348,19 @@ class MuseOtpLogin(QObject):
         if self.old_otp and stamp and stamp == self.old_otp[1]:
             return
         self.code = code
+        self.code_stamp = stamp
         self.log(f"đã có mã OTP mới (nhận lúc {stamp or '?'})")
+
+    def _fill_then_submit(self, kind: str, value: str) -> None:
+        """Điền ô, chờ một nhịp cho React bật nút Tiếp rồi mới bấm (bấm ngay có lúc nút còn tắt — 17/12/2026)."""
+        def filled(result: dict[str, Any] | None, error: str) -> None:
+            if (result or {}).get("code") != "filled":
+                self.log(f"điền {kind} lỗi: {error or (result or {}).get('message')}")
+                self._next()
+                return
+            QTimer.singleShot(700, lambda: self.client.run(_fill_js(kind, None, True), self._after_fill(kind)))
+
+        self.client.run(_fill_js(kind, value, False), filled)
 
     def _after_fill(self, kind: str) -> Callable[[dict[str, Any] | None, str], None]:
         def done(result: dict[str, Any] | None, error: str) -> None:
