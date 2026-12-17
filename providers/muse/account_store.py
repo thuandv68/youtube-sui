@@ -61,6 +61,9 @@ class MuseAccount:
     # Muse báo tính năng tạo video không khả dụng ở quốc gia/khu vực của tài khoản: không xoay vòng sang tài khoản
     # này nữa cho tới khi người dùng bấm đặt lại trạng thái.
     region_blocked: bool = False
+    # Email đăng nhập và link đọc OTP (khi thêm bằng dòng thông tin tài khoản); để nhận ra tài khoản trùng khi dán lại.
+    email: str = ""
+    otp_url: str = ""
 
     def weekly_available(self, now: float) -> bool:
         if self.free_percent is None or self.free_percent < 100:

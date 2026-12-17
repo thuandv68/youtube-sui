@@ -155,17 +155,24 @@ class MuseAccountManager(QObject):
 
     # ---------- thêm / sửa / xóa ----------
 
-    def add_account(self, name: str, specs: list[CookieSpec]) -> MuseAccount:
+    def find_by_email(self, email: str) -> MuseAccount | None:
+        email = email.strip().lower()
+        return next((a for a in self.store.accounts if email and a.email.lower() == email), None)
+
+    def add_account(self, name: str, specs: list[CookieSpec], *, email: str = "", otp_url: str = "") -> MuseAccount:
         account = self.store.add(name)
+        account.email, account.otp_url = email, otp_url
         self._write_cookies(account, specs)
         self.log_message.emit("INFO", f"Đã thêm tài khoản Muse \"{account.name}\" ({len(specs)} cookie).")
         self.accounts_changed.emit()
         return account
 
-    def update_cookies(self, account_id: str, specs: list[CookieSpec]) -> None:
+    def update_cookies(self, account_id: str, specs: list[CookieSpec], *, email: str = "", otp_url: str = "") -> None:
         account = self.store.get(account_id)
         if account is None:
             return
+        account.email = email or account.email
+        account.otp_url = otp_url or account.otp_url
         self._write_cookies(account, specs)
         if account.id == self.current_id:
             # Trang đang mở giữ phiên cũ: tải lại để dùng cookie mới.

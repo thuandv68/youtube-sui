@@ -40,6 +40,7 @@ from providers.muse.account_store import (
     MuseAccount,
     tokens_left_label,
 )
+from features.generation.ui.muse_account_dialog import ask_muse_accounts
 from ui.widgets.cookie_dialog import ask_account_cookies
 
 ID_ROLE = Qt.ItemDataRole.UserRole
@@ -242,6 +243,8 @@ class MuseAccountsPanel(QWidget):
     CHECK_LABEL = "Kiểm tra hạn mức"
     # Ô tick đầu dòng: chỉ xoay vòng qua các tài khoản được chọn (cần manager.set_enabled).
     ROTATION_PICK = True
+    # Muse: dán thẳng dòng `tên | email | link OTP | hatch_sess=...` (nhiều dòng = nhiều tài khoản).
+    QUICK_ADD = True
 
     def __init__(self, manager: MuseAccountManager, is_generating: Callable[[], bool], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -494,6 +497,9 @@ class MuseAccountsPanel(QWidget):
         return False
 
     def _add(self) -> None:
+        if self.QUICK_ADD:
+            self._quick_add()
+            return
         answer = ask_account_cookies(
             self, f"Thêm tài khoản {self.PROVIDER}", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
             name=f"Tài khoản {len(self.manager.store.accounts) + 1}", require_session=self.REQUIRE_SESSION,
@@ -505,17 +511,46 @@ class MuseAccountsPanel(QWidget):
         if not self.is_generating() and not self.manager.busy:
             self._check_one(account.id)
 
+    def _quick_add(self) -> None:
+        items = ask_muse_accounts(
+            self, f"Thêm tài khoản {self.PROVIDER}", session_cookie=SESSION_COOKIE,
+            name=f"Tài khoản {len(self.manager.store.accounts) + 1}",
+        )
+        if not items:
+            return
+        added = []
+        for item in items:
+            # Dán lại tài khoản đã có (cùng email): cập nhật cookie thay vì thêm trùng.
+            existing = self.manager.find_by_email(item.email) if item.email else None
+            if existing is not None:
+                self.manager.update_cookies(existing.id, item.specs, email=item.email, otp_url=item.otp_url)
+                added.append(existing.id)
+            else:
+                added.append(self.manager.add_account(item.name, item.specs, email=item.email, otp_url=item.otp_url).id)
+        if self.is_generating() or self.manager.busy:
+            return
+        if len(added) == 1:
+            self._check_one(added[0])
+        else:
+            self._check_all()
+
     def _update_cookie(self, account_id: str) -> None:
         account = self.manager.store.get(account_id)
         if account is None:
             return
-        answer = ask_account_cookies(
-            self, f"Cập nhật cookie \"{account.name}\"", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
-            require_session=self.REQUIRE_SESSION,
-        )
-        if answer is None:
-            return
-        self.manager.update_cookies(account_id, answer[1])
+        if self.QUICK_ADD:
+            items = ask_muse_accounts(self, f"Cập nhật cookie \"{account.name}\"", session_cookie=SESSION_COOKIE, single=True)
+            if not items:
+                return
+            self.manager.update_cookies(account_id, items[0].specs, email=items[0].email, otp_url=items[0].otp_url)
+        else:
+            answer = ask_account_cookies(
+                self, f"Cập nhật cookie \"{account.name}\"", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
+                require_session=self.REQUIRE_SESSION,
+            )
+            if answer is None:
+                return
+            self.manager.update_cookies(account_id, answer[1])
         if not self.is_generating() and not self.manager.busy:
             self._check_one(account_id)
 
