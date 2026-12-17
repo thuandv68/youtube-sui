@@ -7,6 +7,7 @@ chi tiết (video hôm nay, hạn cookie, hạn mức) ở tooltip. Lệnh của
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Callable
 
@@ -243,7 +244,7 @@ class MuseAccountsPanel(QWidget):
     CHECK_LABEL = "Kiểm tra hạn mức"
     # Ô tick đầu dòng: chỉ xoay vòng qua các tài khoản được chọn (cần manager.set_enabled).
     ROTATION_PICK = True
-    # Muse: dán thẳng dòng `tên | email | link OTP | hatch_sess=...` (nhiều dòng = nhiều tài khoản).
+    # Muse: thêm nút "Thêm nhanh" dán dòng `tên | email | link OTP | hatch_sess=...` (nhiều dòng = nhiều tài khoản).
     QUICK_ADD = True
 
     def __init__(self, manager: MuseAccountManager, is_generating: Callable[[], bool], parent: QWidget | None = None) -> None:
@@ -279,7 +280,11 @@ class MuseAccountsPanel(QWidget):
         self.check_btn = self._icon_button("refresh.svg", f"Kiểm tra tất cả ({self.CHECK_LABEL.lower()} từng tài khoản)")
         self.check_btn.clicked.connect(self._check_all)
         head.addWidget(self.check_btn)
-        add_btn = self._icon_button("plus.svg", "Thêm tài khoản")
+        if self.QUICK_ADD:
+            bulk_btn = self._icon_button("list-details.svg", "Thêm nhanh: dán dòng tài khoản (email | link OTP | hatch_sess), một hoặc nhiều dòng")
+            bulk_btn.clicked.connect(self._quick_add)
+            head.addWidget(bulk_btn)
+        add_btn = self._icon_button("plus.svg", "Thêm tài khoản bằng cookie")
         add_btn.clicked.connect(self._add)
         head.addWidget(add_btn)
         top_layout.addLayout(head)
@@ -508,9 +513,6 @@ class MuseAccountsPanel(QWidget):
         return False
 
     def _add(self) -> None:
-        if self.QUICK_ADD:
-            self._quick_add()
-            return
         answer = ask_account_cookies(
             self, f"Thêm tài khoản {self.PROVIDER}", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
             name=f"Tài khoản {len(self.manager.store.accounts) + 1}", require_session=self.REQUIRE_SESSION,
@@ -522,26 +524,33 @@ class MuseAccountsPanel(QWidget):
         if not self.is_generating() and not self.manager.busy:
             self._check_one(account.id)
 
+    def _next_name(self) -> str:
+        """Tên tự đặt cho tài khoản thêm nhanh: Muse-<số tiếp theo> (đếm cả tên cũ "Muse 14")."""
+        numbers = [int(m.group(1)) for a in self.manager.store.accounts if (m := re.fullmatch(r"muse[-\s]*(\d+)", a.name.strip(), re.IGNORECASE))]
+        return f"Muse-{max(numbers, default=0) + 1}"
+
     def _quick_add(self) -> None:
-        items = ask_muse_accounts(
-            self, f"Thêm tài khoản {self.PROVIDER}", session_cookie=SESSION_COOKIE,
-            name=f"Tài khoản {len(self.manager.store.accounts) + 1}",
-        )
+        items = ask_muse_accounts(self, f"Thêm nhanh tài khoản {self.PROVIDER}", session_cookie=SESSION_COOKIE)
         if not items:
             return
-        added = []
+        added, updated = [], []
         for item in items:
             # Dán lại tài khoản đã có (cùng email): cập nhật cookie thay vì thêm trùng.
-            existing = self.manager.find_by_email(item.email) if item.email else None
+            existing = self.manager.find_by_email(item.email)
             if existing is not None:
                 self.manager.update_cookies(existing.id, item.specs, email=item.email, otp_url=item.otp_url)
-                added.append(existing.id)
+                updated.append(existing)
             else:
-                added.append(self.manager.add_account(item.name, item.specs, email=item.email, otp_url=item.otp_url).id)
+                added.append(self.manager.add_account(self._next_name(), item.specs, email=item.email, otp_url=item.otp_url))
+        parts = [f"thêm {len(added)} ({', '.join(a.name for a in added)})"] if added else []
+        if updated:
+            parts.append(f"cập nhật cookie {len(updated)} tài khoản đã có ({', '.join(a.name for a in updated)})")
+        self.manager.log_message.emit("INFO", f"Thêm nhanh tài khoản Muse: {'; '.join(parts)}.")
+        ids = [a.id for a in added + updated]
         if self.is_generating() or self.manager.busy:
             return
-        if len(added) == 1:
-            self._check_one(added[0])
+        if len(ids) == 1:
+            self._check_one(ids[0])
         else:
             self._check_all()
 
@@ -549,19 +558,13 @@ class MuseAccountsPanel(QWidget):
         account = self.manager.store.get(account_id)
         if account is None:
             return
-        if self.QUICK_ADD:
-            items = ask_muse_accounts(self, f"Cập nhật cookie \"{account.name}\"", session_cookie=SESSION_COOKIE, single=True)
-            if not items:
-                return
-            self.manager.update_cookies(account_id, items[0].specs, email=items[0].email, otp_url=items[0].otp_url)
-        else:
-            answer = ask_account_cookies(
-                self, f"Cập nhật cookie \"{account.name}\"", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
-                require_session=self.REQUIRE_SESSION,
-            )
-            if answer is None:
-                return
-            self.manager.update_cookies(account_id, answer[1])
+        answer = ask_account_cookies(
+            self, f"Cập nhật cookie \"{account.name}\"", domain=self.COOKIE_DOMAIN, session_cookie=self.SESSION_COOKIE,
+            require_session=self.REQUIRE_SESSION,
+        )
+        if answer is None:
+            return
+        self.manager.update_cookies(account_id, answer[1])
         if not self.is_generating() and not self.manager.busy:
             self._check_one(account_id)
 

@@ -1,19 +1,14 @@
-"""Hộp thoại thêm/cập nhật tài khoản Muse: dán thẳng dòng thông tin tài khoản (`tên | email | link OTP | hatch_sess=...`,
-nhiều dòng = nhiều tài khoản) hoặc cookie như cũ (JSON Cookie-Editor / chuỗi name=value)."""
+"""Hộp thoại "Thêm nhanh" tài khoản Muse: dán dòng thông tin tài khoản nơi bán gửi
+(`mã | email | link OTP | hatch_sess=...`), một dòng hoặc cả danh sách. Tên tài khoản do tool tự đặt (Muse-n)."""
 
 from __future__ import annotations
 
 import time
 
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QLineEdit, QPlainTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
-from infrastructure.browser.cookie_import import CookieImportError, cookie_expiry, parse_cookies
-from providers.muse.account_line import (
-    MUSE_COOKIE_DOMAIN,
-    MuseAccountLine,
-    looks_like_account_lines,
-    parse_account_lines,
-)
+from infrastructure.browser.cookie_import import CookieImportError, cookie_expiry
+from providers.muse.account_line import MuseAccountLine, parse_account_lines
 
 _OK_STYLE = "color:#4ade80;"
 _ERROR_STYLE = "color:#f87171;"
@@ -24,28 +19,17 @@ def ask_muse_accounts(
     title: str,
     *,
     session_cookie: str,
-    name: str | None = None,
-    single: bool = False,
 ) -> list[MuseAccountLine] | None:
-    """Trả về các tài khoản đọc được, None nếu hủy. `single=True` (cập nhật cookie): đúng một tài khoản.
-
-    `name`: tên mặc định khi dán cookie trơn (không có dòng `|`); None = không hỏi tên.
-    """
+    """Trả về các tài khoản đọc được (mỗi tài khoản có email + cookie phiên), None nếu hủy."""
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.resize(680, 460)
     layout = QVBoxLayout(dialog)
 
-    name_edit: QLineEdit | None = None
-    if name is not None:
-        layout.addWidget(QLabel("Tên gợi nhớ (khi dán cookie trơn; dán dòng tài khoản thì lấy tên trong dòng)"))
-        name_edit = QLineEdit(name)
-        layout.addWidget(name_edit)
-
     hint = QLabel(
-        "Dán dòng thông tin tài khoản như nơi bán gửi: <b>tên | email | link OTP | hatch_sess=...</b>"
-        + ("" if single else " (nhiều dòng = thêm nhiều tài khoản một lần)")
-        + ".<br>Hoặc dán cookie: JSON export từ Cookie-Editor / chuỗi name=value."
+        "Dán thông tin tài khoản như nơi bán gửi, mỗi dòng một tài khoản: <b>mã | email | link OTP | hatch_sess=...</b><br>"
+        "Tên tự đặt Muse-1, Muse-2... nối tiếp danh sách. Email đã có trong tool thì chỉ cập nhật cookie. "
+        "Cookie hết hạn thì tool tự đăng nhập lại bằng email + link OTP."
     )
     hint.setWordWrap(True)
     layout.addWidget(hint)
@@ -56,7 +40,7 @@ def ask_muse_accounts(
     status.setWordWrap(True)
     layout.addWidget(status)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Lưu và kiểm tra")
+    buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Thêm và kiểm tra")
     buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Hủy")
     layout.addWidget(buttons)
 
@@ -67,24 +51,22 @@ def ask_muse_accounts(
         status.setText(message)
         return False
 
-    def read() -> list[MuseAccountLine]:
-        text = editor.toPlainText().strip()
-        if looks_like_account_lines(text):
-            return parse_account_lines(text)
-        default = name_edit.text().strip() if name_edit is not None else ""
-        return [MuseAccountLine(name=default, specs=parse_cookies(text, MUSE_COOKIE_DOMAIN))]
-
     def validate() -> bool:
         parsed["items"] = []
         if not editor.toPlainText().strip():
             status.setText("")
             return False
         try:
-            items = read()
+            items = parse_account_lines(editor.toPlainText())
         except CookieImportError as exc:
             return fail(str(exc))
-        if single and len(items) != 1:
-            return fail(f"Đọc được {len(items)} tài khoản; cập nhật cookie chỉ dán một tài khoản.")
+        no_email = [item.name or "?" for item in items if not item.email]
+        if no_email:
+            return fail(f"Thiếu email ở: {', '.join(no_email)}.")
+        emails = [item.email.lower() for item in items]
+        dupes = sorted({e for e in emails if emails.count(e) > 1})
+        if dupes:
+            return fail(f"Trùng email trong danh sách: {', '.join(dupes)}.")
         missing = [item.name or "?" for item in items if not item.has_cookie(session_cookie)]
         if missing:
             return fail(f"Thiếu cookie {session_cookie} (phiên đăng nhập) ở: {', '.join(missing)}.")
@@ -92,7 +74,7 @@ def ask_muse_accounts(
         expired = [item.name for item in items if 0 < cookie_expiry(item.specs, session_cookie) < now]
         if expired:
             return fail(f"{session_cookie} đã hết hạn ở: {', '.join(expired)}.")
-        names = ", ".join(item.name or "(tên trong ô trên)" for item in items[:6]) + (" ..." if len(items) > 6 else "")
+        names = ", ".join(item.email for item in items[:5]) + (" ..." if len(items) > 5 else "")
         status.setStyleSheet(_OK_STYLE)
         status.setText(f"Đọc được {len(items)} tài khoản có {session_cookie}: {names}")
         parsed["items"] = items
@@ -110,8 +92,4 @@ def ask_muse_accounts(
     buttons.rejected.connect(dialog.reject)
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
-    items = parsed["items"]
-    if name_edit is not None:
-        for item in items:
-            item.name = item.name or name_edit.text().strip()
-    return items
+    return parsed["items"]
