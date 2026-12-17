@@ -461,6 +461,12 @@ class MainWindow(QMainWindow):
         self.muse_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
         self.muse_page.open_login_requested.connect(lambda: self._show_muse_login_page(True, True))
         self.muse_page.open_meta_login_requested.connect(lambda: self._show_meta_login_page(True, True))
+        # Mọi tài khoản hết lượt, tool đang chờ: hiện thông báo trên trang tạo video (không thì trông như đang chạy).
+        for lane_index, lane in enumerate(self.muse_lanes, start=1):
+            manager = lane[2]
+            manager.wait_changed.connect(
+                lambda until, account, name=f"Muse {lane_index}": self.muse_page.set_account_wait(name, until, account)
+            )
         self.page_stack.addWidget(self.muse_page)
         self.muse_login_page = self._build_muse_login_page()
         self.page_stack.addWidget(self.muse_login_page)

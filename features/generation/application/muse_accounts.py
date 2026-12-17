@@ -56,6 +56,8 @@ def format_day(ts: float) -> str:
 class MuseAccountManager(QObject):
     accounts_changed = Signal()
     log_message = Signal(str, str)
+    # Đang chờ tài khoản hết tạm nghỉ: (lúc chạy tiếp (Unix giây), tên tài khoản sẽ dùng); (0, "") = hết chờ.
+    wait_changed = Signal(float, str)
 
     def __init__(
         self,
@@ -178,6 +180,8 @@ class MuseAccountManager(QObject):
         self._write_cookies(account, specs)
         self.log_message.emit("INFO", f"Đã thêm tài khoản Muse \"{account.name}\" ({len(specs)} cookie).")
         self.accounts_changed.emit()
+        for manager in [self, *self.peers]:
+            manager.wake_wait()
         return account
 
     def update_cookies(self, account_id: str, specs: list[CookieSpec], *, email: str = "", otp_url: str = "") -> None:
@@ -341,6 +345,7 @@ class MuseAccountManager(QObject):
 
         def resume() -> None:
             self._wait_timer = None
+            self.wait_changed.emit(0.0, "")
             if self.current() is None or self.current().id != account.id:
                 self.switch_to(account.id, "hết tạm nghỉ")
             self.gate(lambda ok, message, changed: callback(ok, message, True))
@@ -351,7 +356,15 @@ class MuseAccountManager(QObject):
         timer.timeout.connect(resume)
         timer.start(int(max(1.0, until - now + 1) * 1000))
         self._wait_timer = timer
+        self.wait_changed.emit(until, account.name)
         return True
+
+    def wake_wait(self) -> None:
+        """Đang chờ tài khoản hết tạm nghỉ mà có tài khoản mới (vừa thêm): kiểm tra lại ngay thay vì chờ tới giờ."""
+        timer = getattr(self, "_wait_timer", None)
+        if timer is not None:
+            self.log_message.emit("INFO", f"{self._who()}Có tài khoản Muse mới, thôi chờ, kiểm tra tài khoản để tạo tiếp ngay.")
+            timer.start(500)
 
     def cancel_wait(self) -> None:
         """Huỷ lượt chờ tài khoản hết tạm nghỉ (Dừng, hoặc gate mới thay thế): không tự đổi tài khoản về sau."""
@@ -360,6 +373,7 @@ class MuseAccountManager(QObject):
         if timer is not None:
             timer.stop()
             timer.deleteLater()
+            self.wait_changed.emit(0.0, "")
 
     # ---------- hạn mức ----------
 
