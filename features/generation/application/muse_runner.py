@@ -110,6 +110,11 @@ VIDEO_LIMIT_RE = re.compile(
 # Giới hạn video theo TUẦN ("Bạn đã đạt giới hạn tạo video hàng tuần", "giới hạn video 7 ngày", ghi nhận 17/12/2026):
 # khóa tài khoản tới ngày đặt lại hạn mức tuần thay vì vài giờ.
 WEEKLY_LIMIT_RE = re.compile(r"(hàng|hằng)\s*tuần|7\s*ngày|weekly|7[- ]?days?|per week", re.IGNORECASE)
+# Mở trang chat lỗi (tài khoản vừa bị đổi giữa chừng, hết phiên đăng nhập...): kiểm tra lại tài khoản (tự đăng nhập
+# lại hoặc đổi tài khoản khác) rồi thử tiếp; lỗi liên tiếp chừng này lần mới cho luồng nghỉ. Trước 17/12/2026 lỗi
+# một lần là luồng nghỉ cả lượt dù còn nhiều tài khoản ("Đã đổi tài khoản Muse", "Chưa đăng nhập Muse 2").
+READY_RETRIES = 3
+READY_RETRY_MS = 3000
 # Mỗi prompt bị trả về vì tài khoản hết lượt tối đa chừng này lần rồi mới báo lỗi. Lỗi do tài khoản, không do prompt:
 # mỗi lần tài khoản đó bị khóa, hết tài khoản thì bộ quản lý dừng hàng đợi — nên đặt cao (17/12/2026: 6 lần
 # làm clip bị báo lỗi oan khi nhiều tài khoản liên tiếp hết lượt tuần).
@@ -490,8 +495,19 @@ class MuseRunner(QObject):
             self._finish_if_idle()
             return
         if not ok:
+            self._ready_failures = getattr(self, "_ready_failures", 0) + 1
+            if self.account_gate is not None and self._ready_failures <= READY_RETRIES:
+                self._log(
+                    "WARN",
+                    f"{self.spec.name} chưa mở được chat ({message}): kiểm tra lại tài khoản rồi thử tiếp "
+                    f"({self._ready_failures}/{READY_RETRIES}).",
+                )
+                self._chat_sent = -1
+                self._next_timer.start(READY_RETRY_MS)
+                return
             self._give_up(f"Không dùng được {self.spec.name}: {message}")
             return
+        self._ready_failures = 0
         size = self.batch_size if self._chat_batch_mode else 1
         if size > 1 and self.lane_count is not None:
             size = tail_batch_size(len(self._queue), size, self.lane_count())
