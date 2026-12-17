@@ -256,6 +256,9 @@ class MuseRunner(QObject):
         # Kiểm tra trước mỗi tin (hạn mức/đổi tài khoản): gate(callback(ok, thông báo, đã đổi tài khoản)).
         self.account_gate: Callable[[Callable[[bool, str, bool], None]], None] | None = None
         self._gating = False
+        # Mỗi lần gate một số; Dừng tăng số này để bỏ kết quả gate cũ về muộn (17/12/2026: gate đang chờ tài khoản
+        # hết tạm nghỉ tới 10:05 còn treo sau Dừng → Bắt đầu tạo lại không kiểm tra tài khoản, không thấy tài khoản mới).
+        self._gate_seq = 0
         self._quota_retries = 0
         # Hai runner chung CSV dùng chung chủ khóa (không chặn nhau).
         self._lock_owner = lock_owner or f"muse-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -318,6 +321,7 @@ class MuseRunner(QObject):
             return
         self.stopping = True
         self._next_timer.stop()
+        self._cancel_gate()
         dropped = self._queue[:]
         self._queue.clear()
         for job in dropped:
@@ -429,12 +433,26 @@ class MuseRunner(QObject):
             return
         if self.account_gate is not None:
             self._gating = True
-            self.account_gate(self._on_gate)
+            self._gate_seq += 1
+            seq = self._gate_seq
+            self.account_gate(lambda ok, message, switched: self._on_gate(ok, message, switched, seq))
             return
         self._open_chat_or_send()
 
+    def _cancel_gate(self) -> None:
+        """Bỏ gate đang chờ (vd. chờ tài khoản hết tạm nghỉ): kết quả về sau bị bỏ qua, lần chạy sau gate lại từ đầu."""
+        if self._gating:
+            self._gating = False
+            self._gate_seq += 1
+            cancel = getattr(self.account_gate, "__self__", None)
+            if cancel is not None and hasattr(cancel, "cancel_wait"):
+                cancel.cancel_wait()
+
     @_guarded
-    def _on_gate(self, ok: bool, message: str, switched: bool) -> None:
+    def _on_gate(self, ok: bool, message: str, switched: bool, seq: int | None = None) -> None:
+        if seq is not None and seq != self._gate_seq:
+            self._diag(f"bỏ kết quả kiểm tra tài khoản cũ (ok={ok})")
+            return
         self._gating = False
         if self.stopping or not self._queue or self._batch:
             self._finish_if_idle()

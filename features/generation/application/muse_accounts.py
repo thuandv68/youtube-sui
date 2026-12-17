@@ -305,12 +305,26 @@ class MuseAccountManager(QObject):
         )
 
         def resume() -> None:
+            self._wait_timer = None
             if self.current() is None or self.current().id != account.id:
                 self.switch_to(account.id, "hết tạm nghỉ")
             self.gate(lambda ok, message, changed: callback(ok, message, True))
 
-        QTimer.singleShot(int(max(1.0, until - now + 1) * 1000), resume)
+        self.cancel_wait()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(resume)
+        timer.start(int(max(1.0, until - now + 1) * 1000))
+        self._wait_timer = timer
         return True
+
+    def cancel_wait(self) -> None:
+        """Huỷ lượt chờ tài khoản hết tạm nghỉ (Dừng, hoặc gate mới thay thế): không tự đổi tài khoản về sau."""
+        timer = getattr(self, "_wait_timer", None)
+        self._wait_timer = None
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
 
     # ---------- hạn mức ----------
 
@@ -416,6 +430,7 @@ class MuseAccountManager(QObject):
 
     def gate(self, callback: GateCallback) -> None:
         """Trước mỗi tin: callback(ok, thông báo, đã đổi tài khoản). Hết sạch hạn mức thì ok=False."""
+        self.cancel_wait()
         if not self.store.accounts:
             callback(True, "", False)
             return
