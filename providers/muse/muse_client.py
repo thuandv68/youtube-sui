@@ -117,6 +117,8 @@ class MuseClient(QObject):
         self.chat_url = ""
         # Đang chờ trang đúng URL này (vd. /thread/new) mới coi là sẵn sàng, tránh đọc nhầm trang cũ.
         self._expect_path = ""
+        # Đang chờ loadFinished của lần page.load gần nhất (xem _load_and_wait).
+        self._load_pending = False
         self._ready_timer = QTimer(self)
         self._ready_timer.setSingleShot(True)
         self._ready_timer.timeout.connect(self._probe_ready)
@@ -138,6 +140,7 @@ class MuseClient(QObject):
         old.deleteLater()
         self.chat_url = ""
         self._expect_path = ""
+        self._load_pending = False
         self._set_state(MUSE_IDLE, "")
         self._resolve(False, f"Đã đổi tài khoản {self.NAME}")
 
@@ -198,7 +201,7 @@ class MuseClient(QObject):
             self._probe_ready()
         else:
             self._expect_path = ""
-            self.page.load(QUrl(self.chat_url or self.HOME_URL))
+            self._load_and_wait(QUrl(self.chat_url or self.HOME_URL))
             self._ready_timer.start(READY_INTERVAL_MS)
 
     def open_new_chat(self, callback: Callable[[bool, str], None]) -> None:
@@ -210,8 +213,28 @@ class MuseClient(QObject):
         self._expect_path = self.NEW_CHAT_PATH
         self._set_state(MUSE_LOADING, "Đang mở đoạn chat mới...")
         self._ready_deadline = time.time() + READY_TIMEOUT_SEC
-        self.page.load(QUrl(self.NEW_CHAT_URL))
+        self._load_and_wait(QUrl(self.NEW_CHAT_URL))
         self._ready_timer.start(READY_INTERVAL_MS)
+
+    def _load_and_wait(self, url: QUrl) -> None:
+        """Tải URL; trang chỉ được coi là sẵn sàng sau loadFinished của CHÍNH lần tải này.
+
+        Trang cũ đã ở /thread/new (app vừa mở) thì lần dò đầu khớp URL + thấy ô nhập của trang CŨ,
+        tin được gõ vào đó rồi bị lần tải mới xoá mất -> "Đã bấm Gửi nhưng không thấy tin" (1216_pri).
+        """
+        page = self.page
+        self._load_pending = True
+
+        def done(_ok: bool) -> None:
+            try:
+                page.loadFinished.disconnect(done)
+            except (RuntimeError, TypeError):
+                pass
+            if page is self.page:
+                self._load_pending = False
+
+        page.loadFinished.connect(done)
+        page.load(url)
 
     def remember_chat_url(self) -> None:
         """Ghi lại URL đoạn chat hiện tại sau khi Muse tạo thread (/thread/<uuid>)."""
@@ -303,7 +326,8 @@ class MuseClient(QObject):
     def _on_state(self, result: dict[str, Any] | None, error: str) -> None:
         data = (result or {}).get("data") if isinstance((result or {}).get("data"), dict) else {}
         on_expected_page = self._on_expected_page(data)
-        if data.get("logged_in") and on_expected_page:
+        loading = getattr(self, "_load_pending", False) or self.page.isLoading()
+        if data.get("logged_in") and on_expected_page and not loading:
             self._expect_path = ""
             self._set_state(MUSE_READY, f"{self.NAME} sẵn sàng")
             self._resolve(True, f"{self.NAME} sẵn sàng")
@@ -574,7 +598,9 @@ class MuseClient(QObject):
 
     # ---------- tải video ----------
 
-    def download_video(self, key: str, index: int, callback: Callable[[bytes | None, str, dict[str, Any]], None]) -> None:
+    def download_video(
+        self, key: str, index: int, callback: Callable[[bytes | None, str, dict[str, Any]], None], asset_id: str = ""
+    ) -> None:
         """Đọc blob video thứ `index` trong câu trả lời; callback(bytes|None, lỗi, info)."""
         token = uuid.uuid4().hex
         deadline = time.time() + DOWNLOAD_TIMEOUT_SEC
@@ -632,4 +658,4 @@ class MuseClient(QObject):
             except (binascii.Error, ValueError) as exc:
                 finish(None, f"Dữ liệu video lỗi: {exc}")
 
-        self.run(self.scripts.start_download_js(key, index, token), on_started)
+        self.run(self.scripts.start_download_js(key, index, token, asset_id), on_started)

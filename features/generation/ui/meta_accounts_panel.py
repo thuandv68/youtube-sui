@@ -31,6 +31,7 @@ class MetaAccountsPanel(MuseAccountsPanel):
     )
     CHECK_LABEL = "Kiểm tra đăng nhập"
     ROTATION_PICK = False
+    QUICK_ADD = False
 
     manager: MetaAccountManager
 

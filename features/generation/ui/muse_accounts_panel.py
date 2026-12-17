@@ -7,6 +7,7 @@ chi tiết (video hôm nay, hạn cookie, hạn mức) ở tooltip. Lệnh của
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Callable
 
@@ -40,6 +41,7 @@ from providers.muse.account_store import (
     MuseAccount,
     tokens_left_label,
 )
+from features.generation.ui.muse_account_dialog import ask_muse_accounts
 from ui.widgets.cookie_dialog import ask_account_cookies
 
 ID_ROLE = Qt.ItemDataRole.UserRole
@@ -242,6 +244,8 @@ class MuseAccountsPanel(QWidget):
     CHECK_LABEL = "Kiểm tra hạn mức"
     # Ô tick đầu dòng: chỉ xoay vòng qua các tài khoản được chọn (cần manager.set_enabled).
     ROTATION_PICK = True
+    # Muse: thêm nút "Thêm nhanh" dán dòng `tên | email | link OTP | hatch_sess=...` (nhiều dòng = nhiều tài khoản).
+    QUICK_ADD = True
 
     def __init__(self, manager: MuseAccountManager, is_generating: Callable[[], bool], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -276,7 +280,11 @@ class MuseAccountsPanel(QWidget):
         self.check_btn = self._icon_button("refresh.svg", f"Kiểm tra tất cả ({self.CHECK_LABEL.lower()} từng tài khoản)")
         self.check_btn.clicked.connect(self._check_all)
         head.addWidget(self.check_btn)
-        add_btn = self._icon_button("plus.svg", "Thêm tài khoản")
+        if self.QUICK_ADD:
+            bulk_btn = self._icon_button("list-details.svg", "Thêm nhanh: dán dòng tài khoản (email | link OTP | hatch_sess), một hoặc nhiều dòng")
+            bulk_btn.clicked.connect(self._quick_add)
+            head.addWidget(bulk_btn)
+        add_btn = self._icon_button("plus.svg", "Thêm tài khoản bằng cookie")
         add_btn.clicked.connect(self._add)
         head.addWidget(add_btn)
         top_layout.addLayout(head)
@@ -371,6 +379,8 @@ class MuseAccountsPanel(QWidget):
             expires = time.strftime("%d/%m/%y", time.localtime(account.cookie_expires))
             soon = " (sắp hết hạn, nên cập nhật)" if account.cookie_expires - now < _COOKIE_WARN_SECONDS else ""
             lines.append(f"Cookie đến: {expires}{soon}")
+        if getattr(account, "email", "") and getattr(account, "otp_url", ""):
+            lines.append(f"Email: {account.email} · cookie hết hạn thì tự đăng nhập lại bằng OTP")
         tick = "Ô tick: bật/tắt tài khoản · " if self.ROTATION_PICK else ""
         lines.append(f"{tick}nhấp đúp: dùng · kéo thả: đổi thứ tự · ⋯ hoặc chuột phải: sửa")
         return "\n".join(lines)
@@ -391,6 +401,12 @@ class MuseAccountsPanel(QWidget):
         """
         status = account.status(now)
         if status == STATUS_INVALID:
+            if getattr(account, "login_checkpoint", False):
+                return "Meta bắt xác minh · đăng nhập tay rồi Đặt lại trạng thái", _STATUS_COLOR[status]
+            if getattr(account, "email", "") and getattr(account, "otp_url", ""):
+                if self.manager.can_auto_login(account):
+                    return "Hết phiên · tự đăng nhập lại khi tới lượt", _STATUS_COLOR[status]
+                return "Hết phiên · tự đăng nhập lỗi, thử lại sau 30 phút", _STATUS_COLOR[status]
             return "Lỗi cookie · cần cập nhật", _STATUS_COLOR[status]
         if getattr(account, "region_blocked", False):
             return "Bị hạn chế khu vực · không tạo được video", _STATUS_COLOR[STATUS_ALL_OUT]
@@ -472,6 +488,15 @@ class MuseAccountsPanel(QWidget):
                 action.setEnabled(False)
         menu.addAction(self.CHECK_LABEL, lambda: self._check_one(account_id))
         menu.addAction("Cập nhật cookie", lambda: self._update_cookie(account_id))
+        if self.QUICK_ADD:
+            account = self.manager.store.get(account_id)
+            relogin = menu.addAction("Đăng nhập lại (email + OTP)", lambda: self._relogin(account_id))
+            if account is None or not (account.email and account.otp_url):
+                relogin.setText("Đăng nhập lại (cần dán dòng có email + link OTP)")
+                relogin.setEnabled(False)
+            elif self.manager.logging_in:
+                relogin.setText("Đang tự đăng nhập...")
+                relogin.setEnabled(False)
         menu.addAction("Đổi tên", lambda: self._rename(account_id))
         menu.addAction("Đặt lại trạng thái", lambda: self.manager.reset_status(account_id))
         menu.addSeparator()
@@ -505,6 +530,36 @@ class MuseAccountsPanel(QWidget):
         if not self.is_generating() and not self.manager.busy:
             self._check_one(account.id)
 
+    def _next_name(self) -> str:
+        """Tên tự đặt cho tài khoản thêm nhanh: Muse-<số tiếp theo> (đếm cả tên cũ "Muse 14")."""
+        numbers = [int(m.group(1)) for a in self.manager.store.accounts if (m := re.fullmatch(r"muse[-\s]*(\d+)", a.name.strip(), re.IGNORECASE))]
+        return f"Muse-{max(numbers, default=0) + 1}"
+
+    def _quick_add(self) -> None:
+        items = ask_muse_accounts(self, f"Thêm nhanh tài khoản {self.PROVIDER}", session_cookie=SESSION_COOKIE)
+        if not items:
+            return
+        added, updated = [], []
+        for item in items:
+            # Dán lại tài khoản đã có (cùng email): cập nhật cookie thay vì thêm trùng.
+            existing = self.manager.find_by_email(item.email)
+            if existing is not None:
+                self.manager.update_cookies(existing.id, item.specs, email=item.email, otp_url=item.otp_url)
+                updated.append(existing)
+            else:
+                added.append(self.manager.add_account(self._next_name(), item.specs, email=item.email, otp_url=item.otp_url))
+        parts = [f"thêm {len(added)} ({', '.join(a.name for a in added)})"] if added else []
+        if updated:
+            parts.append(f"cập nhật cookie {len(updated)} tài khoản đã có ({', '.join(a.name for a in updated)})")
+        self.manager.log_message.emit("INFO", f"Thêm nhanh tài khoản Muse: {'; '.join(parts)}.")
+        ids = [a.id for a in added + updated]
+        if self.is_generating() or self.manager.busy:
+            return
+        if len(ids) == 1:
+            self._check_one(ids[0])
+        else:
+            self._check_all()
+
     def _update_cookie(self, account_id: str) -> None:
         account = self.manager.store.get(account_id)
         if account is None:
@@ -518,6 +573,15 @@ class MuseAccountsPanel(QWidget):
         self.manager.update_cookies(account_id, answer[1])
         if not self.is_generating() and not self.manager.busy:
             self._check_one(account_id)
+
+    def _relogin(self, account_id: str) -> None:
+        if self._blocked() or self.manager.logging_in:
+            return
+        self.manager.switch_to(account_id, "đăng nhập lại")
+        self.manager.login_with_otp(
+            lambda ok, _error: ok and self.manager.check_current(lambda account, error: self._report(account, error), auto_login=False),
+            fresh=True,
+        )
 
     def _use(self, account_id: str) -> None:
         if account_id == self.manager.store.current_id or self._rotation_off(account_id) or self._blocked():

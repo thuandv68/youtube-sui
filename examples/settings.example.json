@@ -17,7 +17,7 @@
   "ai_scoring_enabled": false,
   "ai_thumbnail_scoring_enabled": false,
   "openai_api_key": "",
-  "openai_model": "gpt-5-mini",
+  "openai_model": "gpt-5.4-mini",
   "ai_retry_enabled": false,
   "ai_retry_attempts": 1,
   "max_scroll_attempts_per_query": 8,

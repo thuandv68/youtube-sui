@@ -41,6 +41,33 @@ const replyOf = (anchor) => {
 };
 const reply = (ok, code, message, data) => JSON.stringify({ ok, code, message, data: data ?? null });
 const store = () => (window.__ytsMuse = window.__ytsMuse || {});
+// Thẻ video ghi thời lượng ("0:10") khi video đã tạo xong.
+const hasDuration = (wrapper) => /\b\d+:\d{2}\b/.test(clean(wrapper.textContent));
+// Ô giữ chỗ (chat-video-placeholder): từ 2026-12-12 Muse có lúc không vẽ được thời lượng trong trình duyệt nhúng
+// (lỗi giải mã, video error 4) dù file mp4 thật vẫn nằm trong trình xem → vẫn phải mở trình xem để tải.
+// Từ 2026-12-17 có thêm thẻ chỉ có ảnh xem trước (data-hatch-video-poster + <img>, data-hatch-video-ready="false"),
+// không <video>, không thời lượng — video vẫn mở được trong trình xem: coi như ô giữ chỗ.
+const isPlaceholder = (wrapper) => Boolean(
+  wrapper.querySelector('[data-testid="chat-video-placeholder"]') ||
+  wrapper.hasAttribute("data-hatch-video-poster") ||
+  wrapper.querySelector("img")
+);
+// Trình xem media (bấm thẻ video trong chat): [role=dialog] có <video> src blob và nút "Đóng".
+const viewerVideo = () => {
+  for (const d of document.querySelectorAll('[role="dialog"]')) {
+    const v = d.querySelector("video");
+    if (v) return v;
+  }
+  return null;
+};
+const closeViewer = () => {
+  for (const d of document.querySelectorAll('[role="dialog"]')) {
+    if (!d.querySelector("video")) continue;
+    const btn = [...d.querySelectorAll("button")].find((b) => /^(đóng|close)$/i.test(clean(b.getAttribute("aria-label"))));
+    if (btn) btn.click();
+    else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+  }
+};
 """
 
 
@@ -65,7 +92,11 @@ const loginInput = [...document.querySelectorAll("input")].some((i) => {
   const hint = [i.type, i.name, i.autocomplete, i.placeholder, i.getAttribute("aria-label")].join(" ").toLowerCase();
   return /email|tel|phone|di động|điện thoại|one-time-code|mã|code|username/.test(hint);
 });
-const loginSignals = ["đăng nhập hoặc tạo tài khoản", "số di động hoặc email", "log in or create", "mobile number or email", "mã xác minh", "verification code", "confirmation code"];
+// Thêm 17/12/2026: màn "Chào mừng bạn đến với Muse" (Facebook / Instagram / Dùng email hoặc số di động) và màn
+// "Đăng nhập vào Muse" với thẻ tài khoản đã nhớ (Đăng nhập / Dùng tài khoản khác).
+const loginSignals = ["đăng nhập hoặc tạo tài khoản", "số di động hoặc email", "log in or create", "mobile number or email", "mã xác minh", "verification code", "confirmation code",
+  "chào mừng bạn đến với muse", "dùng email hoặc số di động", "tiếp tục bằng facebook", "welcome to muse", "use email or mobile", "continue with facebook",
+  "đăng nhập vào muse", "dùng tài khoản khác", "log in to muse", "use another account"];
 const loginText = loginSignals.some((s) => text.includes(s));
 const loginUrl = /login|signin|sign-in|auth|onboard/i.test(location.pathname);
 const loginForm = loginInput || loginText || loginUrl;
@@ -229,12 +260,18 @@ for (const m of items) {
         if (c.hasAttribute("data-hatch-video-wrapper")) {
           flush();
           const v = c.querySelector("video");
+          const inline = Boolean(v && (v.currentSrc || v.src));
+          // Từ 2026-12-11 thẻ video trong chat có thể chỉ là ô giữ chỗ (chat-video-placeholder) không có <video>;
+          // video đã xong khi thẻ có thời lượng. Lúc tải thì bấm thẻ để mở trình xem rồi đọc blob trong đó.
+          const viewer = !inline && hasDuration(c);
           const video = {
             video: videos.length,
             label: clean(c.getAttribute("aria-label")).slice(0, 200),
             // Muse 2026-12: ô kết quả chỉ có poster (data-hatch-video-poster); <video> chỉ mount trong
             // media viewer. Có poster = video đã tạo xong, start_download_js sẽ mở viewer để đọc blob.
-            has_src: Boolean((v && (v.currentSrc || v.src)) || c.hasAttribute("data-hatch-video-poster")),
+            has_src: inline || viewer || c.hasAttribute("data-hatch-video-poster"),
+            viewer: viewer || c.hasAttribute("data-hatch-video-poster"),
+            placeholder: !inline && !viewer && !c.hasAttribute("data-hatch-video-poster") && isPlaceholder(c),
             ready_state: v ? v.readyState : -1,
           };
           videos.push(video);
@@ -256,6 +293,9 @@ if (/đang tạo/i.test(status)) busy = true;
 const anchorTail = clean((anchor.nextElementSibling || {}).innerText || "") + " " + clean(anchor.innerText).slice(-80);
 const bodyTail = clean(document.body.innerText).slice(-3000);
 const sending = /vẫn đang gửi|đang gửi/i.test(anchorTail) || /vẫn đang gửi/i.test(bodyTail);
+// Muse đã trả lời xong mà thẻ vẫn là ô giữ chỗ không thời lượng: thử tải qua trình xem (file hỏng thật — blob ảnh —
+// bị bước kiểm file phía Python chặn).
+if (!busy && !sending) for (const v of videos) if (v.placeholder) { v.has_src = true; v.viewer = true; }
 // Thông báo lỗi có thể hiện ngoài lượt trả lời (toast/banner), vd. tạo video không khả dụng ở quốc gia/khu vực:
 // gom các câu nhắc tới quốc gia/khu vực để runner quyết định (lọc kỹ bằng regex phía Python).
 const notices = [];
@@ -334,50 +374,72 @@ return reply(true, "hovered_video", "", {
 """)
 
 
-def start_download_js(key: str, index: int, token: str) -> str:
-    """Đọc blob của video thứ `index` trong lượt trả lời → base64 vào window.__ytsMuse[token]."""
+def start_download_js(key: str, index: int, token: str, asset_id: str = "") -> str:
+    """Đọc blob video của `asset_id` (thẻ có "[asset_id]" trong nhãn; không có thì video thứ `index` trong lượt trả
+    lời) → base64 vào window.__ytsMuse[token]."""
     return _wrap(
-        f"const key = {json.dumps(key)}; const index = {int(index)}; const token = {json.dumps(token)};\n" + r"""
-const matches = userMatches(key);
-if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
-const wrappers = replyOf(matches[matches.length - 1]).flatMap((m) => [...m.querySelectorAll("[data-hatch-video-wrapper]")]);
-const wrapper = wrappers[index];
+        f"const key = {json.dumps(key)}; const index = {int(index)}; const token = {json.dumps(token)};"
+        f" const assetId = {json.dumps(asset_id)};\n" + r"""
+// Chọn thẻ theo mã trong nhãn trước (2026-12-13, 1213_cfk): sau khi tải lại đoạn chat, phần trả lời có thể lẫn thẻ của
+// batch trước trong cùng đoạn chat → lấy theo vị trí bấm nhầm thẻ (ô giữ chỗ chưa có video, hoặc vượt số thẻ).
+const byLabel = assetId ? [...document.querySelectorAll('[data-message-item="true"] [data-hatch-video-wrapper]')]
+  .filter((w) => (w.getAttribute("aria-label") || "").includes("[" + assetId + "]")) : [];
+let wrapper = byLabel.length ? byLabel[byLabel.length - 1] : null;
+if (!wrapper) {
+  const matches = userMatches(key);
+  if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
+  const wrappers = replyOf(matches[matches.length - 1]).flatMap((m) => [...m.querySelectorAll("[data-hatch-video-wrapper]")]);
+  wrapper = wrappers[index];
+}
 if (!wrapper) return reply(false, "no_video", "Không thấy video trong câu trả lời của Muse");
 wrapper.scrollIntoView({ block: "center" });
-// Muse 2026-12 render poster-only cards: <video> chỉ mount trong media viewer (lightbox). Player trong
-// QtWebEngine không giải mã được (DEMUXER_ERROR_NO_SUPPORTED_STREAMS) nhưng blob mp4 vẫn đọc được bytes.
-let video = wrapper.querySelector("video");
-if (!video) {
-  const name = ((clean(wrapper.getAttribute("aria-label")).match(/[^\s\/\\]+\.mp4/i)) || [""])[0].toLowerCase();
-  const dialog = [...document.querySelectorAll('[role="dialog"]')].find((d) => d.dataset.state !== "closed" && d.querySelector("video, [data-hatch-filmstrip-index]"));
-  if (!dialog) {
-    try { wrapper.click(); } catch (_) {}
-    return reply(true, "viewer_opened", "", { step: "open", name });
-  }
-  const title = clean((dialog.querySelector("h2") || {}).textContent).toLowerCase();
-  if (name && title !== name) {
-    const nav = [...dialog.querySelectorAll("[data-hatch-filmstrip-index]")]
-      .find((b) => clean(b.getAttribute("aria-label")).toLowerCase().includes(name));
-    if (!nav) return reply(true, "viewer_opened", "", { step: "no_filmstrip", name, title });
-    nav.click();
-    return reply(true, "viewer_opened", "", { step: "navigate", name, title });
-  }
-  const v = dialog.querySelector("video");
-  const vsrc = v ? (v.currentSrc || v.src || "") : "";
-  // video cũ còn trên viewer trong lúc đổi sang video mới: chờ blob khác với lần đọc trước.
-  if (!vsrc || vsrc === store().__lastViewerSrc) return reply(true, "viewer_opened", "", { step: "wait_src", name, title });
-  store().__lastViewerSrc = vsrc;
-  video = v;
-}
-const src = video ? (video.currentSrc || video.src || (video.querySelector("source") || {}).src || "") : "";
-if (!src) return reply(false, "no_src", "Video chưa có dữ liệu");
+const video = wrapper.querySelector("video");
+const srcOf = (v) => (v ? (v.currentSrc || v.src || (v.querySelector("source") || {}).src || "") : "");
+const inlineSrc = srcOf(video);
+// Thẻ chưa có <video> sẵn: luôn thử trình xem (thẻ có thể đang chuyển giữa ô giữ chỗ / ảnh xem trước / có thời lượng).
+const useViewer = !inlineSrc;
+if (!inlineSrc && !useViewer) return reply(false, "no_src", "Video chưa có dữ liệu");
 const slot = { state: "loading", started_at: Date.now(), label: clean(wrapper.getAttribute("aria-label")) };
 store()[token] = slot;
-fetch(src)
-  .then((r) => {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Thẻ chỉ là ô giữ chỗ: đóng trình xem cũ (nếu còn mở), bấm thẻ, chờ <video> của trình xem có src blob mới.
+const resolveSrc = async () => {
+  if (inlineSrc) return inlineSrc;
+  // Trình xem cũ (đang mở hoặc đang chạy hiệu ứng đóng) chặn cú bấm: chờ nó biến mất hẳn.
+  for (let i = 0; i < 20 && viewerVideo(); i++) {
+    if (i % 5 === 0) closeViewer();
+    await sleep(250);
+  }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    wrapper.scrollIntoView({ block: "center" });
+    wrapper.click();
+    for (let i = 0; i < 16; i++) {
+      await sleep(250);
+      const s = srcOf(viewerVideo());
+      if (s) return s;
+    }
+    closeViewer();
+    await sleep(800);
+  }
+  throw new Error("Trình xem Muse không hiện video");
+};
+// Trình xem gắn trước blob ảnh webp xem trước, vài giây sau mới đổi sang blob mp4 (2026-12-12): đọc lại tới khi
+// blob là MP4 thật (hộp "ftyp" ở byte 4–8), tối đa ~20 s; vẫn là ảnh thì trả blob đó để Python báo lỗi như cũ.
+const isMp4 = async (b) => String.fromCharCode(...new Uint8Array(await b.slice(4, 8).arrayBuffer())) === "ftyp";
+const fetchVideo = async (firstSrc) => {
+  let src = firstSrc, blob = null;
+  for (let i = 0; i < 40; i++) {
+    const r = await fetch(src);
     if (!r.ok) throw new Error("HTTP " + r.status);
-    return r.blob();
-  })
+    blob = await r.blob();
+    if (inlineSrc || await isMp4(blob)) return blob;
+    await sleep(500);
+    src = srcOf(viewerVideo()) || src;
+  }
+  return blob;
+};
+resolveSrc()
+  .then((src) => { slot.src_scheme = src.split(":")[0]; return fetchVideo(src); })
   .then((blob) => new Promise((resolve, reject) => {
     slot.mime = blob.type || "video/mp4";
     slot.size = blob.size;
@@ -393,8 +455,9 @@ fetch(src)
   .catch((e) => {
     slot.state = "error";
     slot.error = String(e && e.message || e);
-  });
-return reply(true, "started", "", { label: slot.label, src_scheme: src.split(":")[0] });
+  })
+  .finally(() => { if (useViewer) closeViewer(); });
+return reply(true, "started", "", { label: slot.label, src_scheme: inlineSrc ? inlineSrc.split(":")[0] : "viewer" });
 """)
 
 

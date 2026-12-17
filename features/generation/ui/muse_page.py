@@ -93,6 +93,9 @@ class MuseVideoPage(QWidget):
         client.state_changed.connect(self._set_client_status)
         meta_client.state_changed.connect(self._set_meta_status)
 
+        # Luồng Muse đang chờ tài khoản hết tạm nghỉ: tên luồng → (lúc chạy tiếp, tài khoản sẽ dùng).
+        self._account_waits: dict[str, tuple[float, str]] = {}
+
         self._tick = QTimer(self)
         self._tick.setInterval(1000)
         self._tick.timeout.connect(self._refresh_active)
@@ -658,6 +661,31 @@ class MuseVideoPage(QWidget):
             MUSE_ERROR: "#f87171",
             MUSE_NOT_LOGGED_IN: "#f87171",
         }.get(state, "#6f7c91")
+
+    def set_account_wait(self, lane: str, until: float, account: str) -> None:
+        """Bộ quản lý tài khoản của một luồng báo đang chờ (until > 0) hoặc hết chờ: hiện/ẩn thông báo trên trang."""
+        if until > 0:
+            self._account_waits[lane] = (until, account)
+        else:
+            self._account_waits.pop(lane, None)
+        if not self._account_waits:
+            self.alert.hide_kind("account_wait")
+            return
+        soonest, name = min(self._account_waits.values())
+        when = time.strftime("%H:%M %d/%m" if soonest - time.time() > 20 * 3600 else "%H:%M", time.localtime(soonest))
+        left = self.runner.queued_count() + self.runner.active_count()
+        lanes = f" ({len(self._account_waits)} luồng đang chờ)" if len(self._account_waits) > 1 else ""
+        self.alert.show_message(
+            "account_wait", "WARN",
+            f"●  HẾT TÀI KHOẢN · CHỜ TỚI {when}",
+            [("＋ Thêm tài khoản", self.open_login_requested.emit)],
+            inline=True,
+            tooltip=(
+                f"Mọi tài khoản Muse đang hết lượt video{lanes}. Tới {when} sẽ tạo tiếp"
+                f"{f' {left} video' if left else ''} bằng \"{name}\".\n"
+                "Thêm tài khoản mới (Thêm nhanh) để chạy tiếp ngay, không phải chờ."
+            ),
+        )
 
     def _set_client_status(self, state: str, message: str) -> None:
         self.status_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")

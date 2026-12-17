@@ -133,9 +133,15 @@ class AlertBanner(QFrame):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
         top = QHBoxLayout()
+        top.setSpacing(10)
+        self._layout = layout
         self.text = QLabel("")
         self.text.setWordWrap(True)
         top.addWidget(self.text, 1)
+        # Kiểu một dòng (inline=True): nút nằm cùng hàng với chữ, bên phải.
+        self.inline_buttons = QHBoxLayout()
+        self.inline_buttons.setSpacing(6)
+        top.addLayout(self.inline_buttons)
         close = QPushButton("×")
         close.setFixedSize(20, 20)
         close.setToolTip("Ẩn thông báo")
@@ -148,22 +154,48 @@ class AlertBanner(QFrame):
         layout.addLayout(self.buttons)
         self.hide()
 
-    def show_message(self, kind: str, level: str, text: str, actions: list[tuple[str, Callable[[], None]]] = ()) -> None:
+    def show_message(
+        self, kind: str, level: str, text: str, actions: list[tuple[str, Callable[[], None]]] = (),
+        *, inline: bool = False, tooltip: str = "",
+    ) -> None:
+        """`inline=True`: một dòng chữ đậm, nút nằm bên phải cùng hàng (thông báo ngắn); mặc định chữ nhiều dòng,
+        nút ở hàng dưới."""
         self.kind = kind
         bg, border, fg = ALERT_COLORS.get(level, ALERT_COLORS["INFO"])
         self.setStyleSheet(f"QFrame#VeoAlert {{ background:{bg}; border:1px solid {border}; border-radius:10px; }}")
-        self.text.setStyleSheet(f"background:transparent; color:{fg};")
+        self.setToolTip(tooltip)
+        if inline:
+            self._layout.setContentsMargins(14, 7, 8, 7)
+            self.text.setWordWrap(False)
+            self.text.setStyleSheet(
+                f"background:transparent; color:{fg}; font-size:12px; font-weight:700; letter-spacing:0.4px;"
+            )
+        else:
+            self._layout.setContentsMargins(12, 10, 12, 10)
+            self.text.setWordWrap(True)
+            self.text.setStyleSheet(f"background:transparent; color:{fg};")
         self.text.setText(text)
-        while self.buttons.count():
-            item = self.buttons.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
+        for box in (self.buttons, self.inline_buttons):
+            while box.count():
+                item = box.takeAt(0)
+                if item.widget() is not None:
+                    item.widget().deleteLater()
         for label, handler in actions:
             button = QPushButton(label)
-            button.setStyleSheet(BUTTON_STYLE)
+            if inline:
+                # Nút nổi theo màu thông báo (viền + chữ cùng màu), gọn trong một hàng.
+                button.setStyleSheet(
+                    f"QPushButton {{ background:{border}; border:0; border-radius:7px; color:#fffbeb; "
+                    "padding:5px 12px; font-size:12px; font-weight:700; }"
+                    f"QPushButton:hover {{ background:{fg}; color:{bg}; }}"
+                )
+                button.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                button.setStyleSheet(BUTTON_STYLE)
             button.clicked.connect(lambda checked=False, handler=handler: handler())
-            self.buttons.addWidget(button)
-        self.buttons.addStretch(1)
+            (self.inline_buttons if inline else self.buttons).addWidget(button)
+        if not inline:
+            self.buttons.addStretch(1)
         self.show()
 
     def hide_kind(self, kind: str) -> None:

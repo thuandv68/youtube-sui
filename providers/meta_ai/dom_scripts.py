@@ -176,7 +176,7 @@ return reply(true, "poll", "", {
 """)
 
 
-def start_download_js(key: str, index: int, token: str) -> str:
+def start_download_js(key: str, index: int, token: str, asset_id: str = "") -> str:  # asset_id: chỉ Muse dùng
     """Tải video thứ `index` trong lượt trả lời (fetch từ trang, có cookie) → base64 vào window.__ytsMeta[token]."""
     return _wrap(
         f"const key = {json.dumps(key)}; const index = {int(index)}; const token = {json.dumps(token)};\n" + r"""

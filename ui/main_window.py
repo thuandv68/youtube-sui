@@ -41,6 +41,7 @@ from app.paths import (
     muse_profile_dir,
     user_data_dir,
 )
+from app.live_control import LiveControl
 from app.run_logger import RunLogger
 from app.settings_service import AppSettings, load_settings, save_settings
 from features.footage.project.csv_loader import CsvLoadError, load_search_input_csv
@@ -167,6 +168,10 @@ GOOGLE_FLOW_CHECK_LOGIN_SCRIPT = r"""
 """
 
 SHOW_TEMP_IMPORT_DB_BUTTON = False
+# Menu tạm ẩn (trang vẫn tồn tại, vẫn mở được bằng code/ctl.py show): Tạo video VEO3, Đăng nhập Google Flow, Đăng nhập Meta AI.
+SHOW_VEO3_MENU = False
+SHOW_GOOGLE_FLOW_MENU = False
+SHOW_META_LOGIN_MENU = False
 
 SEARCH_PROGRESS_DONE_STATUSES = {
     ROW_FOUND,
@@ -209,6 +214,8 @@ class MainWindow(QMainWindow):
         self.queue = QueueTableController()
         self.settings: AppSettings = initial_settings or load_settings()
         self.run_logger = RunLogger()
+        # Log phiên + status.json + HTTP điều khiển (127.0.0.1): giám sát/điều khiển được cả khi người dùng tự mở app.
+        self.live = LiveControl(self)
         self.login_state = LOGIN_NOT_CHECKED
         self.google_flow_login_state = LOGIN_NOT_CHECKED
         self.muse_login_state = LOGIN_NOT_CHECKED
@@ -352,6 +359,8 @@ class MainWindow(QMainWindow):
         # hiện có chỉ cần con trỏ được đặt trực tiếp.
         for button in self.findChildren(QPushButton):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chat_video.alert.connect(lambda level, text: self.live.log.write("ALERT", f"{level} {text}"))
+        self.live.start()
         self.google_flow_extension_ws.listening_changed.connect(self._on_google_flow_ws_listening_changed)
         self.google_flow_extension_ws.client_connection_changed.connect(self._on_google_flow_ws_client_changed)
         self.google_flow_extension_ws.ping_finished.connect(self._on_google_flow_ws_ping_finished)
@@ -359,6 +368,7 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.google_flow_extension_ws.stop)
+            app.aboutToQuit.connect(self.live.stop)
             app.aboutToQuit.connect(self.google_flow_video_backend.shutdown)
         self._append_log("INFO", f"Proxy phiên hiện tại: {proxy_summary(self.settings)}.")
         self._set_login_state(LOGIN_NOT_CHECKED)
@@ -451,6 +461,12 @@ class MainWindow(QMainWindow):
         self.muse_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
         self.muse_page.open_login_requested.connect(lambda: self._show_muse_login_page(True, True))
         self.muse_page.open_meta_login_requested.connect(lambda: self._show_meta_login_page(True, True))
+        # Mọi tài khoản hết lượt, tool đang chờ: hiện thông báo trên trang tạo video (không thì trông như đang chạy).
+        for lane_index, lane in enumerate(self.muse_lanes, start=1):
+            manager = lane[2]
+            manager.wait_changed.connect(
+                lambda until, account, name=f"Muse {lane_index}": self.muse_page.set_account_wait(name, until, account)
+            )
         self.page_stack.addWidget(self.muse_page)
         self.muse_login_page = self._build_muse_login_page()
         self.page_stack.addWidget(self.muse_login_page)
@@ -634,8 +650,9 @@ class MainWindow(QMainWindow):
         self.video_page_btn = self._sidebar_button("Tạo video VEO3", self._tabler_icon_path("player-play.svg"))
         self.video_page_btn.clicked.connect(self._show_video_page)
         layout.addWidget(self.video_page_btn)
+        self.video_page_btn.setVisible(SHOW_VEO3_MENU)
 
-        self.muse_page_btn = self._sidebar_button("Tạo video Muse/Meta", self._tabler_icon_path("player-play.svg"))
+        self.muse_page_btn = self._sidebar_button("Tạo video Muse", self._tabler_icon_path("player-play.svg"))
         self.muse_page_btn.clicked.connect(self._show_muse_page)
         layout.addWidget(self.muse_page_btn)
 
@@ -666,6 +683,7 @@ class MainWindow(QMainWindow):
         self.google_flow_status_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         google_flow_layout.addWidget(self.google_flow_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(google_flow_wrap)
+        google_flow_wrap.setVisible(SHOW_GOOGLE_FLOW_MENU)
 
         muse_wrap = QFrame()
         muse_wrap.setStyleSheet("background:transparent; border:0;")
@@ -696,6 +714,7 @@ class MainWindow(QMainWindow):
         self.meta_status_dot.setStyleSheet("background:#6f7c91; border-radius:4px;")
         meta_layout.addWidget(self.meta_status_dot, 0, 0, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(meta_wrap)
+        meta_wrap.setVisible(SHOW_META_LOGIN_MENU)
 
         manage_label = QLabel("QUẢN LÝ")
         manage_label.setStyleSheet("background:transparent; color:#6f7c91; font-size:10px; font-weight:900; margin-top:8px;")
@@ -2842,6 +2861,7 @@ class MainWindow(QMainWindow):
         now = datetime.now().strftime("%H:%M:%S")
         self.log_text.append(f"<span style='color:#9aa7bd'>{now}</span> <b style='color:{color}'>{level}</b> {message}")
         self.run_logger.write(level, message)
+        self.live.log.write(level, message)
 
     @staticmethod
     def _candidate_requires_envato_login(candidate: StockCandidate) -> bool:

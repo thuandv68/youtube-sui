@@ -4,9 +4,7 @@ from __future__ import annotations
 
 
 OPENAI_MODEL_OPTIONS = [
-    "gpt-5-nano",
     "gpt-5.4-nano",
-    "gpt-5-mini",
     "gpt-4.1-mini",
     "gpt-5.4-mini",
     "gpt-5.6-luna",
@@ -14,17 +12,15 @@ OPENAI_MODEL_OPTIONS = [
     "gpt-5.6-sol",
 ]
 OPENAI_RECOMMENDED_MODELS = {
-    "gpt-5-nano": "Rẻ nhất, phù hợp khi cần tiết kiệm chi phí.",
-    "gpt-5.4-nano": "Phù hợp các tác vụ ranking/classification gọn.",
-    "gpt-5-mini": "Mặc định khuyên dùng cho tool này.",
+    "gpt-5.4-nano": "Rẻ nhất, phù hợp các tác vụ ranking/classification gọn.",
+    "gpt-5.4-mini": "Mặc định khuyên dùng cho tool này (thay gpt-5-mini đã ngừng 2026-12).",
 }
 OPENAI_MODEL_BADGES = {
-    "gpt-5-nano": ("★ khuyên dùng", OPENAI_RECOMMENDED_MODELS["gpt-5-nano"]),
     "gpt-5.4-nano": ("★ khuyên dùng", OPENAI_RECOMMENDED_MODELS["gpt-5.4-nano"]),
-    "gpt-5-mini": ("★ khuyên dùng", OPENAI_RECOMMENDED_MODELS["gpt-5-mini"]),
+    "gpt-5.4-mini": ("★ khuyên dùng", OPENAI_RECOMMENDED_MODELS["gpt-5.4-mini"]),
     "gpt-5.6-luna": ("mới/khối lượng lớn", "Dòng mới, phù hợp workload lớn cần cân bằng tốc độ và chi phí."),
 }
-DEFAULT_OPENAI_MODEL = "gpt-5-mini"
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
 
 AI_ENGINE_API = "api"
 AI_ENGINE_CODEX_CLI = "codex_cli"

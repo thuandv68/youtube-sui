@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from features.generation.application.chat_video_spec import MUSE_SPEC
 from features.generation.application.muse_runner import MuseRunner
-from features.generation.domain.models import JOB_PENDING, VideoJob
+from features.generation.domain.models import JOB_ERROR, JOB_PENDING, VideoJob
 
 MODE_MUSE = "muse"
 MODE_MUSE2 = "muse2"
@@ -40,6 +40,9 @@ MODE_LABELS = {
 MUSE_LANES = {MODE_MUSE2: 2, MODE_MUSE3: 3}
 # Mỗi luồng sau khởi động lệch thêm chừng này (luồng 2: 8 s, luồng 3: 16 s): các trang không gửi tin/tải video cùng lúc.
 SECOND_LANE_DELAY_MS = 8000
+# Chạy xong cả danh sách mà còn video lỗi: tự tạo lại các video lỗi, tối đa chừng này vòng (lỗi có thể do tài khoản
+# Muse trục trặc lúc tạo, sang tài khoản khác là được).
+MAX_ERROR_ROUNDS = 2
 
 
 class ChatVideoDispatcher(QObject):
@@ -62,6 +65,10 @@ class ChatVideoDispatcher(QObject):
         self.mode = MODE_MUSE
         self._running = False
         self._user_stopped = False
+        # Video của lượt chạy hiện tại (Bắt đầu tạo / Chạy lại) để cuối lượt tạo lại video lỗi; số vòng đã tạo lại.
+        self._run_jobs: list[VideoJob] = []
+        self._error_rounds = 0
+        self._retrying = False
         # Một timer cho mỗi luồng sau luồng đầu (luồng i khởi động sau i × SECOND_LANE_DELAY_MS).
         self._stagger_timers: list[QTimer] = []
         for lane in (1, 2):
@@ -134,6 +141,12 @@ class ChatVideoDispatcher(QObject):
     def enqueue(self, jobs: list[VideoJob], *, allow_resubmit: bool = False) -> int:
         busy = {id(job) for runner in self.all_runners() for job in runner._batch}
         jobs = [job for job in jobs if id(job) not in busy]
+        if not self.running and not self._retrying:
+            # Lượt chạy mới do người dùng bấm: đếm lại vòng tạo lại video lỗi.
+            self._run_jobs = []
+            self._error_rounds = 0
+        known = {id(job) for job in self._run_jobs}
+        self._run_jobs.extend(job for job in jobs if id(job) not in known)
         runners = self.runners()
         self._user_stopped = False
         first_running = runners[0].running
@@ -227,6 +240,30 @@ class ChatVideoDispatcher(QObject):
         if running != self._running:
             self._running = running
             self.running_changed.emit(running)
+            if not running:
+                QTimer.singleShot(0, self._retry_error_round)
+
+    def _retry_error_round(self) -> None:
+        """Hết lượt (không phải do người dùng Dừng, không còn video chờ vì hết tài khoản): tạo lại các video lỗi."""
+        if self.running or self._user_stopped or self._error_rounds >= MAX_ERROR_ROUNDS:
+            return
+        if any(job.status == JOB_PENDING for job in self._run_jobs):
+            # Dừng giữa chừng (vd. hết tài khoản dùng được): chưa phải hết lượt, không tạo lại.
+            return
+        errors = [job for job in self._run_jobs if job.status == JOB_ERROR]
+        if not errors:
+            return
+        self._error_rounds += 1
+        ids = ", ".join(job.asset_id for job in errors[:12]) + (" ..." if len(errors) > 12 else "")
+        self.log_message.emit(
+            "INFO",
+            f"Xong một lượt, còn {len(errors)} video lỗi: tạo lại lần {self._error_rounds}/{MAX_ERROR_ROUNDS} ({ids}).",
+        )
+        self._retrying = True
+        try:
+            self.enqueue(errors, allow_resubmit=True)
+        finally:
+            self._retrying = False
 
 
 def shared_lock_owner() -> str:
