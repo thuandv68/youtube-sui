@@ -45,7 +45,13 @@ const store = () => (window.__ytsMuse = window.__ytsMuse || {});
 const hasDuration = (wrapper) => /\b\d+:\d{2}\b/.test(clean(wrapper.textContent));
 // Ô giữ chỗ (chat-video-placeholder): từ 2026-12-12 Muse có lúc không vẽ được thời lượng trong trình duyệt nhúng
 // (lỗi giải mã, video error 4) dù file mp4 thật vẫn nằm trong trình xem → vẫn phải mở trình xem để tải.
-const isPlaceholder = (wrapper) => Boolean(wrapper.querySelector('[data-testid="chat-video-placeholder"]'));
+// Từ 2026-12-17 có thêm thẻ chỉ có ảnh xem trước (data-hatch-video-poster + <img>, data-hatch-video-ready="false"),
+// không <video>, không thời lượng — video vẫn mở được trong trình xem: coi như ô giữ chỗ.
+const isPlaceholder = (wrapper) => Boolean(
+  wrapper.querySelector('[data-testid="chat-video-placeholder"]') ||
+  wrapper.hasAttribute("data-hatch-video-poster") ||
+  wrapper.querySelector("img")
+);
 // Trình xem media (bấm thẻ video trong chat): [role=dialog] có <video> src blob và nút "Đóng".
 const viewerVideo = () => {
   for (const d of document.querySelectorAll('[role="dialog"]')) {

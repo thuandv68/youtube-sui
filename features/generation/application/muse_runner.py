@@ -129,6 +129,7 @@ PROGRESS_REPLY_RE = re.compile(
     r"\b(đang|sẽ|bắt đầu)\s+(tạo|dựng|render|xử lý)|\b(generating|creating|rendering|working on|will (now )?(create|generate))\b",
     re.IGNORECASE,
 )
+CODES_ONLY_RE = re.compile(r"(\s*\[[A-Za-z0-9_-]+\]\s*)+")
 # Prompt bị từ chối thật (nội dung) thì không gửi lại.
 POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
@@ -704,7 +705,8 @@ class MuseRunner(QObject):
         last = texts[-1]
         if VIDEO_LIMIT_RE.search(last) or QUOTA_REPLY_RE.search(last) or re.search(r"lỗi|error|fail", last, re.IGNORECASE):
             return False
-        return bool(PROGRESS_REPLY_RE.search(last))
+        # Chỉ có các mã "[B012_A013] [B014_A015]" (Muse ghi mã trước, thẻ video hiện sau) cũng là chưa xong.
+        return bool(PROGRESS_REPLY_RE.search(last) or CODES_ONLY_RE.fullmatch(last))
 
     def _handle_region_block(self, batch: list[VideoJob], texts: list[str], data: dict[str, Any]) -> bool:
         """Muse báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: trả batch về hàng đợi, đổi tài khoản ngay."""
