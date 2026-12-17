@@ -122,6 +122,13 @@ REGION_BLOCK_RE = re.compile(
 )
 # Mỗi prompt bị trả về vì hạn chế khu vực tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
 MAX_REGION_RETRIES = 6
+# Muse trả lời bằng câu báo tiến độ ("Đang tạo 3 video.") rồi hết bận, thẻ video hiện sau đó (17/12/2026: tool
+# tưởng đã trả lời xong không có video, bỏ đoạn chat, trong khi 3 video vẫn ra sau đó). Câu trả lời mới nhất là câu
+# báo tiến độ và chưa có thẻ video nào → chưa xong: chờ tiếp (tải lại đoạn chat khi đứng yên, timeout batch vẫn áp dụng).
+PROGRESS_REPLY_RE = re.compile(
+    r"\b(đang|sẽ|bắt đầu)\s+(tạo|dựng|render|xử lý)|\b(generating|creating|rendering|working on|will (now )?(create|generate))\b",
+    re.IGNORECASE,
+)
 # Prompt bị từ chối thật (nội dung) thì không gửi lại.
 POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
@@ -676,7 +683,11 @@ class MuseRunner(QObject):
             self._settle_count = 0
         else:
             self._settle_count += 1
-        settled = self._settle_count >= SETTLE_POLLS and all(v.get("has_src") for v in videos)
+        settled = (
+            self._settle_count >= SETTLE_POLLS
+            and all(v.get("has_src") for v in videos)
+            and not self._still_generating(texts, videos)
+        )
         if not self._batch_mode:
             self._resolve_single(batch[0], videos, settled)
             return
@@ -684,6 +695,16 @@ class MuseRunner(QObject):
         all_ready = all(match[job.asset_id]["video"] is not None and match[job.asset_id]["has_src"] for job in batch)
         if (all_ready and not busy) or settled:
             self._resolve_batch(batch, match)
+
+    @staticmethod
+    def _still_generating(texts: list[str], videos: list[dict[str, Any]]) -> bool:
+        """Chưa có thẻ video nào và câu trả lời mới nhất chỉ báo "đang tạo" (không kèm lỗi/hết lượt)."""
+        if videos or not texts:
+            return False
+        last = texts[-1]
+        if VIDEO_LIMIT_RE.search(last) or QUOTA_REPLY_RE.search(last) or re.search(r"lỗi|error|fail", last, re.IGNORECASE):
+            return False
+        return bool(PROGRESS_REPLY_RE.search(last))
 
     def _handle_region_block(self, batch: list[VideoJob], texts: list[str], data: dict[str, Any]) -> bool:
         """Muse báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: trả batch về hàng đợi, đổi tài khoản ngay."""
