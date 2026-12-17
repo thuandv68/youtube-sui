@@ -137,6 +137,7 @@ class MuseOtpLogin(QObject):
         self.deadline = 0.0
         self.done = False
         self.cancelled = False
+        self.page_loaded = False
         self.old_otp: tuple[str, str] | None = None  # (mã, receivedAt) trước khi bấm Continue
         self.email_sent_at = 0.0
         self.email_attempts = 0
@@ -164,14 +165,30 @@ class MuseOtpLogin(QObject):
         self.old_otp = (code, stamp) if not error else ("", "")
         if error:
             self.log(f"chưa đọc được link OTP trước khi đăng nhập: {error}")
-        self.client.page.load(QUrl(MuseClient.HOME_URL))
-        self.timer.start(TICK_MS * 2)
+        # Chỉ dò sau khi muse.ai tải xong: dò sớm sẽ đọc trang cũ (vd. đoạn chat còn đăng nhập trước khi xóa phiên)
+        # và tưởng đã đăng nhập (lỗi gặp 2026-12-17).
+        page = self.client.page
+
+        def loaded(_ok: bool) -> None:
+            try:
+                page.loadFinished.disconnect(loaded)
+            except (RuntimeError, TypeError):
+                pass
+            self.page_loaded = True
+            self._next(TICK_MS)
+
+        page.loadFinished.connect(loaded)
+        page.load(QUrl(MuseClient.HOME_URL))
+        self._next(TICK_MS * 2)  # chưa tải xong thì _tick chờ tiếp; quá hạn thì báo lỗi
 
     def _tick(self) -> None:
         if self.done:
             return
         if time.time() > self.deadline:
             self._finish(False, f"Quá {LOGIN_TIMEOUT_SEC}s chưa đăng nhập xong (bước {self.last_stage or '?'})")
+            return
+        if not self.page_loaded or self.client.page.isLoading():
+            self._next()
             return
         self.client.run(_PROBE_JS, self._on_probe)
 
