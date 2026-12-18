@@ -386,7 +386,7 @@ class MuseAccountsPanel(QWidget):
             self.list.doItemsLayout()
             self.list.verticalScrollBar().setValue(scroll)
         self.summary_label.setText(self._summary(len(store.accounts)))
-        self.check_btn.setEnabled(not self.manager.busy)
+        self.check_btn.setEnabled(not self._any_busy())
 
     def _row_tooltip(self, account, today: str, now: float) -> str:
         lines = [account.name, self._tooltip(account), f"Hôm nay: {account.videos_on(today)} video"]
@@ -534,11 +534,15 @@ class MuseAccountsPanel(QWidget):
 
     # ---------- lệnh ----------
 
+    def _any_busy(self) -> bool:
+        """Luồng nào cũng đang kiểm tra tài khoản (Kiểm tra tất cả chia nhiều luồng)."""
+        return self.manager.busy or any(lane.busy for _, lane in self.extra_lanes)
+
     def _blocked(self) -> bool:
         if self.is_generating():
             QMessageBox.information(self, f"Tài khoản {self.PROVIDER}", f"Đang tạo video {self.PROVIDER}. Dừng hàng đợi trước khi đổi tài khoản.")
             return True
-        if self.manager.busy:
+        if self._any_busy():
             QMessageBox.information(self, f"Tài khoản {self.PROVIDER}", "Đang kiểm tra các tài khoản, chờ xong rồi thử lại.")
             return True
         return False
@@ -635,9 +639,25 @@ class MuseAccountsPanel(QWidget):
         self.manager.check_current(lambda account, error: self._report(account, error))
 
     def _check_all(self, ids: list[str] | None = None) -> None:
+        """`ids` None = nút Kiểm tra tất cả: chỉ các tài khoản đang tick (đang xoay vòng)."""
         if self._blocked() or not self.manager.store.accounts:
             return
+        if ids is None:
+            ids = [
+                a.id for a in self.manager.store.accounts
+                if getattr(a, "enabled", True) or not self.ROTATION_PICK
+            ]
+        if not ids:
+            return
         self.check_btn.setEnabled(False)
+        lanes = [self.manager, *(lane for _, lane in self.extra_lanes if not lane.busy)]
+        if len(lanes) > 1 and len(ids) > 1 and hasattr(type(self.manager), "check_parallel"):
+            # Không tạo video (đã chặn ở _blocked): chia cho các luồng Muse, mỗi luồng một trang riêng.
+            self.manager.log_message.emit(
+                "INFO", f"Kiểm tra {len(ids)} tài khoản {self.PROVIDER} bằng {min(len(lanes), len(ids))} luồng song song."
+            )
+            type(self.manager).check_parallel(lanes[: len(ids)], ids, self.refresh)
+            return
         self.manager.check_all(self.refresh, ids=ids)
 
     def _report(self, account: MuseAccount | None, error: str) -> None:

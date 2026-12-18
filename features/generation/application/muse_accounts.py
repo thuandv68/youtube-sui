@@ -527,6 +527,46 @@ class MuseAccountManager(QObject):
 
         step()
 
+    @staticmethod
+    def check_parallel(
+        managers: "list[MuseAccountManager]", ids: list[str], done: Callable[[], None] | None = None
+    ) -> None:
+        """Kiểm tra hạn mức `ids` bằng nhiều luồng cùng lúc (mỗi luồng một trang Muse riêng), chỉ dùng khi không tạo video.
+
+        Các luồng lấy chung một hàng đợi nên mỗi tài khoản chỉ một luồng mở; xong luồng nào quay về tài khoản ban đầu
+        của luồng đó. ~40 tài khoản: ~5 phút một luồng → <2 phút ba luồng.
+        """
+        workers = [m for m in managers if not m.busy]
+        if not workers:
+            return
+        store = workers[0].store
+        queue = [i for i in ids if store.get(i) is not None]
+        left = {"n": len(workers)}
+
+        def finish(manager: "MuseAccountManager", start_id: str) -> None:
+            if start_id and store.get(start_id) is not None and manager.current_id != start_id:
+                manager.switch_to(start_id)
+            manager.busy = False
+            left["n"] -= 1
+            if left["n"] == 0:
+                workers[0].accounts_changed.emit()
+                if done:
+                    done()
+
+        def step(manager: "MuseAccountManager", start_id: str) -> None:
+            while queue and store.get(queue[0]) is None:
+                queue.pop(0)
+            if not queue:
+                finish(manager, start_id)
+                return
+            manager.switch_to(queue.pop(0))
+            manager.check_current(lambda account, error: step(manager, start_id))
+
+        for manager in workers:
+            manager.busy = True
+        for manager in workers:
+            step(manager, manager.current_id)
+
     def assign_idle(self) -> None:
         """Lúc không tạo video: luồng 2/3 chưa có tài khoản hoặc trùng tài khoản luồng ưu tiên hơn → nhận sẵn tài khoản
         khác, để tab Muse 2/3 mở được ngay (không chờ tới lúc bấm Bắt đầu tạo)."""
