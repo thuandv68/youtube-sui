@@ -275,7 +275,11 @@ def start_download_js(key: str, index: int, token: str, asset_id: str = "") -> s
 // Chọn thẻ theo mã trong nhãn trước (2026-12-13, 1213_cfk): sau khi tải lại đoạn chat, phần trả lời có thể lẫn thẻ của
 // batch trước trong cùng đoạn chat → lấy theo vị trí bấm nhầm thẻ (ô giữ chỗ chưa có video, hoặc vượt số thẻ).
 const byLabel = assetId ? [...document.querySelectorAll('[data-message-item="true"] [data-hatch-video-wrapper]')]
-  .filter((w) => (w.getAttribute("aria-label") || "").includes("[" + assetId + "]")) : [];
+  // Nhãn thẻ ghi "[mã]" hoặc tên file "Mở video có hoạt ảnh B004_A005.mp4" (18/12/2026).
+  .filter((w) => {
+    const label = w.getAttribute("aria-label") || "";
+    return label.includes("[" + assetId + "]") || new RegExp("(^|[^A-Za-z0-9])" + assetId + "\\.(mp4|webm|mov)\\b", "i").test(label);
+  }) : [];
 let wrapper = byLabel.length ? byLabel[byLabel.length - 1] : null;
 if (!wrapper) {
   const matches = userMatches(key);
