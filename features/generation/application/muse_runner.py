@@ -78,6 +78,11 @@ RECOVER_BUSY_SEC = 600
 # Muse hết bận mà câu trả lời đứng yên chừng này lần poll thì coi là đã trả lời xong
 # (vd. chỉ báo lỗi bằng chữ, không có video): báo lỗi ngay thay vì chờ hết timeout.
 SETTLE_POLLS = 4
+# Muse tạo từng video một trong batch và rảnh một lúc giữa hai video (18/12/2026: "[B004] [B005] [B006]", ra B006,
+# hết bận ~20 s, B004 ra ~1 phút sau — tool đã chốt batch, báo B004/B005 lỗi oan, video B004 rơi sang batch sau).
+# Còn mã chưa có video mà Muse không ghi chữ gì cho mã đó (không báo lỗi/từ chối) thì chờ trạng thái đứng yên
+# chừng này giây rồi mới chốt (nhỏ hơn STALE_RELOAD_SECONDS).
+MISSING_GRACE_SECONDS = 240
 # Gửi lỗi liên tiếp (mất đăng nhập, Muse không nhận tin...) thì dừng hàng đợi.
 MAX_SEND_FAILURES = 3
 # Tin hiện trong chat ngay khi bấm Gửi nhưng có thể kẹt "Vẫn đang gửi" (mất kết nối): sau chừng này giây
@@ -257,6 +262,7 @@ class MuseRunner(QObject):
         self._last_reply = ""
         self._settle_sig = ""
         self._settle_count = 0
+        self._grace_logged = False
         # Chỉ poll sau khi Muse xác nhận đã nhận tin: tránh bắt nhầm video của lần gửi cùng prompt trước đó.
         self._sent = False
         self._sent_at = 0.0
@@ -593,6 +599,7 @@ class MuseRunner(QObject):
         self._last_reply = ""
         self._settle_sig = ""
         self._settle_count = 0
+        self._grace_logged = False
         self._sent = False
         self._acked = False
         self._poll_state = ""
@@ -762,8 +769,33 @@ class MuseRunner(QObject):
             return
         match = self.spec.match(seq, [job.asset_id for job in batch])
         all_ready = all(match[job.asset_id]["video"] is not None and match[job.asset_id]["has_src"] for job in batch)
+        if settled and not all_ready and self._awaiting_more(batch, match, texts):
+            return
         if (all_ready and not busy) or settled:
             self._resolve_batch(batch, match)
+
+    def _awaiting_more(self, batch: list[VideoJob], match: dict[str, dict[str, Any]], texts: list[str]) -> bool:
+        """Đã có video cho một phần batch, các mã còn lại chưa có video lẫn chữ nào: Muse có thể đang tạo video kế
+        tiếp (rảnh giữa hai video). Chờ tới MISSING_GRACE_SECONDS kể từ lần trạng thái đổi gần nhất."""
+        if not any(match[job.asset_id]["video"] is not None for job in batch):
+            return False
+        joined = " ".join(texts)
+        if VIDEO_LIMIT_RE.search(joined) or QUOTA_REPLY_RE.search(joined) or POLICY_NOTE_RE.search(joined):
+            return False
+        missing = [job for job in batch if match[job.asset_id]["video"] is None]
+        if not missing or any(match[job.asset_id]["note"] or match[job.asset_id]["conflict"] for job in missing):
+            return False
+        waited = time.time() - self._state_since
+        if waited >= MISSING_GRACE_SECONDS:
+            return False
+        if not self._grace_logged:
+            self._grace_logged = True
+            self._log(
+                "INFO",
+                f"{self.spec.name} chưa trả video cho {', '.join(job.asset_id for job in missing)}: "
+                f"chờ thêm tối đa {MISSING_GRACE_SECONDS // 60} phút (Muse tạo từng video một).",
+            )
+        return True
 
     @staticmethod
     def _still_generating(texts: list[str], videos: list[dict[str, Any]]) -> bool:
