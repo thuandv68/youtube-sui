@@ -20,6 +20,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from features.generation.application.chat_video_spec import MUSE_SPEC
 from features.generation.application.muse_runner import MuseRunner
 from features.generation.domain.models import JOB_ERROR, JOB_PENDING, VideoJob
+from features.generation.project.csv_loader import video_path_for
+from features.generation.project.job_store import load_chat_inflight, save_chat_inflight
 
 MODE_MUSE = "muse"
 MODE_MUSE2 = "muse2"
@@ -139,12 +141,14 @@ class ChatVideoDispatcher(QObject):
         self.muse._diag(message)
 
     def enqueue(self, jobs: list[VideoJob], *, allow_resubmit: bool = False) -> int:
-        busy = {id(job) for runner in self.all_runners() for job in runner._batch}
+        busy = {id(job) for runner in self.all_runners() for job in runner._batch + runner._recover_jobs}
         jobs = [job for job in jobs if id(job) not in busy]
         if not self.running and not self._retrying:
             # Lượt chạy mới do người dùng bấm: đếm lại vòng tạo lại video lỗi.
             self._run_jobs = []
             self._error_rounds = 0
+            # Lần trước app tắt đột ngột khi còn batch đang chờ: lấy video từ đoạn chat cũ thay vì gửi lại.
+            jobs = self._recover_inflight(jobs)
         known = {id(job) for job in self._run_jobs}
         self._run_jobs.extend(job for job in jobs if id(job) not in known)
         runners = self.runners()
@@ -166,6 +170,44 @@ class ChatVideoDispatcher(QObject):
                     self._stagger_timers[lane - 1].start(SECOND_LANE_DELAY_MS * lane)
         self._sync_running()
         return added
+
+    def _recover_inflight(self, jobs: list[VideoJob]) -> list[VideoJob]:
+        """Giao batch còn chờ của lần chạy trước (app crash) cho luồng đang đăng nhập đúng tài khoản đã gửi batch đó.
+
+        Đoạn chat Muse thuộc riêng một tài khoản, nên ghép theo tài khoản (luồng có thể đã đổi chỗ tài khoản);
+        bản ghi không có tài khoản thì ghép theo tên luồng. Trả về các job còn lại cho hàng đợi thường.
+        """
+        csv_path = self.muse.csv_path
+        if csv_path is None:
+            return jobs
+        try:
+            records = load_chat_inflight(csv_path)
+        except OSError:
+            return jobs
+        if not records:
+            return jobs
+        by_id = {job.asset_id: job for job in jobs}
+        claimed: set[str] = set()
+        for runner in self.runners():
+            account = runner.account_id()
+            for lane, record in list(records.items()):
+                owner = str(record.get("account_id") or "")
+                if (owner and owner != account) or (not owner and lane != runner.spec.name):
+                    continue
+                records.pop(lane)
+                save_chat_inflight(csv_path, lane, None)
+                mine = [
+                    by_id[aid] for aid in (str(i) for i in record.get("ids") or [])
+                    if aid in by_id and aid not in claimed and not video_path_for(csv_path, aid).is_file()
+                ]
+                if not mine or not str(record.get("chat_url") or ""):
+                    continue
+                claimed.update(job.asset_id for job in mine)
+                runner.recover(record, mine)
+                break
+        for lane, record in records.items():
+            self.diag(f"batch chờ của {lane} (tài khoản {record.get('account_id')}) không luồng nào đang dùng tài khoản đó: bỏ qua")
+        return [job for job in jobs if job.asset_id not in claimed]
 
     def _start_staggered(self, lane: int) -> None:
         if self._user_stopped:

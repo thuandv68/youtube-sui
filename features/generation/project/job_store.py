@@ -116,6 +116,46 @@ def save_inflight(csv_path: str | Path, jobs: dict[str, dict]) -> None:
     _write_json_atomic(path, {"csv_path": str(Path(csv_path).resolve()), "jobs": jobs})
 
 
+# ---------- batch Muse/Meta đã gửi, chưa tải về (lấy lại từ đoạn chat sau khi app crash) ----------
+
+# Bản ghi cũ hơn mức này bỏ qua (đoạn chat có thể đã bị xoá / video hết hạn).
+CHAT_INFLIGHT_MAX_AGE_SEC = 3 * 86400
+
+
+def chat_inflight_path(csv_path: str | Path) -> Path:
+    return recovery_dir() / f"chat_inflight_{_csv_key(csv_path)}.json"
+
+
+def load_chat_inflight(csv_path: str | Path, now: float | None = None) -> dict[str, dict]:
+    """Tên luồng (Muse 1, Muse 2, Meta AI...) -> {chat_url, key, batch_mode, ids, account_id, sent_at}."""
+    try:
+        data = json.loads(chat_inflight_path(csv_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    lanes = data.get("lanes") if isinstance(data, dict) else None
+    if not isinstance(lanes, dict):
+        return {}
+    now = time.time() if now is None else now
+    return {
+        lane: rec for lane, rec in lanes.items()
+        if isinstance(rec, dict) and now - float(rec.get("sent_at") or 0) <= CHAT_INFLIGHT_MAX_AGE_SEC
+    }
+
+
+def save_chat_inflight(csv_path: str | Path, lane: str, record: dict | None) -> None:
+    """Ghi (record) hoặc xoá (None) batch đang chờ của một luồng; các luồng khác giữ nguyên."""
+    lanes = load_chat_inflight(csv_path)
+    if record:
+        lanes[lane] = record
+    else:
+        lanes.pop(lane, None)
+    path = chat_inflight_path(csv_path)
+    if not lanes:
+        _unlink(path)
+        return
+    _write_json_atomic(path, {"csv_path": str(Path(csv_path).resolve()), "lanes": lanes})
+
+
 # ---------- hàng đợi chưa gửi (khôi phục sau khi app bị đóng/crash) ----------
 
 def queue_path(csv_path: str | Path) -> Path:

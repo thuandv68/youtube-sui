@@ -58,9 +58,21 @@ from features.generation.domain.muse import (
     set_aspect,
 )
 from features.generation.project.csv_loader import output_dir_for_csv, video_path_for
-from features.generation.project.job_store import acquire_run_lock, refresh_run_lock, release_run_lock
+from features.generation.project.job_store import (
+    acquire_run_lock,
+    load_chat_inflight,
+    refresh_run_lock,
+    release_run_lock,
+    save_chat_inflight,
+)
 
 POLL_INTERVAL_MS = 5000
+# Lấy lại video từ đoạn chat của batch đang chờ khi app tắt đột ngột (18/12/2026: crash native trong QtWebEngine,
+# 5 video đã tạo xong trên Muse nhưng chưa tải về). Đọc đoạn chat tối đa chừng này lần, mỗi lần cách nhau chừng này ms;
+# Muse còn đang tạo thì chờ tối đa RECOVER_BUSY_SEC.
+RECOVER_POLLS = 6
+RECOVER_POLL_MS = 4000
+RECOVER_BUSY_SEC = 600
 # Nghỉ giữa hai tin (ChatVideoSpec.rest_ms) và số video mỗi đoạn chat (ChatVideoSpec.videos_per_chat):
 # mỗi lần Bắt đầu tạo mở đoạn chat mới, gửi đủ số video thì mở đoạn chat khác.
 # Muse hết bận mà câu trả lời đứng yên chừng này lần poll thì coi là đã trả lời xong
@@ -277,6 +289,12 @@ class MuseRunner(QObject):
         # Hai runner chung CSV dùng chung chủ khóa (không chặn nhau).
         self._lock_owner = lock_owner or f"muse-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self._lock_held = False
+        # Đang lấy lại video từ đoạn chat cũ (sau crash): không gửi tin mới cho tới khi xong.
+        self._recovering = False
+        self._recover_cancelled = False
+        self._recover_jobs: list[VideoJob] = []
+        # Bản ghi batch đang chờ đã ghi ra đĩa lần cuối (tránh ghi lại khi không đổi).
+        self._inflight_sig = ""
         self.logger = logger or VideoLogger()
         self._diag_prefix = spec.name.lower().replace(" ", "")
         self._poll_timer = QTimer(self)
@@ -331,6 +349,8 @@ class MuseRunner(QObject):
         return True
 
     def stop(self) -> None:
+        if self._recovering:
+            self._recover_cancelled = True
         if not self.running:
             return
         self.stopping = True
@@ -438,7 +458,7 @@ class MuseRunner(QObject):
 
     @_guarded
     def _next(self) -> None:
-        if self._batch or self._gating:
+        if self._batch or self._gating or self._recovering:
             return
         if not self.stopping:
             self._drop_existing()
@@ -641,6 +661,7 @@ class MuseRunner(QObject):
             self._sent_at = time.time()
             self._state_since = self._sent_at
             self._diag(f"{self.spec.name} đã nhận tin {', '.join(job.asset_id for job in batch)}")
+            self._sync_inflight()
             return
         self._send_failures += 1
         for job in list(batch):
@@ -675,6 +696,8 @@ class MuseRunner(QObject):
         self._polling = False
         if batch is not self._batch or self._downloads or self._downloading or self._viewer_waiting:
             return
+        # URL đoạn chat chỉ có sau khi Muse tạo thread (/thread/new → /thread/<uuid>): cập nhật bản ghi khôi phục.
+        self._sync_inflight()
         if error or not (result or {}).get("ok"):
             self._diag(f"poll {self._batch_ids()} lỗi: {error or compact(result)}")
             self._reload_if_stale()
@@ -1138,6 +1161,7 @@ class MuseRunner(QObject):
         job.finished_at = time.time()
         if job in self._batch:
             self._batch.remove(job)
+            self._sync_inflight()
         self._quota_retries = 0
         self.job_changed.emit(job)
         self.video_saved.emit()
@@ -1147,12 +1171,174 @@ class MuseRunner(QObject):
             f"{round(len(payload) / 1_048_576, 1)} MB",
         )
 
+    # ---------- khôi phục sau khi app tắt đột ngột ----------
+
+    def account_id(self) -> str:
+        """Tài khoản luồng này đang dùng (bộ quản lý tài khoản gắn qua account_gate); "" khi không có."""
+        manager = getattr(self.account_gate, "__self__", None)
+        return str(getattr(manager, "current_id", "") or "")
+
+    def _sync_inflight(self) -> None:
+        """Ghi ra đĩa batch đã gửi mà chưa tải về (đoạn chat + mã), xoá khi batch xong.
+
+        App crash giữa chừng thì lần Bắt đầu tạo sau mở lại đúng đoạn chat đó lấy video (recover), không gửi lại.
+        """
+        if self.csv_path is None:
+            return
+        chat_url = str(getattr(self.client, "chat_url", "") or "")
+        record: dict[str, Any] | None = None
+        if self._batch and self._sent and chat_url and not chat_url.rstrip("/").endswith("/new"):
+            record = {
+                "chat_url": chat_url,
+                "key": self._key,
+                "batch_mode": self._batch_mode,
+                "ids": [job.asset_id for job in self._batch],
+                "account_id": self.account_id(),
+                "sent_at": self._sent_at,
+            }
+        sig = json.dumps(record, sort_keys=True) if record else ""
+        if sig == self._inflight_sig:
+            return
+        self._inflight_sig = sig
+        try:
+            save_chat_inflight(self.csv_path, self.spec.name, record)
+        except OSError as exc:
+            self._diag(f"không ghi được bản ghi batch đang chờ: {exc!r}")
+
+    def recover(self, record: dict[str, Any], jobs: list[VideoJob]) -> None:
+        """Lấy video của batch gửi trước khi app tắt đột ngột: mở lại đoạn chat cũ, tải video đã có.
+
+        `jobs` (chưa có file) đã được bộ điều phối rút khỏi hàng đợi; mã nào không lấy được thì trả về đầu hàng đợi
+        để tạo lại như thường. Trong lúc lấy, luồng không gửi tin mới.
+        """
+        if self.csv_path is None or not jobs or not hasattr(self.client, "open_chat"):
+            return
+        self._recovering = True
+        self._recover_cancelled = False
+        self._recover_jobs = list(jobs)
+        for job in jobs:
+            job.status = JOB_DOWNLOADING
+            job.error = ""
+            self.job_changed.emit(job)
+        ids = ", ".join(job.asset_id for job in jobs)
+        self._log(
+            "INFO",
+            f"{self.spec.name}: lần trước app tắt khi đang chờ {ids} — mở lại đoạn chat cũ để tải video đã tạo, "
+            "không gửi lại (không tốn hạn mức).",
+        )
+        self._diag(f"khôi phục batch: {compact(record)}")
+        url = str(record.get("chat_url") or "")
+        self.client.open_chat(url, lambda ok, message: self._on_recover_ready(record, jobs, ok, message))
+
+    @_guarded
+    def _on_recover_ready(self, record: dict[str, Any], jobs: list[VideoJob], ok: bool, message: str) -> None:
+        if not ok or self._recover_cancelled:
+            self._recover_done(jobs, f"không mở được đoạn chat cũ ({message})" if not ok else "")
+            return
+        QTimer.singleShot(RECOVER_POLL_MS, lambda: self._recover_poll(record, jobs, 1, time.time()))
+
+    def _recover_poll(self, record: dict[str, Any], jobs: list[VideoJob], attempt: int, since: float) -> None:
+        self.client.poll(
+            str(record.get("key") or ""),
+            lambda result, error: self._on_recover_poll(record, jobs, attempt, since, result, error),
+        )
+
+    @_guarded
+    def _on_recover_poll(
+        self, record: dict[str, Any], jobs: list[VideoJob], attempt: int, since: float,
+        result: dict[str, Any] | None, error: str,
+    ) -> None:
+        if self._recover_cancelled:
+            self._recover_done(jobs, "")
+            return
+        data = ((result or {}).get("data") or {}) if not error and (result or {}).get("ok") else {}
+        seq = [item for item in data.get("seq") or [] if isinstance(item, dict)]
+        ready: dict[str, int] = {}
+        if record.get("batch_mode"):
+            all_ids = [str(i) for i in record.get("ids") or []]
+            for job in jobs:
+                if job.asset_id not in all_ids:
+                    all_ids.append(job.asset_id)
+            match = self.spec.match(seq, all_ids)
+            for job in jobs:
+                slot = match.get(job.asset_id) or {}
+                if slot.get("video") is not None and slot.get("has_src") and not slot.get("conflict"):
+                    ready[job.asset_id] = int(slot["video"])
+        else:
+            video = next((item for item in seq if "video" in item and item.get("has_src")), None)
+            if video is not None:
+                ready[jobs[0].asset_id] = int(video["video"])
+        busy = bool(data.get("busy"))
+        waiting = len(ready) < len(jobs) and (
+            attempt < RECOVER_POLLS or (busy and time.time() - since < RECOVER_BUSY_SEC)
+        )
+        if waiting:
+            QTimer.singleShot(RECOVER_POLL_MS, lambda: self._recover_poll(record, jobs, attempt + 1, since))
+            return
+        self._diag(f"khôi phục: đoạn chat có video cho {sorted(ready)} / {[j.asset_id for j in jobs]}")
+        found = [job for job in jobs if job.asset_id in ready]
+        missing = [job for job in jobs if job.asset_id not in ready]
+        self._recover_download(str(record.get("key") or ""), found, ready, missing)
+
+    def _recover_download(
+        self, key: str, todo: list[VideoJob], ready: dict[str, int], missing: list[VideoJob]
+    ) -> None:
+        if not todo or self._recover_cancelled:
+            self._recover_done(missing + todo, "")
+            return
+        job, rest = todo[0], todo[1:]
+
+        def on_downloaded(payload: bytes | None, error: str, info: dict[str, Any]) -> None:
+            self._on_recover_downloaded(key, job, rest, ready, missing, payload, error, info)
+
+        self.client.download_video(key, ready[job.asset_id], on_downloaded, asset_id=job.asset_id)
+
+    @_guarded
+    def _on_recover_downloaded(
+        self, key: str, job: VideoJob, rest: list[VideoJob], ready: dict[str, int], missing: list[VideoJob],
+        payload: bytes | None, error: str, info: dict[str, Any],
+    ) -> None:
+        try:
+            if error or not payload or not inspect_mp4(payload).get("ok"):
+                self._diag(f"khôi phục {job.asset_id}: tải lỗi error={error!r} bytes={len(payload or b'')}")
+                missing.append(job)
+            else:
+                self._save_video(job, payload, "", info)
+        finally:
+            self._recover_download(key, rest, ready, missing)
+
+    def _recover_done(self, leftover: list[VideoJob], reason: str) -> None:
+        self._recovering = False
+        self._recover_jobs = []
+        cancelled = self._recover_cancelled
+        self._recover_cancelled = False
+        if leftover:
+            ids = ", ".join(job.asset_id for job in leftover)
+            why = f" ({reason})" if reason else ""
+            self._log("WARN", f"{self.spec.name}: không lấy lại được {ids} từ đoạn chat cũ{why} — đưa về hàng đợi để tạo lại.")
+            for job in leftover:
+                job.status = JOB_PENDING
+                job.started_at = 0.0
+            if not cancelled:
+                self._queue[:0] = leftover
+            for job in leftover:
+                self.job_changed.emit(job)
+        else:
+            self._log("INFO", f"{self.spec.name}: đã lấy lại đủ video từ đoạn chat cũ.")
+        # Đoạn chat cũ không dùng để gửi tiếp.
+        self._chat_sent = -1
+        if self.running:
+            self._next()
+        elif not cancelled and self._queue:
+            self.resume()
+
     # ---------- trạng thái ----------
 
     def _batch_ids(self) -> str:
         return ", ".join(job.asset_id for job in self._batch)
 
     def _schedule_next(self) -> None:
+        self._sync_inflight()
         if self.stopping or not self._queue:
             self._finish_if_idle()
             return
@@ -1164,11 +1350,12 @@ class MuseRunner(QObject):
         job.finished_at = time.time()
         if job in self._batch:
             self._batch.remove(job)
+            self._sync_inflight()
         self.job_changed.emit(job)
         self._log("ERROR", f"Lỗi {job.asset_id}: {message}")
 
     def _finish_if_idle(self) -> None:
-        if not self.running or self._batch:
+        if not self.running or self._batch or self._recovering:
             return
         if self._queue and not self.stopping:
             return

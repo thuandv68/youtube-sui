@@ -209,6 +209,18 @@ class MuseClient(QObject):
         self._load_and_wait(QUrl(self.NEW_CHAT_URL))
         self._ready_timer.start(READY_INTERVAL_MS)
 
+    def open_chat(self, url: str, callback: Callable[[bool, str], None]) -> None:
+        """Mở lại một đoạn chat đã có (vd. batch gửi trước khi app crash); callback(ok, message) khi trang sẵn sàng."""
+        self._keep_visible()
+        self._ready_waiters.append(callback)
+        self._ready_timer.stop()
+        self.chat_url = url
+        self._expect_path = QUrl(url).path()
+        self._set_state(MUSE_LOADING, "Đang mở lại đoạn chat cũ...")
+        self._ready_deadline = time.time() + READY_TIMEOUT_SEC
+        self._load_and_wait(QUrl(url))
+        self._ready_timer.start(READY_INTERVAL_MS)
+
     def _load_and_wait(self, url: QUrl) -> None:
         """Tải URL; trang chỉ được coi là sẵn sàng sau loadFinished của CHÍNH lần tải này.
 
