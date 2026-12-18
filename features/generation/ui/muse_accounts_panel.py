@@ -282,7 +282,7 @@ class MuseAccountsPanel(QWidget):
         title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:14px; font-weight:700;")
         head.addWidget(title, 1)
         self.check_btn = self._icon_button("refresh.svg", f"Kiểm tra tất cả ({self.CHECK_LABEL.lower()} từng tài khoản)")
-        self.check_btn.clicked.connect(self._check_all)
+        self.check_btn.clicked.connect(lambda: self._check_all())
         head.addWidget(self.check_btn)
         if self.QUICK_ADD:
             bulk_btn = self._icon_button("list-details.svg", "Thêm nhanh: dán dòng tài khoản (email | link OTP | hatch_sess), một hoặc nhiều dòng")
@@ -582,8 +582,9 @@ class MuseAccountsPanel(QWidget):
             return
         if len(ids) == 1:
             self._check_one(ids[0])
-        else:
-            self._check_all()
+        elif ids:
+            # Chỉ kiểm tra tài khoản vừa thêm/cập nhật, không đổi lần lượt qua mọi tài khoản cũ.
+            self._check_all(ids)
 
     def _update_cookie(self, account_id: str) -> None:
         account = self.manager.store.get(account_id)
@@ -633,11 +634,11 @@ class MuseAccountsPanel(QWidget):
         self.manager.switch_to(account_id)
         self.manager.check_current(lambda account, error: self._report(account, error))
 
-    def _check_all(self) -> None:
+    def _check_all(self, ids: list[str] | None = None) -> None:
         if self._blocked() or not self.manager.store.accounts:
             return
         self.check_btn.setEnabled(False)
-        self.manager.check_all(self.refresh)
+        self.manager.check_all(self.refresh, ids=ids)
 
     def _report(self, account: MuseAccount | None, error: str) -> None:
         if error and account is not None:

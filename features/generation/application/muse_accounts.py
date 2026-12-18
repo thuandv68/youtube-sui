@@ -500,13 +500,16 @@ class MuseAccountManager(QObject):
             return
         self.check_current(lambda account, error: None)
 
-    def check_all(self, done: Callable[[], None] | None = None) -> None:
-        """Lần lượt mở từng tài khoản đọc hạn mức, xong quay về tài khoản ban đầu."""
+    def check_all(self, done: Callable[[], None] | None = None, ids: list[str] | None = None) -> None:
+        """Lần lượt mở từng tài khoản đọc hạn mức, xong quay về tài khoản ban đầu.
+
+        `ids`: chỉ kiểm tra các tài khoản này (vd. vừa Thêm nhanh); None = mọi tài khoản.
+        """
         if self.busy:
             return
         self.busy = True
         start_id = self.current_id
-        queue = [a.id for a in self.store.accounts]
+        queue = [a.id for a in self.store.accounts if ids is None or a.id in ids]
 
         def step() -> None:
             while queue and self.store.get(queue[0]) is None:
