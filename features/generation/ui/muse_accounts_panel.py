@@ -346,9 +346,13 @@ class MuseAccountsPanel(QWidget):
         today = time.strftime("%Y-%m-%d")
         selected = self._selected_id()
         scroll = self.list.verticalScrollBar().value()
-        self.list.clear()
+        # Cùng danh sách tài khoản (tick/bỏ tick, đổi trạng thái): sửa dữ liệu từng dòng tại chỗ, không clear(),
+        # để danh sách không nhảy lên đầu. Chỉ dựng lại khi thêm/xoá/đổi thứ tự.
+        same_rows = [self.list.item(i).data(ID_ROLE) for i in range(self.list.count())] == [a.id for a in store.accounts]
+        if not same_rows:
+            self.list.clear()
         lane_ids = self.lane_ids()
-        for account in store.accounts:
+        for row, account in enumerate(store.accounts):
             lane = next((i for i, lane_id in enumerate(lane_ids, start=1) if lane_id and lane_id == account.id), 0)
             active = account.id == store.current_id or lane > 0
             status_text, color = self._status(account, active, now)
@@ -356,18 +360,27 @@ class MuseAccountsPanel(QWidget):
                 status_text = f"Muse {lane} · {status_text}"
             enabled = getattr(account, "enabled", True) or not self.ROTATION_PICK
             cookie_warn = bool(account.cookie_expires) and account.cookie_expires - now < _COOKIE_WARN_SECONDS
-            item = QListWidgetItem()
-            item.setData(ID_ROLE, account.id)
-            item.setData(ROW_ROLE, {
+            row_data = {
                 "name": account.name, "status": status_text, "color": color,
                 "active": active, "enabled": enabled, "cookie_warn": cookie_warn,
-            })
+            }
+            if same_rows:
+                item = self.list.item(row)
+                item.setData(ROW_ROLE, row_data)
+                item.setToolTip(self._row_tooltip(account, today, now))
+                continue
+            item = QListWidgetItem()
+            item.setData(ID_ROLE, account.id)
+            item.setData(ROW_ROLE, row_data)
             item.setFlags((item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled)
             item.setToolTip(self._row_tooltip(account, today, now))
             self.list.addItem(item)
             if account.id == selected:
                 item.setSelected(True)
-        self.list.verticalScrollBar().setValue(scroll)
+        if not same_rows:
+            # QListWidget xếp dòng trễ: chưa xếp thì thanh cuộn còn range 0 và setValue bị kẹp về 0 (nhảy lên đầu).
+            self.list.doItemsLayout()
+            self.list.verticalScrollBar().setValue(scroll)
         self.summary_label.setText(self._summary(len(store.accounts)))
         self.check_btn.setEnabled(not self.manager.busy)
 
