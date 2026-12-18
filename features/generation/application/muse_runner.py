@@ -137,7 +137,9 @@ MAX_REGION_RETRIES = 6
 # tưởng đã trả lời xong không có video, bỏ đoạn chat, trong khi 3 video vẫn ra sau đó). Câu trả lời mới nhất là câu
 # báo tiến độ và chưa có thẻ video nào → chưa xong: chờ tiếp (tải lại đoạn chat khi đứng yên, timeout batch vẫn áp dụng).
 PROGRESS_REPLY_RE = re.compile(
-    r"\b(đang|sẽ|bắt đầu)\s+(tạo|dựng|render|xử lý)|\b(generating|creating|rendering|working on|will (now )?(create|generate))\b",
+    # "Video của bạn đang được tạo." (18/12/2026): có chữ "được" xen giữa, Muse rảnh luôn, thẻ video hiện sau vài phút.
+    r"\b(đang|sẽ|bắt đầu)\s+(được\s+)?(tạo|dựng|render|xử lý)"
+    r"|\b(generating|creating|rendering|working on|will (now )?(create|generate)|being (generated|created|rendered|processed))\b",
     re.IGNORECASE,
 )
 CODES_ONLY_RE = re.compile(r"(\s*\[[A-Za-z0-9_-]+\]\s*)+")
