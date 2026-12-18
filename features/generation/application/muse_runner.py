@@ -83,6 +83,11 @@ SETTLE_POLLS = 4
 # Còn mã chưa có video mà Muse không ghi chữ gì cho mã đó (không báo lỗi/từ chối) thì chờ trạng thái đứng yên
 # chừng này giây rồi mới chốt (nhỏ hơn STALE_RELOAD_SECONDS).
 MISSING_GRACE_SECONDS = 240
+# Chưa có thẻ video nào và chữ trả lời không báo lỗi/hết lượt: chưa chốt "không có video" trước chừng này giây kể từ
+# lúc gửi (18/12/2026: "Batch 5 prompt, tôi tạo lần lượt từng video..." bị chốt sau 27 s, tài khoản bị nghỉ oan).
+# Muse cần hơn 1 phút cho video đầu tiên.
+EMPTY_SETTLE_MIN_SECONDS = 120
+ERROR_TEXT_RE = re.compile(r"lỗi|error|fail|không tìm thấy|not found|không thể|cannot|can't|unable", re.IGNORECASE)
 # Gửi lỗi liên tiếp (mất đăng nhập, Muse không nhận tin...) thì dừng hàng đợi.
 MAX_SEND_FAILURES = 3
 # Tin hiện trong chat ngay khi bấm Gửi nhưng có thể kẹt "Vẫn đang gửi" (mất kết nối): sau chừng này giây
@@ -156,6 +161,8 @@ MAX_REGION_RETRIES = 6
 PROGRESS_REPLY_RE = re.compile(
     # "Video của bạn đang được tạo." (18/12/2026): có chữ "được" xen giữa, Muse rảnh luôn, thẻ video hiện sau vài phút.
     r"\b(đang|sẽ|bắt đầu)\s+(được\s+)?(tạo|dựng|render|xử lý)"
+    # "tôi tạo lần lượt từng video" (18/12/2026)
+    r"|\b(tôi|mình)\s+(sẽ\s+)?(tạo|làm|dựng)\b|lần lượt|từng video"
     r"|\b(generating|creating|rendering|working on|will (now )?(create|generate)|being (generated|created|rendered|processed))\b",
     re.IGNORECASE,
 )
@@ -763,6 +770,11 @@ class MuseRunner(QObject):
             self._settle_count >= SETTLE_POLLS
             and all(v.get("has_src") for v in videos)
             and not self._still_generating(texts, videos)
+            and (
+                bool(videos)
+                or time.time() - self._sent_at >= EMPTY_SETTLE_MIN_SECONDS
+                or any(ERROR_TEXT_RE.search(t) or VIDEO_LIMIT_RE.search(t) or QUOTA_REPLY_RE.search(t) for t in texts)
+            )
         )
         if not self._batch_mode:
             self._resolve_single(batch[0], videos, settled)
@@ -803,7 +815,7 @@ class MuseRunner(QObject):
         if videos or not texts:
             return False
         last = texts[-1]
-        if VIDEO_LIMIT_RE.search(last) or QUOTA_REPLY_RE.search(last) or re.search(r"lỗi|error|fail", last, re.IGNORECASE):
+        if VIDEO_LIMIT_RE.search(last) or QUOTA_REPLY_RE.search(last) or ERROR_TEXT_RE.search(last):
             return False
         # Chỉ có các mã "[B012_A013] [B014_A015]" (Muse ghi mã trước, thẻ video hiện sau) cũng là chưa xong.
         return bool(PROGRESS_REPLY_RE.search(last) or CODES_ONLY_RE.fullmatch(last))

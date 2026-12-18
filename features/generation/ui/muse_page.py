@@ -675,13 +675,27 @@ class MuseVideoPage(QWidget):
         when = time.strftime("%H:%M %d/%m" if soonest - time.time() > 20 * 3600 else "%H:%M", time.localtime(soonest))
         left = self.runner.queued_count() + self.runner.active_count()
         lanes = f" ({len(self._account_waits)} luồng đang chờ)" if len(self._account_waits) > 1 else ""
+        # Chỉ một phần luồng chờ (luồng khác vẫn đang tạo bằng tài khoản còn lại): ghi rõ luồng nào, không báo
+        # "HẾT TÀI KHOẢN" chung (18/12/2026: Muse 1, 2 vẫn chạy, Muse 3 chờ mà thông báo như hết sạch tài khoản).
+        lane_runners = getattr(self.runner, "runners", lambda: [])()
+        total = len(lane_runners)
+        waiting = sorted(self._account_waits)
+        if total and len(waiting) < total:
+            title = f"●  {', '.join(waiting).upper()} CHỜ TÀI KHOẢN TỚI {when} · LUỒNG KHÁC VẪN CHẠY"
+            what = (
+                f"{', '.join(waiting)} không còn tài khoản rảnh (tài khoản còn lại đang được luồng khác dùng hoặc "
+                f"đang tạm nghỉ). Tới {when} sẽ chạy tiếp"
+            )
+        else:
+            title = f"●  HẾT TÀI KHOẢN · CHỜ TỚI {when}"
+            what = f"Mọi tài khoản Muse đang hết lượt video{lanes}. Tới {when} sẽ tạo tiếp"
         self.alert.show_message(
             "account_wait", "WARN",
-            f"●  HẾT TÀI KHOẢN · CHỜ TỚI {when}",
+            title,
             [("＋ Thêm tài khoản", self.open_login_requested.emit)],
             inline=True,
             tooltip=(
-                f"Mọi tài khoản Muse đang hết lượt video{lanes}. Tới {when} sẽ tạo tiếp"
+                f"{what}"
                 f"{f' {left} video' if left else ''} bằng \"{name}\".\n"
                 "Thêm tài khoản mới (Thêm nhanh) để chạy tiếp ngay, không phải chờ."
             ),

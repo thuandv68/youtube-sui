@@ -257,6 +257,10 @@ class MuseAccountsPanel(QWidget):
         self.extra_lanes: list[tuple[str, MuseAccountManager]] = []
         self._build()
         manager.accounts_changed.connect(self.refresh)
+        # Hết giờ tạm nghỉ không phát tín hiệu nào: làm mới định kỳ để dòng "Tạm nghỉ tới" tự đổi lại.
+        self._tick = QTimer(self)
+        self._tick.timeout.connect(self.refresh)
+        self._tick.start(30_000)
         self.refresh()
 
     def _build(self) -> None:
@@ -426,7 +430,15 @@ class MuseAccountsPanel(QWidget):
         limit_until = getattr(account, "video_limit_until", 0.0)
         if limit_until > now:
             until = time.strftime("%H:%M %d/%m", time.localtime(limit_until))
-            return f"Hết lượt video 24h · thử lại {until}", _STATUS_COLOR[STATUS_ALL_OUT]
+            return f"Hết lượt video · thử lại {until}", _STATUS_COLOR[STATUS_ALL_OUT]
+        # Tạm nghỉ trong phiên (Muse không trả video cho cả batch): trước 18/12/2026 vẫn hiện "Sẵn sàng" nên người dùng
+        # thấy còn tài khoản mà luồng báo HẾT TÀI KHOẢN.
+        rest_until = self.manager.cool_until(account.id) if hasattr(self.manager, "cool_until") else 0.0
+        if now < rest_until < float("inf"):
+            return (
+                f"Tạm nghỉ tới {time.strftime('%H:%M', time.localtime(rest_until))} · Muse không trả video",
+                _STATUS_COLOR[STATUS_ALL_OUT],
+            )
         if status == STATUS_READY:
             label, color = ("Đang dùng", _ACTIVE_COLOR) if active else ("Sẵn sàng", _READY_COLOR)
             if account.free_percent is None:
