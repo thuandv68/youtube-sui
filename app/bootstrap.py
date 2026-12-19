@@ -15,6 +15,7 @@ from app.diag_heartbeat import attach_gui_tick, start_heartbeat
 from app.instance_guard import kill_previous_instance, record_current_instance, start_exit_watchdog
 from app.paths import app_icon_path, user_data_dir
 from app.settings_service import AppSettings, load_settings
+from infrastructure.browser.identity import configure_chromium_proxy_privacy
 from infrastructure.proxy.proxy_service import apply_app_proxy
 
 
@@ -92,6 +93,9 @@ def run_app(
     record_current_instance()
 
     settings: AppSettings = load_settings()
+    # Chromium chỉ đọc policy WebRTC lúc khởi tạo; cấu hình trước
+    # QApplication và trước khi MainWindow tạo bất kỳ QWebEngineProfile nào.
+    configure_chromium_proxy_privacy(settings.proxy_socks5_enabled)
     apply_app_proxy(settings)
 
     app = QApplication(sys.argv)
