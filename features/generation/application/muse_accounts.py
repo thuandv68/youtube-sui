@@ -99,6 +99,9 @@ class MuseAccountManager(QObject):
             self._login_failed: dict[str, float] = {}
         self.busy = False
         self._login: MuseOtpLogin | None = None
+        # Profile tạm không lưu xuống đĩa: dùng để rời ngay profile tài khoản cũ khi danh sách bị xóa sạch.
+        self._blank_profile = QWebEngineProfile(self)
+        apply_chrome_identity(self._blank_profile)
         # Đã báo "dùng tokens" cho tài khoản này: không báo lại mỗi tin.
         self._tokens_notice = ""
 
@@ -237,6 +240,28 @@ class MuseAccountManager(QObject):
         if was_current and self.store.accounts and self.slot == "current_id":
             self.switch_to(self.current_id, "tài khoản cũ đã xóa")
         self.log_message.emit("INFO", f"Đã xóa tài khoản Muse \"{account.name}\" (dữ liệu đăng nhập xóa ở lần mở app sau).")
+        self.accounts_changed.emit()
+
+    def remove_all(self) -> None:
+        # Xóa cookie ngay khi các profile còn sống. Thư mục profile sẽ được store dọn ở lần mở app sau,
+        # vì Chromium không cho xóa an toàn thư mục của profile đang mở.
+        for profile in self._profiles.values():
+            profile.cookieStore().deleteAllCookies()
+        count = self.store.remove_all()
+        if not count:
+            return
+        for manager in [self, *self.peers]:
+            manager.cancel_login()
+            manager.browser.set_profile(manager._blank_profile)
+            manager.client.set_profile(manager._blank_profile)
+            manager.browser.load_url(manager.client.HOME_URL)
+        self._cooldown.clear()
+        self._login_failed.clear()
+        self.log_message.emit(
+            "INFO",
+            f"Đã xóa toàn bộ {count} tài khoản Muse và thoát phiên đăng nhập trên các tab "
+            "(dữ liệu profile được dọn ở lần mở app sau).",
+        )
         self.accounts_changed.emit()
 
     def reorder(self, ids: list[str]) -> None:

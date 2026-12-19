@@ -269,6 +269,19 @@ class MuseAccountStore:
             self.lane3_id = ""
         self.save()
 
+    def remove_all(self) -> int:
+        """Xóa toàn bộ tài khoản trong một lần lưu; profile được dọn ở lần mở app sau."""
+        count = len(self.accounts)
+        for account in self.accounts:
+            if account.profile not in self.trash:
+                self.trash.append(account.profile)
+        self.accounts = []
+        self.current_id = ""
+        self.lane2_id = ""
+        self.lane3_id = ""
+        self.save()
+        return count
+
     def _empty_trash(self) -> None:
         root = self.data_dir.resolve()
         left = []

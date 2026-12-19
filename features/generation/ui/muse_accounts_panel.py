@@ -246,6 +246,8 @@ class MuseAccountsPanel(QWidget):
     ROTATION_PICK = True
     # Muse: thêm nút "Thêm nhanh" dán dòng `tên | email | link OTP | hatch_sess=...` (nhiều dòng = nhiều tài khoản).
     QUICK_ADD = True
+    # Meta dùng chung panel nhưng hiện chỉ Muse cần thao tác xóa toàn bộ.
+    BULK_REMOVE = True
 
     def __init__(self, manager: MuseAccountManager, is_generating: Callable[[], bool], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -287,6 +289,14 @@ class MuseAccountsPanel(QWidget):
         add_btn = self._icon_button("plus.svg", "Thêm tài khoản bằng cookie")
         add_btn.clicked.connect(self._add)
         head.addWidget(add_btn)
+        if self.BULK_REMOVE:
+            self.remove_all_btn = self._icon_button(
+                "trash.svg",
+                "Xóa toàn bộ tài khoản Muse (vẫn có thể xóa riêng từng tài khoản trong menu ⋯)",
+            )
+            self.remove_all_btn.setAccessibleName("Xóa toàn bộ tài khoản Muse")
+            self.remove_all_btn.clicked.connect(self._remove_all)
+            head.addWidget(self.remove_all_btn)
         top_layout.addLayout(head)
         self.summary_label = QLabel("")
         self.summary_label.setWordWrap(True)
@@ -370,6 +380,8 @@ class MuseAccountsPanel(QWidget):
         self.list.verticalScrollBar().setValue(scroll)
         self.summary_label.setText(self._summary(len(store.accounts)))
         self.check_btn.setEnabled(not self.manager.busy)
+        if hasattr(self, "remove_all_btn"):
+            self.remove_all_btn.setEnabled(bool(store.accounts) and not self.manager.busy)
 
     def _row_tooltip(self, account, today: str, now: float) -> str:
         lines = [account.name, self._tooltip(account), f"Hôm nay: {account.videos_on(today)} video"]
@@ -638,4 +650,20 @@ class MuseAccountsPanel(QWidget):
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.manager.remove(account_id)
+
+    def _remove_all(self) -> None:
+        accounts = self.manager.store.accounts
+        if not accounts or self._blocked():
+            return
+        answer = QMessageBox.warning(
+            self,
+            "Xóa toàn bộ tài khoản Muse",
+            f"Xóa toàn bộ {len(accounts)} tài khoản Muse khỏi tool?\n\n"
+            "Không thể hoàn tác trong app. Các tab Muse sẽ thoát phiên đăng nhập ngay; "
+            "dữ liệu profile còn lại sẽ được xóa khỏi máy ở lần mở app sau.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.manager.remove_all()
 
