@@ -61,6 +61,9 @@ class EnvatoSessionManager(QObject):
         self._debounce.setInterval(1500)
         self._debounce.timeout.connect(self._reload_if_changed)
         self._quiet_until = 0.0
+        # Qt có thể không phát lại cookieAdded cho cookie đã nạp sẵn khi gọi
+        # loadAllCookies(). Giữ cache liên tục từ lúc manager khởi tạo để export đủ.
+        self._known_cookies: dict[tuple[str, str, str], CookieSpec] = {}
         self._export_path: Path | None = None
         self._export_cookies: dict[tuple[str, str, str], CookieSpec] = {}
         self._export_timer = QTimer(self)
@@ -71,7 +74,9 @@ class EnvatoSessionManager(QObject):
         store_ = browser.profile.cookieStore()
         store_.cookieAdded.connect(lambda cookie: self._on_cookie(cookie, added=True))
         store_.cookieRemoved.connect(lambda cookie: self._on_cookie(cookie, added=False))
-        store_.cookieAdded.connect(self._capture_export_cookie)
+        store_.cookieAdded.connect(lambda cookie: self._remember_cookie(cookie, added=True))
+        store_.cookieRemoved.connect(lambda cookie: self._remember_cookie(cookie, added=False))
+        store_.loadAllCookies()
         self._watch_current()
 
     @property
@@ -114,26 +119,23 @@ class EnvatoSessionManager(QObject):
             self.log_message.emit("WARN", "Đang xuất cookie Envato, hãy chờ xong.")
             return False
         self._export_path = Path(path)
-        self._export_cookies.clear()
+        self._export_cookies = dict(self._known_cookies)
         # loadAllCookies phát cookieAdded cho từng cookie và không có signal completed;
         # chốt file sau khi luồng signal đã yên trong một khoảng ngắn.
         self._export_timer.start()
         self.browser.profile.cookieStore().loadAllCookies()
         return True
 
-    def _capture_export_cookie(self, cookie: QNetworkCookie) -> None:
-        if self._export_path is None:
-            return
-        # Chờ tất cả cookie trong profile phát xong, kể cả cookie ngoài Envato.
-        self._export_timer.start()
+    @staticmethod
+    def _cookie_spec(cookie: QNetworkCookie) -> CookieSpec | None:
         domain = cookie.domain()
         bare_domain = domain.lower().lstrip(".")
         if bare_domain != "envato.com" and not bare_domain.endswith(".envato.com"):
-            return
+            return None
         name = bytes(cookie.name()).decode(errors="replace")
         path = cookie.path() or "/"
         expires = cookie.expirationDate()
-        spec = CookieSpec(
+        return CookieSpec(
             name=name,
             value=bytes(cookie.value()).decode(errors="replace"),
             domain=domain,
@@ -144,7 +146,27 @@ class EnvatoSessionManager(QObject):
             same_site=_SAME_SITE_EXPORT.get(cookie.sameSitePolicy(), "unspecified"),
             expires=float(expires.toSecsSinceEpoch()) if expires.isValid() else None,
         )
-        self._export_cookies[(domain, path, name)] = spec
+
+    @staticmethod
+    def _cookie_key(spec: CookieSpec) -> tuple[str, str, str]:
+        return spec.domain, spec.path, spec.name
+
+    def _remember_cookie(self, cookie: QNetworkCookie, *, added: bool) -> None:
+        if self._export_path is not None:
+            # Chờ tất cả cookie trong profile phát xong, kể cả cookie ngoài Envato.
+            self._export_timer.start()
+        spec = self._cookie_spec(cookie)
+        if spec is None:
+            return
+        key = self._cookie_key(spec)
+        if added:
+            self._known_cookies[key] = spec
+            if self._export_path is not None:
+                self._export_cookies[key] = spec
+        else:
+            self._known_cookies.pop(key, None)
+            if self._export_path is not None:
+                self._export_cookies.pop(key, None)
 
     def _finish_export(self) -> None:
         path = self._export_path
@@ -184,6 +206,8 @@ class EnvatoSessionManager(QObject):
 
     def _apply(self, specs: list[CookieSpec], source: str) -> None:
         specs = [spec for spec in specs if "envato" in spec.domain.lower()] or specs
+        # Seed ngay, không phụ thuộc cookieAdded có được Qt phát lại hay không.
+        self._known_cookies = {self._cookie_key(spec): spec for spec in specs}
         self._quiet_until = time.time() + _IMPORT_QUIET_MS / 1000
         import_cookies(self.browser.profile, specs, clear_existing=True)
         session = self.store.session
