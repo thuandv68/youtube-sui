@@ -104,6 +104,9 @@ MAX_STALE_RELOADS = 3
 # Thẻ video còn "Đang tải video..." sau khi tải lại đoạn chat (2026-12-15, 1216_pri): Muse còn xử lý file, ~20 phút
 # sau mới mở được trong trình xem. Chờ rồi tải lại đoạn chat + tải lại video thay vì báo lỗi ngay (gửi lại = tốn hạn mức).
 VIEWER_RETRY_DELAYS_S = (90, 240, 480, 600)
+# Video khác của luồng đang tải: hoãn tải lại đoạn chat chừng này ms. Trang vừa tải lại trong chừng này giây: không tải lại.
+VIEWER_RELOAD_DEFER_MS = 10_000
+VIEWER_RELOAD_MIN_GAP_S = 60
 # Muse báo hết hạn mức ngay trong chat (chữ chính xác chưa ghi nhận được, khớp rộng cả tiếng Anh/Việt).
 QUOTA_REPLY_RE = re.compile(
     r"weekly (usage )?limit|usage limit|reached (your|the) (weekly )?limit|out of (free )?(usage|credits|tokens)"
@@ -1156,9 +1159,18 @@ class MuseRunner(QObject):
             self._viewer_waiting = max(0, self._viewer_waiting - 1)
             self._finish_if_idle()
             return
+        # Nhiều video cùng batch chờ trình xem thì hẹn giờ lệch nhau ~20 s. Tải lại đoạn chat cho video sau trong lúc
+        # video trước đang tải (hoặc vừa xếp tải) làm mất dữ liệu tải → "Mất dữ liệu tải" (2026-12-20, 1221_pri: video
+        # cuối batch luôn được, mọi video trước nó hỏng). Đang có video tải → hoãn; trang vừa tải lại → dùng luôn.
         reload_chat = getattr(self.client, "reload_chat", None)
-        if reload_chat is not None and not self._downloading:
-            reload_chat()
+        if reload_chat is not None:
+            if self._downloading or self._downloads:
+                QTimer.singleShot(VIEWER_RELOAD_DEFER_MS, lambda job=job, index=index: self._viewer_reload(job, index))
+                return
+            now = time.time()
+            if now - getattr(self, "_last_viewer_reload", 0.0) >= VIEWER_RELOAD_MIN_GAP_S:
+                self._last_viewer_reload = now
+                reload_chat()
         QTimer.singleShot(20_000, lambda job=job, index=index: self._viewer_requeue(job, index))
 
     @_guarded
