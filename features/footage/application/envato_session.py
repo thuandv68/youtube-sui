@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -10,11 +12,26 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 from PySide6.QtNetwork import QNetworkCookie
 
 from infrastructure.browser.controller import BrowserController
-from infrastructure.browser.cookie_import import CookieImportError, CookieSpec, cookie_expiry, import_cookies, parse_cookies
+from infrastructure.browser.cookie_import import (
+    CookieImportError,
+    CookieSpec,
+    cookie_expiry,
+    import_cookies,
+    parse_cookies,
+    serialize_cookies_json,
+)
 from providers.stock.envato.session_store import COOKIE_DOMAIN, SESSION_COOKIES, SSO_COOKIE, EnvatoSessionStore
 
 # Sau khi nạp, cookieRemoved/cookieAdded do chính lệnh nạp gây ra: không ghi log trong khoảng này.
 _IMPORT_QUIET_MS = 3000
+_EXPORT_SETTLE_MS = 1000
+
+_SAME_SITE_EXPORT = {
+    QNetworkCookie.SameSite.Default: "unspecified",
+    QNetworkCookie.SameSite.None_: "no_restriction",
+    QNetworkCookie.SameSite.Lax: "lax",
+    QNetworkCookie.SameSite.Strict: "strict",
+}
 
 
 def _fingerprint(value: str) -> str:
@@ -27,6 +44,8 @@ class EnvatoSessionManager(QObject):
     log_message = Signal(str, str)
     # Vừa ghi cookie mới vào profile: cửa sổ chính tải lại Envato và kiểm tra đăng nhập.
     cookies_imported = Signal()
+    # (thành công, thông báo). Cookie không bao giờ được đưa vào signal/log.
+    export_finished = Signal(bool, str)
 
     def __init__(self, store: EnvatoSessionStore, browser: BrowserController, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -42,10 +61,17 @@ class EnvatoSessionManager(QObject):
         self._debounce.setInterval(1500)
         self._debounce.timeout.connect(self._reload_if_changed)
         self._quiet_until = 0.0
+        self._export_path: Path | None = None
+        self._export_cookies: dict[tuple[str, str, str], CookieSpec] = {}
+        self._export_timer = QTimer(self)
+        self._export_timer.setSingleShot(True)
+        self._export_timer.setInterval(_EXPORT_SETTLE_MS)
+        self._export_timer.timeout.connect(self._finish_export)
         # Theo dõi cookie đăng nhập để biết phiên mất vì Envato xóa/đổi token hay vì app.
         store_ = browser.profile.cookieStore()
         store_.cookieAdded.connect(lambda cookie: self._on_cookie(cookie, added=True))
         store_.cookieRemoved.connect(lambda cookie: self._on_cookie(cookie, added=False))
+        store_.cookieAdded.connect(self._capture_export_cookie)
         self._watch_current()
 
     @property
@@ -79,6 +105,82 @@ class EnvatoSessionManager(QObject):
         self.session.file_mtime = 0.0
         self._watch_current()
         self._apply(specs, "cookie dán tay")
+
+    # ---------- xuất ----------
+
+    def export_file(self, path: str) -> bool:
+        """Xuất bất đồng bộ cookie Envato hiện có trong profile sang JSON."""
+        if self._export_path is not None:
+            self.log_message.emit("WARN", "Đang xuất cookie Envato, hãy chờ xong.")
+            return False
+        self._export_path = Path(path)
+        self._export_cookies.clear()
+        # loadAllCookies phát cookieAdded cho từng cookie và không có signal completed;
+        # chốt file sau khi luồng signal đã yên trong một khoảng ngắn.
+        self._export_timer.start()
+        self.browser.profile.cookieStore().loadAllCookies()
+        return True
+
+    def _capture_export_cookie(self, cookie: QNetworkCookie) -> None:
+        if self._export_path is None:
+            return
+        # Chờ tất cả cookie trong profile phát xong, kể cả cookie ngoài Envato.
+        self._export_timer.start()
+        domain = cookie.domain()
+        bare_domain = domain.lower().lstrip(".")
+        if bare_domain != "envato.com" and not bare_domain.endswith(".envato.com"):
+            return
+        name = bytes(cookie.name()).decode(errors="replace")
+        path = cookie.path() or "/"
+        expires = cookie.expirationDate()
+        spec = CookieSpec(
+            name=name,
+            value=bytes(cookie.value()).decode(errors="replace"),
+            domain=domain,
+            path=path,
+            secure=cookie.isSecure(),
+            http_only=cookie.isHttpOnly(),
+            host_only=not domain.startswith("."),
+            same_site=_SAME_SITE_EXPORT.get(cookie.sameSitePolicy(), "unspecified"),
+            expires=float(expires.toSecsSinceEpoch()) if expires.isValid() else None,
+        )
+        self._export_cookies[(domain, path, name)] = spec
+
+    def _finish_export(self) -> None:
+        path = self._export_path
+        specs = sorted(self._export_cookies.values(), key=lambda item: (item.domain, item.path, item.name))
+        self._export_path = None
+        self._export_cookies.clear()
+        if path is None:
+            return
+        if not specs:
+            message = "Không tìm thấy cookie Envato trong profile. Hãy đăng nhập rồi thử lại."
+            self.log_message.emit("WARN", message)
+            self.export_finished.emit(False, message)
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Ghi cùng thư mục rồi replace để không để lại file cookie dở dang.
+            fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(serialize_cookies_json(specs))
+                os.chmod(temp_name, 0o600)
+                os.replace(temp_name, path)
+            except Exception:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError as exc:
+            message = f"Không ghi được file cookie Envato: {exc}"
+            self.log_message.emit("ERROR", message)
+            self.export_finished.emit(False, message)
+            return
+        message = f"Đã xuất {len(specs)} cookie Envato vào {path.name}."
+        self.log_message.emit("INFO", message)
+        self.export_finished.emit(True, message)
 
     def _apply(self, specs: list[CookieSpec], source: str) -> None:
         specs = [spec for spec in specs if "envato" in spec.domain.lower()] or specs
