@@ -259,6 +259,10 @@ class MuseAccountsPanel(QWidget):
         self.extra_lanes: list[tuple[str, MuseAccountManager]] = []
         self._build()
         manager.accounts_changed.connect(self.refresh)
+        # Hết giờ tạm nghỉ không phát tín hiệu nào: làm mới định kỳ để dòng "Tạm nghỉ tới" tự đổi lại.
+        self._tick = QTimer(self)
+        self._tick.timeout.connect(self.refresh)
+        self._tick.start(30_000)
         self.refresh()
 
     def _build(self) -> None:
@@ -280,7 +284,7 @@ class MuseAccountsPanel(QWidget):
         title.setStyleSheet("background:transparent; color:#f7f9ff; font-size:14px; font-weight:700;")
         head.addWidget(title, 1)
         self.check_btn = self._icon_button("refresh.svg", f"Kiểm tra tất cả ({self.CHECK_LABEL.lower()} từng tài khoản)")
-        self.check_btn.clicked.connect(self._check_all)
+        self.check_btn.clicked.connect(lambda: self._check_all())
         head.addWidget(self.check_btn)
         if self.QUICK_ADD:
             bulk_btn = self._icon_button("list-details.svg", "Thêm nhanh: dán dòng tài khoản (email | link OTP | hatch_sess), một hoặc nhiều dòng")
@@ -356,9 +360,13 @@ class MuseAccountsPanel(QWidget):
         today = time.strftime("%Y-%m-%d")
         selected = self._selected_id()
         scroll = self.list.verticalScrollBar().value()
-        self.list.clear()
+        # Cùng danh sách tài khoản (tick/bỏ tick, đổi trạng thái): sửa dữ liệu từng dòng tại chỗ, không clear(),
+        # để danh sách không nhảy lên đầu. Chỉ dựng lại khi thêm/xoá/đổi thứ tự.
+        same_rows = [self.list.item(i).data(ID_ROLE) for i in range(self.list.count())] == [a.id for a in store.accounts]
+        if not same_rows:
+            self.list.clear()
         lane_ids = self.lane_ids()
-        for account in store.accounts:
+        for row, account in enumerate(store.accounts):
             lane = next((i for i, lane_id in enumerate(lane_ids, start=1) if lane_id and lane_id == account.id), 0)
             active = account.id == store.current_id or lane > 0
             status_text, color = self._status(account, active, now)
@@ -366,22 +374,32 @@ class MuseAccountsPanel(QWidget):
                 status_text = f"Muse {lane} · {status_text}"
             enabled = getattr(account, "enabled", True) or not self.ROTATION_PICK
             cookie_warn = bool(account.cookie_expires) and account.cookie_expires - now < _COOKIE_WARN_SECONDS
-            item = QListWidgetItem()
-            item.setData(ID_ROLE, account.id)
-            item.setData(ROW_ROLE, {
+            row_data = {
                 "name": account.name, "status": status_text, "color": color,
                 "active": active, "enabled": enabled, "cookie_warn": cookie_warn,
-            })
+            }
+            if same_rows:
+                item = self.list.item(row)
+                item.setData(ROW_ROLE, row_data)
+                item.setToolTip(self._row_tooltip(account, today, now))
+                continue
+            item = QListWidgetItem()
+            item.setData(ID_ROLE, account.id)
+            item.setData(ROW_ROLE, row_data)
             item.setFlags((item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled)
             item.setToolTip(self._row_tooltip(account, today, now))
             self.list.addItem(item)
             if account.id == selected:
                 item.setSelected(True)
-        self.list.verticalScrollBar().setValue(scroll)
+        if not same_rows:
+            # QListWidget xếp dòng trễ: chưa xếp thì thanh cuộn còn range 0 và setValue bị kẹp về 0 (nhảy lên đầu).
+            self.list.doItemsLayout()
+            self.list.verticalScrollBar().setValue(scroll)
         self.summary_label.setText(self._summary(len(store.accounts)))
-        self.check_btn.setEnabled(not self.manager.busy)
+        busy = self._any_busy()
+        self.check_btn.setEnabled(not busy)
         if hasattr(self, "remove_all_btn"):
-            self.remove_all_btn.setEnabled(bool(store.accounts) and not self.manager.busy)
+            self.remove_all_btn.setEnabled(bool(store.accounts) and not busy)
 
     def _row_tooltip(self, account, today: str, now: float) -> str:
         lines = [account.name, self._tooltip(account), f"Hôm nay: {account.videos_on(today)} video"]
@@ -425,7 +443,15 @@ class MuseAccountsPanel(QWidget):
         limit_until = getattr(account, "video_limit_until", 0.0)
         if limit_until > now:
             until = time.strftime("%H:%M %d/%m", time.localtime(limit_until))
-            return f"Hết lượt video 24h · thử lại {until}", _STATUS_COLOR[STATUS_ALL_OUT]
+            return f"Hết lượt video · thử lại {until}", _STATUS_COLOR[STATUS_ALL_OUT]
+        # Tạm nghỉ trong phiên (Muse không trả video cho cả batch): trước 18/12/2026 vẫn hiện "Sẵn sàng" nên người dùng
+        # thấy còn tài khoản mà luồng báo HẾT TÀI KHOẢN.
+        rest_until = self.manager.cool_until(account.id) if hasattr(self.manager, "cool_until") else 0.0
+        if now < rest_until < float("inf"):
+            return (
+                f"Tạm nghỉ tới {time.strftime('%H:%M', time.localtime(rest_until))} · Muse không trả video",
+                _STATUS_COLOR[STATUS_ALL_OUT],
+            )
         if status == STATUS_READY:
             label, color = ("Đang dùng", _ACTIVE_COLOR) if active else ("Sẵn sàng", _READY_COLOR)
             if account.free_percent is None:
@@ -521,11 +547,15 @@ class MuseAccountsPanel(QWidget):
 
     # ---------- lệnh ----------
 
+    def _any_busy(self) -> bool:
+        """Luồng nào cũng đang kiểm tra tài khoản (Kiểm tra tất cả chia nhiều luồng)."""
+        return self.manager.busy or any(lane.busy for _, lane in self.extra_lanes)
+
     def _blocked(self) -> bool:
         if self.is_generating():
             QMessageBox.information(self, f"Tài khoản {self.PROVIDER}", f"Đang tạo video {self.PROVIDER}. Dừng hàng đợi trước khi đổi tài khoản.")
             return True
-        if self.manager.busy:
+        if self._any_busy():
             QMessageBox.information(self, f"Tài khoản {self.PROVIDER}", "Đang kiểm tra các tài khoản, chờ xong rồi thử lại.")
             return True
         return False
@@ -569,8 +599,9 @@ class MuseAccountsPanel(QWidget):
             return
         if len(ids) == 1:
             self._check_one(ids[0])
-        else:
-            self._check_all()
+        elif ids:
+            # Chỉ kiểm tra tài khoản vừa thêm/cập nhật, không đổi lần lượt qua mọi tài khoản cũ.
+            self._check_all(ids)
 
     def _update_cookie(self, account_id: str) -> None:
         account = self.manager.store.get(account_id)
@@ -620,11 +651,27 @@ class MuseAccountsPanel(QWidget):
         self.manager.switch_to(account_id)
         self.manager.check_current(lambda account, error: self._report(account, error))
 
-    def _check_all(self) -> None:
+    def _check_all(self, ids: list[str] | None = None) -> None:
+        """`ids` None = nút Kiểm tra tất cả: chỉ các tài khoản đang tick (đang xoay vòng)."""
         if self._blocked() or not self.manager.store.accounts:
             return
+        if ids is None:
+            ids = [
+                a.id for a in self.manager.store.accounts
+                if getattr(a, "enabled", True) or not self.ROTATION_PICK
+            ]
+        if not ids:
+            return
         self.check_btn.setEnabled(False)
-        self.manager.check_all(self.refresh)
+        lanes = [self.manager, *(lane for _, lane in self.extra_lanes if not lane.busy)]
+        if len(lanes) > 1 and len(ids) > 1 and hasattr(type(self.manager), "check_parallel"):
+            # Không tạo video (đã chặn ở _blocked): chia cho các luồng Muse, mỗi luồng một trang riêng.
+            self.manager.log_message.emit(
+                "INFO", f"Kiểm tra {len(ids)} tài khoản {self.PROVIDER} bằng {min(len(lanes), len(ids))} luồng song song."
+            )
+            type(self.manager).check_parallel(lanes[: len(ids)], ids, self.refresh)
+            return
+        self.manager.check_all(self.refresh, ids=ids)
 
     def _report(self, account: MuseAccount | None, error: str) -> None:
         if error and account is not None:

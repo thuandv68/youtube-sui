@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from typing import Iterable
 
 from PySide6.QtCore import QByteArray, QDateTime, QUrl
 from PySide6.QtNetwork import QNetworkCookie
@@ -32,6 +33,31 @@ class CookieSpec:
     host_only: bool = False
     same_site: str = ""
     expires: float | None = None  # Unix giây; None = cookie phiên (profile ép lưu lâu dài).
+
+
+def serialize_cookies_json(specs: Iterable[CookieSpec]) -> str:
+    """Xuất cookie theo JSON tương thích Cookie-Editor và ``parse_cookies``.
+
+    JSON giữ được host-only, SameSite và HttpOnly; cookies.txt/Netscape không giữ
+    đủ các thuộc tính này nên không phù hợp để chuyển nguyên phiên đăng nhập.
+    """
+    items = []
+    for spec in specs:
+        item = {
+            "domain": spec.domain,
+            "hostOnly": spec.host_only,
+            "httpOnly": spec.http_only,
+            "name": spec.name,
+            "path": spec.path,
+            "sameSite": spec.same_site or "unspecified",
+            "secure": spec.secure,
+            "session": spec.expires is None,
+            "value": spec.value,
+        }
+        if spec.expires is not None:
+            item["expirationDate"] = spec.expires
+        items.append(item)
+    return json.dumps(items, ensure_ascii=False, indent=2) + "\n"
 
 
 def parse_cookies(text: str, default_domain: str) -> list[CookieSpec]:

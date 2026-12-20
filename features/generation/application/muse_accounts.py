@@ -183,8 +183,7 @@ class MuseAccountManager(QObject):
         self._write_cookies(account, specs)
         self.log_message.emit("INFO", f"Đã thêm tài khoản Muse \"{account.name}\" ({len(specs)} cookie).")
         self.accounts_changed.emit()
-        for manager in [self, *self.peers]:
-            manager.wake_wait()
+        self._wake_all()
         return account
 
     def update_cookies(self, account_id: str, specs: list[CookieSpec], *, email: str = "", otp_url: str = "") -> None:
@@ -202,6 +201,7 @@ class MuseAccountManager(QObject):
                 peer.client.reload()
         self.log_message.emit("INFO", f"Đã cập nhật cookie tài khoản Muse \"{account.name}\".")
         self.accounts_changed.emit()
+        self._wake_all()
 
     def _write_cookies(self, account: MuseAccount, specs: list[CookieSpec]) -> None:
         import_cookies(self.profile_for(account), specs, clear_existing=True)
@@ -228,8 +228,17 @@ class MuseAccountManager(QObject):
             account.region_blocked = False
             account.login_checkpoint = False
             self._login_failed.pop(account.id, None)
+            self._cooldown.pop(account.id, None)
             self.store.save()
             self.accounts_changed.emit()
+            self._wake_all()
+
+    def _wake_all(self) -> None:
+        """Có tài khoản vừa dùng được (thêm, bật, đặt lại trạng thái, cập nhật cookie): luồng nào đang chờ tài khoản
+        hết tạm nghỉ thì kiểm tra lại ngay. Trước 18/12/2026 chỉ Thêm tài khoản mới đánh thức, tick bật tài khoản
+        trong lúc chạy vẫn hiện "HẾT TÀI KHOẢN" tới giờ chờ."""
+        for manager in [self, *self.peers]:
+            manager.wake_wait()
 
     def remove(self, account_id: str) -> None:
         account = self.store.get(account_id)
@@ -278,6 +287,8 @@ class MuseAccountManager(QObject):
             account.enabled = enabled
             self.store.save()
             self.accounts_changed.emit()
+            if enabled:
+                self._wake_all()
 
     def count_video(self) -> None:
         self.store.count_video(self.current_id)
@@ -514,13 +525,16 @@ class MuseAccountManager(QObject):
             return
         self.check_current(lambda account, error: None)
 
-    def check_all(self, done: Callable[[], None] | None = None) -> None:
-        """Lần lượt mở từng tài khoản đọc hạn mức, xong quay về tài khoản ban đầu."""
+    def check_all(self, done: Callable[[], None] | None = None, ids: list[str] | None = None) -> None:
+        """Lần lượt mở từng tài khoản đọc hạn mức, xong quay về tài khoản ban đầu.
+
+        `ids`: chỉ kiểm tra các tài khoản này (vd. vừa Thêm nhanh); None = mọi tài khoản.
+        """
         if self.busy:
             return
         self.busy = True
         start_id = self.current_id
-        queue = [a.id for a in self.store.accounts]
+        queue = [a.id for a in self.store.accounts if ids is None or a.id in ids]
 
         def step() -> None:
             while queue and self.store.get(queue[0]) is None:
@@ -537,6 +551,46 @@ class MuseAccountManager(QObject):
             self.check_current(lambda account, error: step())
 
         step()
+
+    @staticmethod
+    def check_parallel(
+        managers: "list[MuseAccountManager]", ids: list[str], done: Callable[[], None] | None = None
+    ) -> None:
+        """Kiểm tra hạn mức `ids` bằng nhiều luồng cùng lúc (mỗi luồng một trang Muse riêng), chỉ dùng khi không tạo video.
+
+        Các luồng lấy chung một hàng đợi nên mỗi tài khoản chỉ một luồng mở; xong luồng nào quay về tài khoản ban đầu
+        của luồng đó. ~40 tài khoản: ~5 phút một luồng → <2 phút ba luồng.
+        """
+        workers = [m for m in managers if not m.busy]
+        if not workers:
+            return
+        store = workers[0].store
+        queue = [i for i in ids if store.get(i) is not None]
+        left = {"n": len(workers)}
+
+        def finish(manager: "MuseAccountManager", start_id: str) -> None:
+            if start_id and store.get(start_id) is not None and manager.current_id != start_id:
+                manager.switch_to(start_id)
+            manager.busy = False
+            left["n"] -= 1
+            if left["n"] == 0:
+                workers[0].accounts_changed.emit()
+                if done:
+                    done()
+
+        def step(manager: "MuseAccountManager", start_id: str) -> None:
+            while queue and store.get(queue[0]) is None:
+                queue.pop(0)
+            if not queue:
+                finish(manager, start_id)
+                return
+            manager.switch_to(queue.pop(0))
+            manager.check_current(lambda account, error: step(manager, start_id))
+
+        for manager in workers:
+            manager.busy = True
+        for manager in workers:
+            step(manager, manager.current_id)
 
     def assign_idle(self) -> None:
         """Lúc không tạo video: luồng 2/3 chưa có tài khoản hoặc trùng tài khoản luồng ưu tiên hơn → nhận sẵn tài khoản

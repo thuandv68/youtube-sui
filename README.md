@@ -58,6 +58,9 @@ Khi chạy, app chỉ thay query param `term` bằng `visual_query`; các filter
 ## Luồng Xử Lý
 
 1. User login Envato trong browser nhúng.
+   Có thể bấm `Export cookie…` trong trang Đăng nhập Envato để chuyển phiên sang máy khác;
+   trên máy mới bấm `Chọn file…` và nạp file JSON đã xuất. File này là thông tin đăng nhập nhạy cảm,
+   chỉ chuyển qua kênh an toàn và xóa sau khi nạp.
 2. Import CSV.
 3. App chạy lần lượt từng row.
 4. Mỗi row gom candidate từ provider tương ứng. Envato lấy title/thumbnail/video preview ngay từ trang kết quả search; Wikimedia lấy thumbnail, file gốc và metadata giấy phép qua MediaWiki API.

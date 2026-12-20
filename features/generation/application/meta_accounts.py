@@ -192,13 +192,13 @@ class MetaAccountManager(QObject):
 
         self.client.ensure_ready(on_ready)
 
-    def check_all(self, done: Callable[[], None] | None = None) -> None:
-        """Lần lượt mở từng tài khoản kiểm tra đăng nhập, xong quay về tài khoản ban đầu."""
+    def check_all(self, done: Callable[[], None] | None = None, ids: list[str] | None = None) -> None:
+        """Lần lượt mở từng tài khoản kiểm tra đăng nhập, xong quay về tài khoản ban đầu (`ids`: chỉ các tài khoản này)."""
         if self.busy:
             return
         self.busy = True
         start_id = self.store.current_id
-        queue = [a.id for a in self.store.accounts]
+        queue = [a.id for a in self.store.accounts if ids is None or a.id in ids]
 
         def step() -> None:
             while queue and self.store.get(queue[0]) is None:

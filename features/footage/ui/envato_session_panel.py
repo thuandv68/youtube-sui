@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QToolButton,
     QVBoxLayout,
@@ -66,6 +67,7 @@ class EnvatoSessionPanel(QWidget):
         self.manager = manager
         self._build()
         manager.changed.connect(self.refresh)
+        manager.export_finished.connect(self._on_export_finished)
         self.refresh()
         self.set_login_state("not_checked")
 
@@ -136,6 +138,10 @@ class EnvatoSessionPanel(QWidget):
         self.reload_btn.clicked.connect(self.manager.reload)
         buttons.addWidget(self.reload_btn, 1)
         layout.addLayout(buttons)
+        self.export_btn = QPushButton("Export cookie…")
+        self.export_btn.setToolTip("Lưu phiên Envato hiện tại để nạp trên máy khác")
+        self.export_btn.clicked.connect(self._export_cookies)
+        layout.addWidget(self.export_btn)
         self.paste_btn = QPushButton("Dán cookie…")
         self.paste_btn.setIcon(_icon("notes.svg"))
         self.paste_btn.setToolTip("Dán JSON Cookie-Editor / cookies.txt / chuỗi name=value (bỏ liên kết file)")
@@ -178,8 +184,9 @@ class EnvatoSessionPanel(QWidget):
         layout.addStretch(1)
 
         hint = QLabel(
-            "Cần cookie của cả app.envato.com và account.envato.com: export ở 2 tab rồi ghép nối tiếp vào cùng file. "
-            "Hỗ trợ cookies.txt (Netscape), JSON của Cookie-Editor hoặc chuỗi name=value. "
+            "Nút Export cookie lưu cả phiên app.envato.com và account.envato.com. "
+            "File này cho phép đăng nhập như tài khoản của bạn, hãy chuyển bằng kênh an toàn và xóa sau khi nạp. "
+            "App vẫn hỗ trợ cookies.txt, JSON Cookie-Editor hoặc chuỗi name=value. "
             "Để file ngoài repo git (vd. thư mục .secrets), không để ở thư mục đồng bộ cloud."
         )
         hint.setWordWrap(True)
@@ -260,9 +267,40 @@ class EnvatoSessionPanel(QWidget):
     def _choose_file(self) -> None:
         current = self.manager.session.file_path()
         start = str(current.parent if current is not None and current.parent.is_dir() else _default_cookie_dir())
-        path, _ = QFileDialog.getOpenFileName(self, "Chọn file cookie Envato", start, "File cookie (*.txt);;Tất cả (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Chọn file cookie Envato", start, "File cookie (*.json *.txt);;Tất cả (*.*)")
         if path:
             self.manager.load_file(path)
+
+    def _export_cookies(self) -> None:
+        answer = QMessageBox.warning(
+            self,
+            "Export cookie Envato",
+            "File export có thể dùng để truy cập tài khoản Envato của bạn. "
+            "Chỉ lưu ở nơi an toàn, không gửi qua kênh công khai và xóa sau khi chuyển máy.\n\nTiếp tục export?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        start = _default_cookie_dir() / f"envato_cookies_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Lưu cookie Envato", str(start), "Cookie Envato (*.json);;Tất cả (*.*)",
+        )
+        if not path:
+            return
+        if not Path(path).suffix:
+            path += ".json"
+        if self.manager.export_file(path):
+            self.export_btn.setEnabled(False)
+            self.export_btn.setText("Đang export…")
+
+    def _on_export_finished(self, ok: bool, message: str) -> None:
+        self.export_btn.setEnabled(True)
+        self.export_btn.setText("Export cookie…")
+        if ok:
+            QMessageBox.information(self, "Export cookie Envato", message)
+        else:
+            QMessageBox.warning(self, "Export cookie Envato", message)
 
     def _paste_cookies(self) -> None:
         answer = ask_account_cookies(
