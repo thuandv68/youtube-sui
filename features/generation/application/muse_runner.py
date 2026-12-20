@@ -163,7 +163,11 @@ PROGRESS_REPLY_RE = re.compile(
     r"\b(đang|sẽ|bắt đầu)\s+(được\s+)?(tạo|dựng|render|xử lý)"
     # "tôi tạo lần lượt từng video" (18/12/2026)
     r"|\b(tôi|mình)\s+(sẽ\s+)?(tạo|làm|dựng)\b|lần lượt|từng video"
-    r"|\b(generating|creating|rendering|working on|will (now )?(create|generate)|being (generated|created|rendered|processed))\b",
+    # "Bắt đầu 3 video khẩu trang ... [T1]–[T3], tạo khung đầu ... rồi dựng video 9:16" (20/12/2026): Muse rảnh
+    # ngay sau câu này, thẻ video hiện sau ~2 phút; trước đây bị coi là "không trả video" và cho tài khoản nghỉ oan.
+    r"|^\s*bắt đầu\b|\brồi\s+(tạo|dựng|render)\b|\btạo khung đầu\b"
+    r"|\b(generating|creating|rendering|working on|will (now )?(create|generate)|being (generated|created|rendered|processed))\b"
+    r"|^\s*(starting|start)\b",
     re.IGNORECASE,
 )
 CODES_ONLY_RE = re.compile(r"(\s*\[[A-Za-z0-9_-]+\]\s*)+")
