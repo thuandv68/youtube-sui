@@ -101,6 +101,8 @@ class MuseAccountManager(QObject):
         self._login: MuseOtpLogin | None = None
         # Đã báo "dùng tokens" cho tài khoản này: không báo lại mỗi tin.
         self._tokens_notice = ""
+        # Tài khoản luồng này đang ngồi chờ hết tạm nghỉ ("" = không chờ): luồng khác không chờ/nhận trùng tài khoản này.
+        self._wait_account_id = ""
 
     @property
     def current_id(self) -> str:
@@ -114,13 +116,19 @@ class MuseAccountManager(QObject):
         """Tài khoản các luồng khác đang dùng (rỗng khi không chạy nhiều luồng).
 
         higher_only: chỉ các luồng ưu tiên hơn (số nhỏ hơn), tức luồng mà luồng này phải nhường khi trùng.
+        Không có higher_only thì gồm cả tài khoản luồng khác đang ngồi chờ hết tạm nghỉ (đã giữ chỗ): trước đây
+        mỗi luồng chỉ tránh tài khoản luồng khác đang dùng, nên cả 3 luồng cùng chờ một tài khoản, tới giờ cùng
+        chuyển sang nó rồi thấy nhau trùng và cùng bỏ cuộc.
         """
         if not self.in_use():
             return set()
-        return {
+        ids = {
             p.current_id for p in self.peers
             if p.current_id and p.in_use() and (not higher_only or p.lane_index < self.lane_index)
         }
+        if not higher_only:
+            ids |= {p._wait_account_id for p in self.peers if p._wait_account_id and p.in_use()}
+        return ids
 
     def _who(self) -> str:
         return f"[{self.lane_name}] " if self.lane_name else ""
@@ -356,6 +364,8 @@ class MuseAccountManager(QObject):
 
         def resume() -> None:
             self._wait_timer = None
+            # Thôi giữ chỗ: từ giờ tài khoản là tài khoản đang dùng của luồng này (luồng khác tránh qua current_id).
+            self._wait_account_id = ""
             self.wait_changed.emit(0.0, "")
             if self.current() is None or self.current().id != account.id:
                 self.switch_to(account.id, "hết tạm nghỉ")
@@ -367,6 +377,7 @@ class MuseAccountManager(QObject):
         timer.timeout.connect(resume)
         timer.start(int(max(1.0, until - now + 1) * 1000))
         self._wait_timer = timer
+        self._wait_account_id = account.id
         self.wait_changed.emit(until, account.name)
         return True
 
@@ -381,6 +392,7 @@ class MuseAccountManager(QObject):
         """Huỷ lượt chờ tài khoản hết tạm nghỉ (Dừng, hoặc gate mới thay thế): không tự đổi tài khoản về sau."""
         timer = getattr(self, "_wait_timer", None)
         self._wait_timer = None
+        self._wait_account_id = ""
         if timer is not None:
             timer.stop()
             timer.deleteLater()
