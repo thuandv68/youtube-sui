@@ -243,9 +243,6 @@ class FootageCard(QFrame):
         button.setStyleSheet(self._button_style("#1f2a3a", "#34455f", "#dbeafe"))
         return button
 
-    def is_selected_for_download(self) -> bool:
-        return self._selected_for_download
-
     def set_selected_for_download(self, selected: bool, emit_signal: bool = False) -> None:
         selected = bool(selected)
         if self._selected_for_download == selected:
@@ -495,9 +492,3 @@ class FootageCard(QFrame):
             event.accept()
             return
         super().mousePressEvent(event)
-
-
-
-
-
-

@@ -34,7 +34,6 @@ from app.paths import (
     app_icon_path,
     browser_profile_dir,
     google_flow_profile_dir,
-    globe_icon_path,
     meta_profile_dir,
     muse_profile_dir,
     user_data_dir,
@@ -78,7 +77,7 @@ from providers.stock.envato.login_check_script import CHECK_LOGIN_SCRIPT
 from infrastructure.proxy.proxy_service import proxy_signature, proxy_summary
 from providers.google_flow.extension_websocket_service import FlowExtensionWebSocketService
 from ui.pages.settings_page import SettingsPage
-from features.footage.ui.queue_table import QueueTableController
+from features.footage.ui.queue_table import PHASE_DOWNLOAD, PHASE_IDLE, PHASE_SEARCH, QueueTableController
 from ui.theme import APP_STYLE_SHEET, SECTION_TITLE_STYLE
 from ui.widgets.csv_dialog import choose_csv_file
 from ui.widgets.follow_scroll import follow_scroll_widget
@@ -1148,23 +1147,6 @@ class MainWindow(QMainWindow):
             if "muse.ai" not in self.muse_browser.current_url():
                 self._open_muse_home()
 
-    def _check_muse_login(self) -> None:
-        lane = self._muse_lane_tab()
-        if lane >= 1:
-            # Luồng 2/3: kiểm tra bằng đọc hạn mức (cũng xác nhận đăng nhập) trên trang điều khiển của luồng đó.
-            accounts = self.muse_lanes[lane][2]
-            if self.chat_video.running:
-                self._append_log("INFO", f"Đang tạo video: luồng Muse {lane + 1} tự kiểm tra trước mỗi tin.")
-            elif accounts.current() is not None:
-                accounts.check_current(lambda account, error: None)
-            return
-        self._set_muse_login_state(LOGIN_CHECKING)
-        if "muse.ai" not in self.muse_browser.current_url():
-            self._open_muse_home()
-            return
-        self._muse_login_check_attempts = 0
-        self.muse_browser.run_javascript(muse_dom_scripts.STATE_JS, self._handle_muse_login_check_result)
-
     def _maybe_check_muse_login_after_load(self, ok: bool) -> None:
         if not self._pending_muse_login_check_after_load:
             return
@@ -1586,7 +1568,7 @@ class MainWindow(QMainWindow):
         self.candidate_pools_by_row_id = {}
         self.rejected_candidate_ids_by_row_id = {}
         self.codex_session_id = ""
-        self.queue.phase = "idle"
+        self.queue.phase = PHASE_IDLE
         self._clear_grid()
         self.queue.populate(self.rows)
         self.grid_scroll.setUpdatesEnabled(False)
@@ -1611,8 +1593,6 @@ class MainWindow(QMainWindow):
                 f"({prefilled} có sẵn từ trước, {downloaded} do tool tải ở lần chạy trước).",
             )
         self._sync_search_progress_from_rows()
-
-
 
     def _update_queue_row(self, row: SearchInputRow) -> None:
         self.queue.set_status(row.row_id, self.queue.row_status_text(row.status), self.queue.row_status_color(row.status))
@@ -1886,43 +1866,8 @@ class MainWindow(QMainWindow):
             self.select_all_results_checkbox.setCheckState(Qt.CheckState.PartiallyChecked)
         self.select_all_results_checkbox.blockSignals(False)
 
-
-
     def _scroll_result_to_card(self, card: FootageCard) -> None:
         QTimer.singleShot(0, lambda card=card: follow_scroll_widget(self.grid_scroll, card, self.grid_layout.verticalSpacing()))
-
-    def _build_placeholder_cards_from_rows(self) -> None:
-        for row in self.rows:
-            if row.row_id in self.card_by_source_row_id:
-                continue
-            card = FootageCard(self._placeholder_candidate_for_row(row))
-            card.retry_requested.connect(self._retry_candidate_download)
-            card.selection_changed.connect(self._handle_result_card_selection_changed)
-            card.set_selected_for_download(False, emit_signal=False)
-            self.displayed_cards.append(card)
-            self.displayed_source_rows.add(row.row_id)
-            self.card_by_source_row_id[row.row_id] = card
-            self.card_by_candidate_id[card.candidate.candidate_id] = card
-        self._relayout_grid()
-        self._sync_result_selection_controls()
-
-    def _placeholder_candidate_for_row(self, row: SearchInputRow) -> StockCandidate:
-        return StockCandidate(
-            candidate_id=f"placeholder_{row.row_id}",
-            source_row_id=row.row_id,
-            source_row_number=row.row_number,
-            beat_id=row.beat_id,
-            asset_id=row.asset_id,
-            main_idea=row.main_idea,
-            visual_query=row.visual_query,
-            avoid=row.avoid,
-            search_query=row.visual_query,
-            title=row.visual_query or row.asset_id or row.beat_id or "Footage đang chờ",
-            item_url="",
-            item_type=row.item_type or "stock-video",
-            provider=normalize_source_provider(row.provider) or DEFAULT_SOURCE_PROVIDER,
-            raw_metadata={"placeholder_row_card": True},
-        )
 
     @staticmethod
     def _is_placeholder_candidate(candidate: StockCandidate) -> bool:
@@ -1982,7 +1927,7 @@ class MainWindow(QMainWindow):
         if not result.candidates:
             return
 
-        self.queue.phase = "search"
+        self.queue.phase = PHASE_SEARCH
         for candidate in result.candidates:
             row = self._row_by_id(candidate.source_row_id)
             if row:
@@ -2193,7 +2138,7 @@ class MainWindow(QMainWindow):
         if not self.rows:
             QMessageBox.information(self, "Chưa có CSV", "Hãy import CSV trước khi Start.")
             return
-        self.queue.phase = "search"
+        self.queue.phase = PHASE_SEARCH
         recovered_candidates = list(self.selected_candidates)
         if recovered_candidates:
             start_mode = self._ask_existing_recovery_start_mode()
@@ -2348,7 +2293,7 @@ class MainWindow(QMainWindow):
 
     def _on_download_started(self) -> None:
         self._stop_requested = False
-        self.queue.phase = "download"
+        self.queue.phase = PHASE_DOWNLOAD
         for card in self.displayed_cards:
             card.set_retry_visible(False)
         self.start_btn.setEnabled(False)

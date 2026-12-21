@@ -28,10 +28,6 @@ class MuseAccountLine:
         return any(spec.name == cookie_name for spec in self.specs)
 
 
-def looks_like_account_lines(text: str) -> bool:
-    return any("|" in line for line in text.splitlines())
-
-
 def parse_account_line(line: str) -> MuseAccountLine:
     name = email = otp_url = ""
     specs: list[CookieSpec] = []

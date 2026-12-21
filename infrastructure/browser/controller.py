@@ -71,10 +71,6 @@ class BrowserController(QObject):
         self.proxy_password = settings.proxy_password
         self.set_zoom_factor(settings.browser_zoom)
 
-    def get_zoom_factor(self) -> float:
-        """Trả về zoom factor hiện tại của browser."""
-        return self.zoom_factor
-
     def _on_load_finished(self, ok: bool) -> None:
         self.view.setZoomFactor(self.zoom_factor)
         self.load_finished.emit(ok)

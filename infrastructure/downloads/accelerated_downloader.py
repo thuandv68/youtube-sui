@@ -17,7 +17,6 @@ from infrastructure.downloads.download_logger import DownloadLogger
 
 
 ARIA2_CONNECTIONS = 4
-ARIA2_SPLIT = 4
 ARIA2_MIN_SPLIT_SIZE = "1M"
 # Một số host (pixabay.com) đứng sau Cloudflare và coi nhiều kết nối song song
 # từ cùng 1 IP là bot -> trả 429 (aria2c thoát với exit code 22). Với các host đó

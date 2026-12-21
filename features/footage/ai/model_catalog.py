@@ -42,8 +42,3 @@ CODEX_REASONING_OPTIONS = [
 ]
 CODEX_MODEL_VALUES = {value for _, value in CODEX_MODEL_OPTIONS}
 CODEX_REASONING_EFFORT_OPTIONS = [value for _, value in CODEX_REASONING_OPTIONS]
-
-
-def is_recommended_openai_model(model: str) -> bool:
-    """Kiểm tra model có được gắn nhãn recommend trong UI hay không."""
-    return model in OPENAI_RECOMMENDED_MODELS

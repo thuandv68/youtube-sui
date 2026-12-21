@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import uuid
@@ -34,11 +33,6 @@ def resolve_codex_cli_path() -> str | None:
     return shutil.which("codex")
 
 
-def codex_home_dir() -> Path:
-    """Thư mục cấu hình/cache của Codex CLI (mặc định `~/.codex`)."""
-    return Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-
-
 def build_codex_process(args: list[str], parent=None) -> QProcess | None:
     """Tạo sẵn QProcess gọi `codex <args>`, trả None nếu không tìm thấy CLI."""
     codex_path = resolve_codex_cli_path()
@@ -52,30 +46,6 @@ def build_codex_process(args: list[str], parent=None) -> QProcess | None:
     # QProcess.nullDevice() trả đúng device path (\\.\NUL) dùng được cho setStandardInputFile.
     process.setStandardInputFile(QProcess.nullDevice())
     return process
-
-
-def check_codex_login_status(timeout_ms: int = 8000) -> str:
-    """Kiểm tra trạng thái đăng nhập Codex CLI: 'logged_in' | 'logged_out' | 'unknown'."""
-    process = build_codex_process(["login", "status"])
-    if process is None:
-        return "unknown"
-
-    process.start()
-    if not process.waitForStarted(5000):
-        return "unknown"
-    if not process.waitForFinished(timeout_ms):
-        process.kill()
-        process.waitForFinished(2000)
-        return "unknown"
-
-    stdout = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
-    stderr = bytes(process.readAllStandardError()).decode("utf-8", errors="replace")
-    combined = f"{stdout}\n{stderr}".lower()
-    if "not logged in" in combined:
-        return "logged_out"
-    if "logged in" in combined:
-        return "logged_in"
-    return "logged_out" if process.exitCode() == 0 else "unknown"
 
 
 class CodexCliClient:

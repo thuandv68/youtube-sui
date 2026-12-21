@@ -14,7 +14,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWebEngineCore import QWebEngineProfile
 
-from features.generation.domain.meta_ai import META_DAILY_CAP, META_QUOTA_COOLDOWN_HOURS
+from features.generation.domain.meta_ai import META_DAILY_CAP
 from infrastructure.browser.controller import BrowserController
 from infrastructure.browser.cookie_import import CookieSpec, cookie_expiry, import_cookies
 from infrastructure.browser.identity import apply_chrome_identity
@@ -280,7 +280,3 @@ class MetaAccountManager(QObject):
 
     def videos_today(self, account: MetaAccount) -> int:
         return account.videos_on(today_key())
-
-    @staticmethod
-    def cooldown_hours() -> int:
-        return META_QUOTA_COOLDOWN_HOURS
