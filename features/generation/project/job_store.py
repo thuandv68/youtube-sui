@@ -73,21 +73,6 @@ def save_muse_batch_size(size: int) -> None:
     _write_json_atomic(settings_path(), payload)
 
 
-def load_chat_video_mode(default: str) -> str:
-    """Bên tạo video ở trang Muse/Meta lần trước (khóa `chat_video.mode`): both | muse | muse2 | muse3 | meta."""
-    section = _read_settings_file().get("chat_video")
-    mode = section.get("mode") if isinstance(section, dict) else None
-    return mode if mode in ("both", "muse", "muse2", "muse3", "meta") else default
-
-
-def save_chat_video_mode(mode: str) -> None:
-    payload = _read_settings_file()
-    section = payload.get("chat_video") if isinstance(payload.get("chat_video"), dict) else {}
-    section["mode"] = mode
-    payload["chat_video"] = section
-    _write_json_atomic(settings_path(), payload)
-
-
 def _csv_key(csv_path: str | Path) -> str:
     return hashlib.sha1(str(Path(csv_path).resolve()).lower().encode("utf-8")).hexdigest()[:16]
 

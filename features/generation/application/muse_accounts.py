@@ -5,7 +5,7 @@ hết hạn mức tuần thì chuyển sang tài khoản khác còn hạn mức 
 mới dùng tokens. Sau khi chuyển luôn đọc lại hạn mức để chắc tài khoản mới dùng được.
 
 Chế độ Muse ×2/×3: mỗi luồng một manager, dùng chung danh sách tài khoản, profile và bảng tạm nghỉ; mỗi luồng có
-trang điều khiển riêng và ô "tài khoản đang dùng" riêng trong store (`slot`). Khi chọn tài khoản để chuyển sang,
+trang điều khiển riêng và ô "tài khoản đang dùng" riêng trong store (`store.lane_account(lane_index)`). Khi chọn tài khoản để chuyển sang,
 một luồng không bao giờ lấy tài khoản luồng khác đang dùng; trùng tài khoản thì luồng số lớn hơn nhường
 (luồng 1 không nhường, luồng 2 nhường luồng 1, luồng 3 nhường luồng 1 và 2).
 """
@@ -66,7 +66,6 @@ class MuseAccountManager(QObject):
         client: MuseClient,
         parent: QObject | None = None,
         *,
-        slot: str = "current_id",
         lane_name: str = "",
         lane_index: int = 1,
         share_with: "MuseAccountManager | None" = None,
@@ -75,11 +74,10 @@ class MuseAccountManager(QObject):
         self.store = store
         self.browser = browser
         self.client = client
-        # Thuộc tính của store giữ tài khoản luồng này đang dùng: "current_id" (luồng 1), "lane2_id", "lane3_id".
-        self.slot = slot
         # Tên luồng ghi trong log ("Muse 2"); "" = luồng chính, log như trước.
         self.lane_name = lane_name
-        # Số thứ tự luồng (1, 2, 3): trùng tài khoản thì luồng số lớn hơn nhường.
+        # Số thứ tự luồng (1, 2, 3): trùng tài khoản thì luồng số lớn hơn nhường; tài khoản đang dùng ghi theo số này
+        # trong store (store.lane_account).
         self.lane_index = lane_index
         # Các luồng còn lại (chế độ Muse ×2/×3).
         self.peers: list[MuseAccountManager] = []
@@ -106,11 +104,11 @@ class MuseAccountManager(QObject):
 
     @property
     def current_id(self) -> str:
-        return str(getattr(self.store, self.slot) or "")
+        return self.store.lane_account(self.lane_index)
 
     @current_id.setter
     def current_id(self, account_id: str) -> None:
-        setattr(self.store, self.slot, account_id)
+        self.store.set_lane_account(self.lane_index, account_id)
 
     def peer_account_ids(self, *, higher_only: bool = False) -> set[str]:
         """Tài khoản các luồng khác đang dùng (rỗng khi không chạy nhiều luồng).
@@ -251,7 +249,7 @@ class MuseAccountManager(QObject):
             return
         was_current = account.id == self.current_id
         self.store.remove(account_id)
-        if was_current and self.store.accounts and self.slot == "current_id":
+        if was_current and self.store.accounts and self.lane_index <= 1:
             self.switch_to(self.current_id, "tài khoản cũ đã xóa")
         self.log_message.emit("INFO", f"Đã xóa tài khoản Muse \"{account.name}\" (dữ liệu đăng nhập xóa ở lần mở app sau).")
         self.accounts_changed.emit()

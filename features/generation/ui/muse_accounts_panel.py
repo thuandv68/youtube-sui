@@ -213,7 +213,6 @@ class _AccountList(QListWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         self.hover_pos = event.position().toPoint()
-        item = self.itemAt(self.hover_pos)
         hot = bool(self._part_at(self.hover_pos)[1])
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if hot else Qt.CursorShape.ArrowCursor)
         self.viewport().update()

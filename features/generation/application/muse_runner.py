@@ -34,7 +34,6 @@ from features.generation.domain.models import (
     JOB_GENERATING,
     JOB_PENDING,
     VideoJob,
-    expected_frame_size,
 )
 from features.generation.domain.mp4_probe import inspect_mp4
 from features.generation.domain.muse import (
@@ -60,7 +59,6 @@ from features.generation.domain.muse import (
 from features.generation.project.csv_loader import output_dir_for_csv, video_path_for
 from features.generation.project.job_store import (
     acquire_run_lock,
-    load_chat_inflight,
     refresh_run_lock,
     release_run_lock,
     save_chat_inflight,
@@ -161,6 +159,10 @@ REGION_BLOCK_RE = re.compile(
 )
 # Mỗi prompt bị trả về vì hạn chế khu vực tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
 MAX_REGION_RETRIES = 6
+# Loại lý do trả mã về hàng đợi (khóa của MuseRunner._retries).
+RETRY_LIMIT = "limit"
+RETRY_REGION = "region"
+RETRY_OVERLOAD = "overload"
 # Prompt bị từ chối thật (nội dung) thì không gửi lại.
 POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
 _FINAL_ERROR_RES = (VIDEO_LIMIT_RE, QUOTA_REPLY_RE, REGION_BLOCK_RE, OVERLOAD_RE, POLICY_NOTE_RE)
@@ -245,15 +247,14 @@ class MuseRunner(QObject):
         # Trang báo tài khoản hết lượt video 24 giờ: báo bộ quản lý tài khoản (khóa tài khoản, đổi sang tài khoản khác).
         # on_video_limit(weekly): True = hết lượt video theo tuần (khóa tới ngày đặt lại tuần).
         self.on_video_limit: Callable[[bool], None] | None = None
-        self._limit_retries: dict[str, int] = {}
         # Trang báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: báo bộ quản lý tài khoản (khóa, đổi tài khoản).
         self.on_region_blocked: Callable[[], None] | None = None
-        self._region_retries: dict[str, int] = {}
+        # Số lần mỗi mã đã bị trả về hàng đợi theo lý do: (RETRY_LIMIT/RETRY_REGION/RETRY_OVERLOAD, asset_id) → lần.
+        # Đặt lại mỗi lần Bắt đầu tạo.
+        self._retries: dict[tuple[str, str], int] = {}
         # Chủ thể có thật của tập (footage/anh_tham_chieu/): {"name", "names", "images"} hoặc None.
         self._subject: dict | None = None
         self._batch_subject = False
-        # Số lần mỗi job (theo asset_id) đã bị gửi lại vì Muse báo model quá tải.
-        self._overload_retries: dict[str, int] = {}
         # Số prompt mỗi tin; đổi giữa chừng thì áp dụng từ batch kế tiếp.
         self.batch_size = MUSE_BATCH_DEFAULT
         # Số luồng đang cùng lấy việc từ hàng đợi chung (bộ điều phối gán): dùng để chia đều phần cuối hàng đợi.
@@ -433,8 +434,7 @@ class MuseRunner(QObject):
         self._send_failures = 0
         self._stuck_retries = 0
         self._quota_retries = 0
-        self._overload_retries.clear()
-        self._limit_retries.clear()
+        self._retries.clear()
         self._chat_sent = -1
         set_aspect(load_aspect(self.csv_path.parent))
         self._frame_dir = self.csv_path.parent.joinpath(*FIRST_FRAME_DIR_PARTS)
@@ -824,9 +824,7 @@ class MuseRunner(QObject):
             return False
         text = hit.string[:200]
         ids = self._batch_ids()
-        if self.on_region_blocked is None or any(
-            self._region_retries.get(job.asset_id, 0) >= MAX_REGION_RETRIES for job in batch
-        ):
+        if self.on_region_blocked is None or any(self._tries(RETRY_REGION, job) >= MAX_REGION_RETRIES for job in batch):
             for job in list(batch):
                 self._fail(job, f"{self.spec.name} báo tài khoản không được tạo video: \"{text}\"")
             self._schedule_next()
@@ -836,17 +834,8 @@ class MuseRunner(QObject):
             f"{self.spec.name}: tài khoản không được tạo video (hạn chế khu vực / tắt tính năng) khi tạo {ids} (\"{text}\"). "
             "Đưa về hàng đợi, đổi tài khoản khác.",
         )
-        for job in batch:
-            self._region_retries[job.asset_id] = self._region_retries.get(job.asset_id, 0) + 1
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-        self._batch = []
-        if not self.stopping:
-            self._queue[:0] = batch
-        for job in batch:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
+        self._count_retry(RETRY_REGION, batch)
+        self._requeue(batch)
         self.on_region_blocked()
         self._schedule_next()
         return True
@@ -899,17 +888,7 @@ class MuseRunner(QObject):
             f"Mở đoạn chat mới và gửi lại (lần {self._stuck_retries}/{MAX_STUCK_RETRIES}).",
         )
         self._diag(f"tin kẹt: {state}")
-        for job in batch:
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-        self._batch = []
-        if not self.stopping:
-            self._queue[:0] = batch
-        for job in batch:
-            self.job_changed.emit(job)
-        # Đoạn chat hiện tại có tin kẹt: không gửi tiếp vào đó.
-        self._chat_sent = -1
+        self._requeue(batch)
         self._schedule_next()
 
     def _requeue_for_quota(self, batch: list[VideoJob]) -> bool:
@@ -919,43 +898,23 @@ class MuseRunner(QObject):
         self._quota_retries += 1
         ids = self._batch_ids()
         self._log("WARN", f"{self.spec.name} báo hết hạn mức khi tạo {ids}: \"{self._last_reply[:160]}\". Kiểm tra hạn mức rồi gửi lại.")
-        for job in batch:
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-        self._batch = []
-        if not self.stopping:
-            self._queue[:0] = batch
-        for job in batch:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
+        self._requeue(batch)
         self._schedule_next()
         return True
 
     def _requeue_overload(self, jobs: list[VideoJob]) -> list[VideoJob]:
         """Muse báo model quá tải cho các mã này: đưa về đầu hàng đợi để gửi lại, KHÔNG cho tài khoản nghỉ (lỗi máy chủ).
         Mã đã gửi lại đủ MAX_OVERLOAD_RETRIES lần thì giữ trong batch để báo lỗi. Trả về các mã đã đưa về hàng đợi."""
-        jobs = [job for job in jobs if self._overload_retries.get(job.asset_id, 0) < MAX_OVERLOAD_RETRIES]
+        jobs = [job for job in jobs if self._tries(RETRY_OVERLOAD, job) < MAX_OVERLOAD_RETRIES]
         if not jobs:
             return []
-        for job in jobs:
-            self._overload_retries[job.asset_id] = self._overload_retries.get(job.asset_id, 0) + 1
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-            if job in self._batch:
-                self._batch.remove(job)
-        tries = max(self._overload_retries[job.asset_id] for job in jobs)
+        tries = self._count_retry(RETRY_OVERLOAD, jobs)
         self._log(
             "WARN",
             f"{self.spec.name} báo model quá tải khi tạo {', '.join(job.asset_id for job in jobs)}. "
             f"Đưa về hàng đợi để gửi lại (lần {tries}/{MAX_OVERLOAD_RETRIES}), không đổi tài khoản.",
         )
-        if not self.stopping:
-            self._queue[:0] = jobs
-        for job in jobs:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
+        self._requeue(jobs)
         return jobs
 
     def _resolve_single(self, job: VideoJob, videos: list[dict[str, Any]], settled: bool) -> None:
@@ -1056,24 +1015,14 @@ class MuseRunner(QObject):
         """
         if self.on_video_limit is None:
             return False
-        if any(self._limit_retries.get(job.asset_id, 0) >= MAX_LIMIT_RETRIES for job in jobs):
+        if any(self._tries(RETRY_LIMIT, job) >= MAX_LIMIT_RETRIES for job in jobs):
             return False
-        for job in jobs:
-            self._limit_retries[job.asset_id] = self._limit_retries.get(job.asset_id, 0) + 1
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-            if job in self._batch:
-                self._batch.remove(job)
+        self._count_retry(RETRY_LIMIT, jobs)
         ids = ", ".join(job.asset_id for job in jobs)
         weekly = bool(WEEKLY_LIMIT_RE.search(self._last_reply))
         kind = "hết lượt video tuần" if weekly else "hết lượt video/ảnh 24 giờ"
         self._log("WARN", f"{self.spec.name}: tài khoản {kind} khi tạo {ids}. Đưa về hàng đợi, đổi tài khoản khác.")
-        if not self.stopping:
-            self._queue[:0] = jobs
-        for job in jobs:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
+        self._requeue(jobs)
         self.on_video_limit(weekly)
         return True
 
@@ -1086,6 +1035,16 @@ class MuseRunner(QObject):
                 self._fail(job, f"{self.spec.name} báo hết quota nhiều lần liên tiếp mà không đổi được tài khoản.")
             return
         self._log("WARN", f"{self.spec.name} hết quota khi tạo {ids}: đưa về hàng đợi để tạo lại.")
+        self._requeue(jobs)
+        if self.on_quota is not None:
+            self.on_quota()
+
+    def _requeue(self, jobs: list[VideoJob]) -> None:
+        """Rút các mã khỏi batch, đưa về đầu hàng đợi để gửi lại (Dừng rồi thì chỉ trả về trạng thái chờ).
+
+        Tin sau mở đoạn chat mới: đoạn chat này vừa có lỗi (kẹt, hết lượt, đổi tài khoản...).
+        """
+        jobs = list(jobs)
         for job in jobs:
             job.status = JOB_PENDING
             job.started_at = 0.0
@@ -1097,8 +1056,15 @@ class MuseRunner(QObject):
         for job in jobs:
             self.job_changed.emit(job)
         self._chat_sent = -1
-        if self.on_quota is not None:
-            self.on_quota()
+
+    def _tries(self, kind: str, job: VideoJob) -> int:
+        return self._retries.get((kind, job.asset_id), 0)
+
+    def _count_retry(self, kind: str, jobs: list[VideoJob]) -> int:
+        """Tăng số lần trả về hàng đợi vì `kind` của các mã; trả về số lần lớn nhất (để ghi log)."""
+        for job in jobs:
+            self._retries[(kind, job.asset_id)] = self._tries(kind, job) + 1
+        return max((self._tries(kind, job) for job in jobs), default=0)
 
     # ---------- tải video ----------
 
