@@ -38,9 +38,13 @@ def sanitize_filename_part(value: str, max_length: int = 160) -> str:
 
 
 def unique_filename(output_dir: Path, filename: str) -> str:
-    """Nếu file đã tồn tại thì thêm `_02`, `_03`."""
+    """Nếu file đã tồn tại thì thêm `_02`, `_03`.
+
+    Ngoại lệ: file còn `<tên>.aria2` bên cạnh = bản tải dở (app bị tắt giữa chừng) → giữ đúng tên để aria2c
+    `--continue` tải tiếp; trước đây bản dở + `.aria2` nằm lại và tool tải bản mới `_02` (1221_pra, 1222_ing).
+    """
     path = output_dir / filename
-    if not path.exists():
+    if not path.exists() or path.with_name(path.name + ".aria2").exists():
         return filename
 
     stem = path.stem
