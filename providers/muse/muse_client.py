@@ -42,7 +42,8 @@ FILL_TO_SUBMIT_MS = 500
 SEND_CONFIRM_SEC = 25
 SUBMIT_ATTEMPTS = 6
 SUBMIT_RETRY_MS = 1500
-DOWNLOAD_TIMEOUT_SEC = 120
+# Đọc trực tiếp file trên máy ảo Muse: mỗi lần đọc chờ tới 600 s theo dung lượng, thử 3 lần (dom_scripts.start_download_js).
+DOWNLOAD_TIMEOUT_SEC = 1500
 ATTACH_TIMEOUT_SEC = 60
 CHUNK_CHARS = 1024 * 1024
 USAGE_TIMEOUT_SEC = 8
