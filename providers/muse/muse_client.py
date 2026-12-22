@@ -509,7 +509,10 @@ class MuseClient(QObject):
                 return
             chunk = str(data.get("chunk") or "")
             total = int(data.get("total") or 0)
-            info.update(mime=data.get("mime"), size=data.get("size"), label=data.get("label") or info.get("label"))
+            info.update(
+                mime=data.get("mime"), size=data.get("size"), label=data.get("label") or info.get("label"),
+                src_scheme=data.get("src_scheme") or info.get("src_scheme"), direct=data.get("direct") or "",
+            )
             chunks.append(chunk)
             if chunk and offset + len(chunk) < total:
                 read(offset + len(chunk))

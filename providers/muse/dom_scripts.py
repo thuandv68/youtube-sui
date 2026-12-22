@@ -443,7 +443,7 @@ if (!slot) return reply(false, "no_download", "Mất dữ liệu tải (trang Mu
 if (slot.state === "error") return reply(false, "download_error", slot.error || "Không đọc được video");
 if (slot.state !== "done") return reply(true, "loading", "", { state: slot.state, size: slot.size || 0 });
 return reply(true, "chunk", "", {
-  state: "done", mime: slot.mime, size: slot.size, label: slot.label,
+  state: "done", mime: slot.mime, size: slot.size, label: slot.label, src_scheme: slot.src_scheme, direct: slot.direct || "",
   total: slot.b64.length, chunk: slot.b64.slice(offset, offset + length),
 });
 """)
