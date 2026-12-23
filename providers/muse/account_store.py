@@ -73,6 +73,11 @@ class MuseAccount:
             return True
         return bool(self.free_reset_at) and now >= self.free_reset_at
 
+    def exhausted(self) -> bool:
+        """Đã hết lượt (hạn mức tuần đầy hoặc bị khóa hết lượt video): tool tự bỏ tick khi đang tạo, tự tick lại khi
+        tới ngày đặt lại."""
+        return (self.free_percent is not None and self.free_percent >= 100) or self.video_limit_until > 0
+
     def tokens_available(self) -> bool:
         return self.tokens_percent is None or self.tokens_percent < 100
 
@@ -88,7 +93,11 @@ class MuseAccount:
 
 
 def earliest_reset(accounts: list[MuseAccount]) -> float:
-    resets = [a.free_reset_at for a in accounts if a.enabled and not a.cookie_invalid and a.free_reset_at]
+    # Gồm cả tài khoản tool tự bỏ tick vì hết lượt (tới ngày đặt lại sẽ tự tick lại).
+    resets = [
+        a.free_reset_at for a in accounts
+        if (a.enabled or a.exhausted()) and not a.cookie_invalid and not a.region_blocked and a.free_reset_at
+    ]
     return min(resets) if resets else 0.0
 
 
