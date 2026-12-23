@@ -165,6 +165,8 @@ GOOGLE_FLOW_CHECK_LOGIN_SCRIPT = r"""
 """
 
 SHOW_TEMP_IMPORT_DB_BUTTON = False
+# Chu kỳ kiểm tra tài khoản Muse tới ngày đặt lại hạn mức (chỉ đọc dữ liệu đã lưu, không mở trang Muse).
+MUSE_REVIVE_INTERVAL_MS = 5 * 60 * 1000
 # Menu tạm ẩn (trang vẫn tồn tại, vẫn mở được bằng code/ctl.py show): Tạo video VEO3, Đăng nhập Google Flow, Đăng nhập Meta AI.
 SHOW_VEO3_MENU = False
 SHOW_GOOGLE_FLOW_MENU = False
@@ -328,6 +330,13 @@ class MainWindow(QMainWindow):
         self.meta_browser.load_finished.connect(self._maybe_check_meta_login_after_load)
         self._pending_meta_login_check_after_load = False
         self.chat_video = ChatVideoDispatcher([lane[3] for lane in self.muse_lanes], self.meta_runner, self.chat_video_queue, self)
+        # Tài khoản Muse tới ngày đặt lại hạn mức: tự tick dùng lại lúc mở app (đợi khung Nhật ký dựng xong) và định kỳ;
+        # đang chạy nhiều luồng mà có luồng đã rút lui vì hết tài khoản thì cho luồng đó chạy tiếp.
+        self._muse_revive_timer = QTimer(self)
+        self._muse_revive_timer.setInterval(MUSE_REVIVE_INTERVAL_MS)
+        self._muse_revive_timer.timeout.connect(self._revive_muse_accounts)
+        self._muse_revive_timer.start()
+        QTimer.singleShot(3000, self._revive_muse_accounts)
         self.runner = JobRunner(self.browser)
         self.downloader = DownloadRunner(self.browser)
         self._apply_settings(self.settings, announce=False)
@@ -1105,7 +1114,26 @@ class MainWindow(QMainWindow):
         self._set_muse_login_state(LOGIN_CHECKING)
         self.muse_browser.load_url(MUSE_HOME_URL)
 
+    def _revive_muse_accounts(self) -> None:
+        if self.muse_accounts.busy:
+            return
+        self.muse_accounts.revive_reset_accounts()
+        chat_video = self.chat_video
+        if not chat_video.running or chat_video.stopping:
+            return
+        active = chat_video.runners()
+        for index, (_browser, _client, accounts, runner) in enumerate(self.muse_lanes, start=1):
+            if runner in active and runner.retired and not runner.running and accounts.spare_ready():
+                runner.retired = False
+                if runner.resume():
+                    self._append_log("INFO", f"Muse {index}: có tài khoản Muse sẵn sàng lại, luồng này chạy tiếp.")
+                else:
+                    runner.retired = True
+
     def _on_muse_accounts_changed(self) -> None:
+        # Người dùng vừa tick tài khoản / đặt lại trạng thái lúc đang chạy: luồng đã rút lui chạy tiếp ngay.
+        if getattr(self, "chat_video", None) is not None:
+            QTimer.singleShot(0, self._revive_muse_accounts)
         # Luồng 1 vừa đổi sang đúng tài khoản luồng 2/3 (hoặc tài khoản luồng đó bị xóa): luồng đó nhận tài khoản khác.
         # Không làm khi đang tạo video (gate tự xử lý) hay khi đang kiểm tra lần lượt mọi tài khoản.
         chat_video = getattr(self, "chat_video", None)

@@ -602,6 +602,12 @@ class MuseVideoPage(QWidget):
     def _refresh_active(self) -> None:
         if not self.runner.running:
             return
+        # Thông báo dừng (hết tài khoản, CSV bị khóa...) chỉ đúng lúc báo: có luồng đang gửi tin lại (tài khoản vừa
+        # đặt lại hạn mức được tick, luồng rút lui chạy tiếp) thì bỏ, trang theo tình hình hiện tại.
+        if self.alert.kind == "alert":
+            runners = getattr(self.runner, "runners", lambda: [self.runner])()
+            if any(r.running and not r.stopping and not r.retired for r in runners):
+                self.alert.dismiss()
         now = time.time()
         self._update_progress(now)
         for job in self.jobs:

@@ -271,6 +271,42 @@ class MuseAccountManager(QObject):
             if enabled:
                 self._wake_all()
 
+    def revive_reset_accounts(self) -> list[str]:
+        """Tài khoản đang bỏ tick vì đã hết lượt (hết hạn mức tuần hoặc bị khóa hết lượt video) mà đã tới giờ đặt lại:
+        tự tick lại để xoay vòng dùng tiếp. Gọi lúc mở app và trước mỗi lần chọn tài khoản (gate). Trả tên các tài
+        khoản vừa bật.
+
+        Tài khoản bỏ tick khi còn hạn mức (người dùng tự loại) không bị bật lại; tài khoản bị chặn khu vực hoặc vướng
+        checkpoint đăng nhập cũng không (cần người dùng xử lý tay)."""
+        now = time.time()
+        revived = []
+        for account in self.store.accounts:
+            if account.enabled or account.region_blocked or account.login_checkpoint:
+                continue
+            weekly_reset = account.free_percent is not None and account.free_percent >= 100 and account.weekly_available(now)
+            limit_over = 0 < account.video_limit_until <= now
+            if weekly_reset or limit_over:
+                account.enabled = True
+                account.video_limit_until = 0.0
+                revived.append(account.name)
+        if revived:
+            self.store.save()
+            names = ", ".join(f'"{name}"' for name in revived)
+            self.log_message.emit("INFO", f"{self._who()}Tài khoản Muse đã tới ngày đặt lại hạn mức, tự tick dùng lại: {names}.")
+            self.accounts_changed.emit()
+        return revived
+
+    def spare_ready(self) -> bool:
+        """Còn tài khoản được tick, sẵn sàng (còn hạn mức tuần, không tạm nghỉ, đăng nhập được) mà các luồng khác chưa
+        dùng: luồng đã rút lui vì hết tài khoản chạy tiếp được."""
+        now = time.time()
+        peer_ids = self.peer_account_ids()
+        return any(
+            a.enabled and a.id not in peer_ids and not a.region_blocked and self._login_ok(a)
+            and not self.cooling(a.id, now) and a.weekly_available(now)
+            for a in self.store.accounts
+        )
+
     def count_video(self) -> None:
         self.store.count_video(self.current_id)
         self.accounts_changed.emit()
@@ -622,6 +658,7 @@ class MuseAccountManager(QObject):
         if not self.store.accounts:
             callback(True, "", False)
             return
+        self.revive_reset_accounts()
         claimed = self._claim_own_account()
         if claimed is None:
             lanes = 1 + sum(1 for p in self.peers if p.in_use())
