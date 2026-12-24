@@ -450,11 +450,6 @@ class GoogleFlowVideoWorkflow:
             raise ValueError("URL asset phải dùng HTTPS và thuộc host được cho phép")
         return url
 
-    def handle_extension_message(self, message: object) -> None:
-        """Điểm vào cho các mẫu message của extension; định nghĩa routing sau khi đã rà soát schema message."""
-        raise NotImplementedError("Chưa triển khai routing message của extension.")
-
-
 def _request_debug_summary(request: UrlRequest) -> str:
     query = parse_qs(urlsplit(request.full_url).query)
     body = request.data.decode("utf-8", errors="replace") if request.data else ""

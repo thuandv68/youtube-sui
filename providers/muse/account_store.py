@@ -73,6 +73,11 @@ class MuseAccount:
             return True
         return bool(self.free_reset_at) and now >= self.free_reset_at
 
+    def exhausted(self) -> bool:
+        """Đã hết lượt (hạn mức tuần đầy hoặc bị khóa hết lượt video): tool tự bỏ tick khi đang tạo, tự tick lại khi
+        tới ngày đặt lại."""
+        return (self.free_percent is not None and self.free_percent >= 100) or self.video_limit_until > 0
+
     def tokens_available(self) -> bool:
         return self.tokens_percent is None or self.tokens_percent < 100
 
@@ -88,7 +93,11 @@ class MuseAccount:
 
 
 def earliest_reset(accounts: list[MuseAccount]) -> float:
-    resets = [a.free_reset_at for a in accounts if a.enabled and not a.cookie_invalid and a.free_reset_at]
+    # Gồm cả tài khoản tool tự bỏ tick vì hết lượt (tới ngày đặt lại sẽ tự tick lại).
+    resets = [
+        a.free_reset_at for a in accounts
+        if (a.enabled or a.exhausted()) and not a.cookie_invalid and not a.region_blocked and a.free_reset_at
+    ]
     return min(resets) if resets else 0.0
 
 
@@ -192,9 +201,9 @@ class MuseAccountStore:
         self.path = data_dir / ACCOUNTS_FILE_NAME
         self.accounts: list[MuseAccount] = []
         self.current_id = ""
-        # Tài khoản của luồng Muse thứ hai/thứ ba (chế độ Muse ×2/×3); "" = luồng đó tự chọn khi chạy.
-        self.lane2_id = ""
-        self.lane3_id = ""
+        # Tài khoản của luồng Muse 2, 3... (chế độ Muse ×N): số luồng → id; "" = luồng đó tự chọn khi chạy.
+        # Luồng 1 dùng current_id. Trong file ghi thành "lane2_id", "lane3_id"...
+        self.lane_ids: dict[int, str] = {}
         self.auto_rotate = True
         # Profile của tài khoản đã xóa: đang mở thì chưa xóa được, xóa ở lần mở app sau.
         self.trash: list[str] = []
@@ -212,8 +221,9 @@ class MuseAccountStore:
             if isinstance(item, dict) and item.get("id") and item.get("profile")
         ]
         self.current_id = str(raw.get("current_id") or "")
-        self.lane2_id = str(raw.get("lane2_id") or "")
-        self.lane3_id = str(raw.get("lane3_id") or "")
+        self.lane_ids = {
+            int(m.group(1)): str(value or "") for key, value in raw.items() if (m := re.fullmatch(r"lane(\d+)_id", key))
+        }
         self.auto_rotate = bool(raw.get("auto_rotate", True))
         self.trash = [str(p) for p in raw.get("trash") or [] if isinstance(p, str)]
         if self.trash:
@@ -228,8 +238,7 @@ class MuseAccountStore:
     def save(self) -> None:
         payload = {
             "current_id": self.current_id,
-            "lane2_id": self.lane2_id,
-            "lane3_id": self.lane3_id,
+            **{f"lane{lane}_id": account_id for lane, account_id in sorted(self.lane_ids.items())},
             "auto_rotate": self.auto_rotate,
             "trash": self.trash,
             "accounts": [asdict(account) for account in self.accounts],
@@ -241,6 +250,16 @@ class MuseAccountStore:
 
     def current(self) -> MuseAccount | None:
         return self.get(self.current_id)
+
+    def lane_account(self, lane: int) -> str:
+        """Id tài khoản luồng Muse `lane` (1 = luồng chính) đang dùng; "" khi chưa có."""
+        return self.current_id if lane <= 1 else self.lane_ids.get(lane, "")
+
+    def set_lane_account(self, lane: int, account_id: str) -> None:
+        if lane <= 1:
+            self.current_id = account_id
+        else:
+            self.lane_ids[lane] = account_id
 
     def profile_dir(self, account: MuseAccount) -> Path:
         path = self.data_dir / account.profile
@@ -263,10 +282,9 @@ class MuseAccountStore:
         self.accounts = [a for a in self.accounts if a.id != account_id]
         if self.current_id == account_id:
             self.current_id = self.accounts[0].id if self.accounts else ""
-        if self.lane2_id == account_id:
-            self.lane2_id = ""
-        if self.lane3_id == account_id:
-            self.lane3_id = ""
+        for lane, lane_account in self.lane_ids.items():
+            if lane_account == account_id:
+                self.lane_ids[lane] = ""
         self.save()
 
     def remove_all(self) -> int:

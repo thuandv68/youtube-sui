@@ -267,11 +267,9 @@ for (const m of items) {
           const video = {
             video: videos.length,
             label: clean(c.getAttribute("aria-label")).slice(0, 200),
-            // Muse 2026-12: ô kết quả chỉ có poster (data-hatch-video-poster); <video> chỉ mount trong
-            // media viewer. Có poster = video đã tạo xong, start_download_js sẽ mở viewer để đọc blob.
-            has_src: inline || viewer || c.hasAttribute("data-hatch-video-poster"),
-            viewer: viewer || c.hasAttribute("data-hatch-video-poster"),
-            placeholder: !inline && !viewer && !c.hasAttribute("data-hatch-video-poster") && isPlaceholder(c),
+            has_src: inline || viewer,
+            viewer,
+            placeholder: !inline && !viewer && isPlaceholder(c),
             ready_state: v ? v.readyState : -1,
           };
           videos.push(video);
@@ -309,67 +307,6 @@ for (const part of bodyTail.split(/(?<=[.!?])\s+/)) {
 return reply(true, "poll", "", {
   seq, videos, texts, busy, sending, status: status.slice(0, 80), reply_count: items.length, path: location.pathname,
   notices: [...new Set(notices)].filter((t) => /quốc gia|khu vực|lãnh thổ|countr|region|territor|location/i.test(t)).slice(0, 5),
-});
-""")
-
-
-def hover_missing_video_js(key: str) -> str:
-    """Cuộn tới và hover lần lượt các ô video chưa có src.
-
-    Muse hiện chỉ hydrate player sau khi con trỏ đi qua ô kết quả. Script lo phần cuộn/xác định
-    tọa độ và phát event DOM; MuseClient còn gửi một mouse-move qua QWebEngineView để Chromium
-    cập nhật trạng thái :hover bằng input của trang, kể cả khi cửa sổ điều khiển nằm ngoài màn hình.
-    """
-    return _wrap(f"const key = {json.dumps(key)};\n" + r"""
-const matches = userMatches(key);
-if (!matches.length) return reply(false, "no_user_message", "Không thấy tin đã gửi trong chat Muse");
-const wrappers = replyOf(matches[matches.length - 1])
-  .flatMap((m) => [...m.querySelectorAll("[data-hatch-video-wrapper]")]);
-const missing = wrappers.filter((wrapper) => {
-  const video = wrapper.querySelector("video");
-  const source = video && (video.currentSrc || video.src || (video.querySelector("source") || {}).src || "");
-  return !source;
-});
-if (!missing.length) return reply(true, "nothing_to_hover", "", { missing: 0 });
-
-const state = store();
-const cursorKey = "hover:" + key;
-const cursor = Number(state[cursorKey] || 0) % missing.length;
-state[cursorKey] = cursor + 1;
-const wrapper = missing[cursor];
-wrapper.scrollIntoView({ block: "center", inline: "center" });
-const rect = wrapper.getBoundingClientRect();
-if (rect.width <= 0 || rect.height <= 0) {
-  return reply(false, "hidden_video", "Ô video chưa có kích thước", { missing: missing.length });
-}
-const x = Math.max(1, Math.min(innerWidth - 2, rect.left + rect.width / 2));
-const y = Math.max(1, Math.min(innerHeight - 2, rect.top + rect.height / 2));
-const target = document.elementFromPoint(x, y) || wrapper;
-const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y };
-// Muse bind hover ở nhiều lớp khác nhau tùy phiên bản UI: có bản nghe ở
-// wrapper, có bản nghe ở player con. Phát event cho cả hai để player hydrate.
-for (const node of [...new Set([target, wrapper])]) {
-  if (typeof PointerEvent === "function") {
-    for (const type of ["pointerover", "pointerenter", "pointermove"]) {
-      node.dispatchEvent(new PointerEvent(type, { ...init, pointerType: "mouse", isPrimary: true }));
-    }
-  }
-  for (const type of ["mouseover", "mouseenter", "mousemove"]) {
-    node.dispatchEvent(new MouseEvent(type, init));
-  }
-}
-// Một số bản Muse chỉ mount player sau focus/click vào ô kết quả, không phản hồi
-// synthetic mouse event. Click/focus ở mức wrapper và control con là fallback an toàn.
-try { wrapper.focus({ preventScroll: true }); } catch (_) {}
-try { target.focus({ preventScroll: true }); } catch (_) {}
-try { wrapper.click(); } catch (_) {}
-try { target.click(); } catch (_) {}
-for (const control of wrapper.querySelectorAll('button, [role="button"]')) {
-  try { control.click(); } catch (_) {}
-}
-return reply(true, "hovered_video", "", {
-  x, y, missing: missing.length, video: wrappers.indexOf(wrapper),
-  snapshot: wrapper.outerHTML.slice(0, 5000),
 });
 """)
 
@@ -442,7 +379,79 @@ const fetchVideo = async (firstSrc) => {
   }
   return blob;
 };
-resolveSrc()
+// Đọc thẳng file trên máy ảo Muse (2026-12-22, 1222_ing): trình xem tự lấy video qua kênh "fs.raw" với hạn cứng 60 s
+// ("media request timed out: fs.raw") → mạng chậm (VPN ~100 KB/s) thì clip > ~5 MB không bao giờ hiện, tool kẹt
+// "Đang tải về 100%". Đối tượng fs của Muse (trong state React của thẻ video) có stat/read đọc theo khúc 1 MB qua
+// RPC "/fs/read", không có hạn 60 s → đọc trực tiếp, hạn chờ theo dung lượng, thử lại; hỏng hẳn mới quay về trình xem.
+const MP4_PATH = /\/workspace\/video-projects\/[0-9a-f-]+\/([A-Za-z0-9_.-]+)\.mp4/;
+const fiberOf = (el) => el[Object.keys(el).find((k) => k.startsWith("__reactFiber"))];
+const findFs = () => {
+  let fs = null; const seen = new WeakSet();
+  const skip = ["_owner", "return", "child", "sibling", "stateNode", "alternate", "_store"];
+  const chk = (v, d) => {
+    if (fs || d > 4 || !v || typeof v !== "object" || seen.has(v) || v instanceof Node) return;
+    seen.add(v);
+    try {
+      if (typeof v.read === "function" && typeof v.stat === "function" && typeof v.rawFetch === "function") { fs = v; return; }
+      for (const [k, x] of Object.entries(v).slice(0, 60)) { if (!skip.includes(k)) chk(x, d + 1); if (fs) return; }
+    } catch (e) { /* getter lỗi: bỏ qua */ }
+  };
+  for (const el of [wrapper, ...document.querySelectorAll("[data-hatch-video-wrapper]")]) {
+    for (let f = fiberOf(el); f && !fs; f = f.return) {
+      for (let s = f.memoizedState, m = 0; s && !fs && m < 40; s = s.next, m++) chk(s.memoizedState, 0);
+    }
+    if (fs) break;
+  }
+  return fs;
+};
+const findPath = () => {
+  const found = []; const seen = new WeakSet();
+  const scan = (v, d) => {
+    if (d > 6 || !v) return;
+    if (typeof v === "string") { const m = v.match(MP4_PATH); if (m) found.push(m); return; }
+    if (typeof v !== "object" || seen.has(v) || v instanceof Node) return;
+    seen.add(v);
+    try { for (const x of Object.values(v).slice(0, 80)) scan(x, d + 1); } catch (e) { /* bỏ qua */ }
+  };
+  for (let f = fiberOf(wrapper), i = 0; f && i < 6; f = f.return, i++) scan(f.memoizedProps, 0);
+  // Đúng tên mã; không có thì chỉ nhận khi props của thẻ chỉ trỏ tới đúng một file.
+  const hit = found.find((m) => assetId && m[1] === assetId);
+  if (hit) return hit[0];
+  const uniq = [...new Set(found.map((m) => m[0]))];
+  return uniq.length === 1 ? uniq[0] : "";
+};
+const withTimeout = (work, ms, what) => {
+  const ctl = new AbortController();
+  return Promise.race([work(ctl.signal), sleep(ms).then(() => { ctl.abort(); throw new Error(what + " quá " + Math.round(ms / 1000) + "s"); })]);
+};
+const directRead = async () => {
+  const fs = findFs(), path = findPath();
+  if (!fs || !path) { slot.direct = !fs ? "không thấy fs" : "không thấy đường dẫn file"; return null; }
+  slot.path = path;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const st = await withTimeout(() => fs.stat(path), 30000, "fs.stat");
+      const size = Number(st && st.data && st.data.size || st && st.size || 0);
+      // Hạn chờ tính ở 40 KB/s, trong khoảng 60–600 s.
+      const ms = Math.min(600000, Math.max(60000, size / 40));
+      const x = await withTimeout((signal) => fs.read(path, { encoding: "base64", maxBytes: 200 * 1024 * 1024, signal }), ms, "fs.read");
+      const d = x && x.data !== undefined ? x.data : x;
+      const b64 = typeof d === "string" ? d : (d && (d.content || d.data_base64 || d.data));
+      if (typeof b64 !== "string") throw new Error("fs.read trả dạng lạ");
+      const head = atob(b64.slice(0, 16));
+      if (head.slice(4, 8) !== "ftyp") throw new Error("file không phải MP4");
+      const bytes = Math.floor(b64.length * 3 / 4) - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
+      if (size && bytes !== size) throw new Error("thiếu dữ liệu " + bytes + "/" + size);
+      slot.size = bytes;
+      return b64;
+    } catch (e) {
+      slot.direct = "lần " + attempt + ": " + String(e && e.message || e);
+      await sleep(3000 * attempt);
+    }
+  }
+  return null;
+};
+const viaViewer = () => resolveSrc()
   .then((src) => { slot.src_scheme = src.split(":")[0]; return fetchVideo(src); })
   .then((blob) => new Promise((resolve, reject) => {
     slot.mime = blob.type || "video/mp4";
@@ -452,15 +461,21 @@ resolveSrc()
     reader.onerror = () => reject(reader.error || new Error("FileReader lỗi"));
     reader.readAsDataURL(blob);
   }))
-  .then((url) => {
-    slot.b64 = url.slice(url.indexOf(",") + 1);
+  .then((url) => url.slice(url.indexOf(",") + 1))
+  .finally(() => { if (useViewer) closeViewer(); });
+(inlineSrc ? Promise.resolve(null) : directRead())
+  .then((b64) => {
+    if (b64) { slot.mime = "video/mp4"; slot.src_scheme = "fs"; return b64; }
+    return viaViewer();
+  })
+  .then((b64) => {
+    slot.b64 = b64;
     slot.state = "done";
   })
   .catch((e) => {
     slot.state = "error";
-    slot.error = String(e && e.message || e);
-  })
-  .finally(() => { if (useViewer) closeViewer(); });
+    slot.error = String(e && e.message || e) + (slot.direct ? " [đọc trực tiếp hỏng — " + slot.direct + "]" : "");
+  });
 return reply(true, "started", "", { label: slot.label, src_scheme: inlineSrc ? inlineSrc.split(":")[0] : "viewer" });
 """)
 
@@ -473,26 +488,14 @@ if (!slot) return reply(false, "no_download", "Mất dữ liệu tải (trang Mu
 if (slot.state === "error") return reply(false, "download_error", slot.error || "Không đọc được video");
 if (slot.state !== "done") return reply(true, "loading", "", { state: slot.state, size: slot.size || 0 });
 return reply(true, "chunk", "", {
-  state: "done", mime: slot.mime, size: slot.size, label: slot.label,
+  state: "done", mime: slot.mime, size: slot.size, label: slot.label, src_scheme: slot.src_scheme, direct: slot.direct || "",
   total: slot.b64.length, chunk: slot.b64.slice(offset, offset + length),
 });
 """)
 
 
 def release_js(token: str) -> str:
-    """Xóa dữ liệu tạm và đóng media viewer (nếu đang mở) để lần tải sau mở lại sạch."""
-    return _wrap(f"const token = {json.dumps(token)};\n" + r"""
-delete store()[token];
-const dialog = [...document.querySelectorAll('[role="dialog"][data-hatch-media-lightbox]')]
-  .find((d) => d.dataset.state !== "closed");
-if (dialog) {
-  const close = [...dialog.querySelectorAll("button")]
-    .find((b) => /close|đóng/i.test(b.getAttribute("aria-label") || ""));
-  if (close) close.click();
-  else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
-}
-return reply(true, "released", "");
-""")
+    return _wrap(f"const token = {json.dumps(token)};\ndelete store()[token];\nreturn reply(true, 'released', '');")
 
 
 # Hộp thoại Cài đặt (mở bằng phím Ctrl+, thật; sự kiện JS giả không mở được menu/hộp thoại).

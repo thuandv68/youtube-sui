@@ -66,11 +66,6 @@ def row_recovery_key(row: SearchInputRow) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def row_allows_recovery(row: SearchInputRow) -> bool:
-    """Hàm tương thích cho các chỗ gọi/test cũ."""
-    return bool(str(getattr(row, "path", "") or "").strip())
-
-
 def legacy_row_recovery_key(row: SearchInputRow) -> str:
     """Key cũ không bao gồm asset_id/path."""
     payload = {
@@ -104,10 +99,6 @@ def _row_identity_payload(row: SearchInputRow) -> dict[str, Any]:
         "visual_query": row.visual_query,
         "avoid": row.avoid,
     }
-
-
-def _paths_match(left: object, right: object) -> bool:
-    return str(left or "").strip().casefold() == str(right or "").strip().casefold()
 
 
 def load_recovery(csv_path: str | Path, rows: list[SearchInputRow]) -> RecoveryLoadResult | None:

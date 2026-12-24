@@ -5,7 +5,7 @@ hết hạn mức tuần thì chuyển sang tài khoản khác còn hạn mức 
 mới dùng tokens. Sau khi chuyển luôn đọc lại hạn mức để chắc tài khoản mới dùng được.
 
 Chế độ Muse ×2/×3: mỗi luồng một manager, dùng chung danh sách tài khoản, profile và bảng tạm nghỉ; mỗi luồng có
-trang điều khiển riêng và ô "tài khoản đang dùng" riêng trong store (`slot`). Khi chọn tài khoản để chuyển sang,
+trang điều khiển riêng và ô "tài khoản đang dùng" riêng trong store (`store.lane_account(lane_index)`). Khi chọn tài khoản để chuyển sang,
 một luồng không bao giờ lấy tài khoản luồng khác đang dùng; trùng tài khoản thì luồng số lớn hơn nhường
 (luồng 1 không nhường, luồng 2 nhường luồng 1, luồng 3 nhường luồng 1 và 2).
 """
@@ -23,6 +23,7 @@ from infrastructure.browser.cookie_import import CookieSpec, cookie_expiry, impo
 from infrastructure.browser.identity import apply_chrome_identity
 from providers.muse.account_store import (
     LEGACY_PROFILE,
+    STATUS_ALL_OUT,
     STATUS_READY,
     MuseAccount,
     MuseAccountStore,
@@ -66,7 +67,6 @@ class MuseAccountManager(QObject):
         client: MuseClient,
         parent: QObject | None = None,
         *,
-        slot: str = "current_id",
         lane_name: str = "",
         lane_index: int = 1,
         share_with: "MuseAccountManager | None" = None,
@@ -75,11 +75,10 @@ class MuseAccountManager(QObject):
         self.store = store
         self.browser = browser
         self.client = client
-        # Thuộc tính của store giữ tài khoản luồng này đang dùng: "current_id" (luồng 1), "lane2_id", "lane3_id".
-        self.slot = slot
         # Tên luồng ghi trong log ("Muse 2"); "" = luồng chính, log như trước.
         self.lane_name = lane_name
-        # Số thứ tự luồng (1, 2, 3): trùng tài khoản thì luồng số lớn hơn nhường.
+        # Số thứ tự luồng (1, 2, 3): trùng tài khoản thì luồng số lớn hơn nhường; tài khoản đang dùng ghi theo số này
+        # trong store (store.lane_account).
         self.lane_index = lane_index
         # Các luồng còn lại (chế độ Muse ×2/×3).
         self.peers: list[MuseAccountManager] = []
@@ -104,26 +103,34 @@ class MuseAccountManager(QObject):
         apply_chrome_identity(self._blank_profile)
         # Đã báo "dùng tokens" cho tài khoản này: không báo lại mỗi tin.
         self._tokens_notice = ""
+        # Tài khoản luồng này đang ngồi chờ hết tạm nghỉ ("" = không chờ): luồng khác không chờ/nhận trùng tài khoản này.
+        self._wait_account_id = ""
 
     @property
     def current_id(self) -> str:
-        return str(getattr(self.store, self.slot) or "")
+        return self.store.lane_account(self.lane_index)
 
     @current_id.setter
     def current_id(self, account_id: str) -> None:
-        setattr(self.store, self.slot, account_id)
+        self.store.set_lane_account(self.lane_index, account_id)
 
     def peer_account_ids(self, *, higher_only: bool = False) -> set[str]:
         """Tài khoản các luồng khác đang dùng (rỗng khi không chạy nhiều luồng).
 
         higher_only: chỉ các luồng ưu tiên hơn (số nhỏ hơn), tức luồng mà luồng này phải nhường khi trùng.
+        Không có higher_only thì gồm cả tài khoản luồng khác đang ngồi chờ hết tạm nghỉ (đã giữ chỗ): trước đây
+        mỗi luồng chỉ tránh tài khoản luồng khác đang dùng, nên cả 3 luồng cùng chờ một tài khoản, tới giờ cùng
+        chuyển sang nó rồi thấy nhau trùng và cùng bỏ cuộc.
         """
         if not self.in_use():
             return set()
-        return {
+        ids = {
             p.current_id for p in self.peers
             if p.current_id and p.in_use() and (not higher_only or p.lane_index < self.lane_index)
         }
+        if not higher_only:
+            ids |= {p._wait_account_id for p in self.peers if p._wait_account_id and p.in_use()}
+        return ids
 
     def _who(self) -> str:
         return f"[{self.lane_name}] " if self.lane_name else ""
@@ -207,6 +214,8 @@ class MuseAccountManager(QObject):
         import_cookies(self.profile_for(account), specs, clear_existing=True)
         account.cookie_expires = cookie_expiry(specs, SESSION_COOKIE)
         account.cookie_invalid = False
+        # Vừa cập nhật cookie: tài khoản dùng lại được, tick lại (có thể đã bị bỏ tick vì mất đăng nhập).
+        account.enabled = True
         self.store.save()
 
     def rename(self, account_id: str, name: str) -> None:
@@ -227,6 +236,7 @@ class MuseAccountManager(QObject):
             account.video_limit_until = 0.0
             account.region_blocked = False
             account.login_checkpoint = False
+            account.enabled = True
             self._login_failed.pop(account.id, None)
             self._cooldown.pop(account.id, None)
             self.store.save()
@@ -246,7 +256,7 @@ class MuseAccountManager(QObject):
             return
         was_current = account.id == self.current_id
         self.store.remove(account_id)
-        if was_current and self.store.accounts and self.slot == "current_id":
+        if was_current and self.store.accounts and self.lane_index <= 1:
             self.switch_to(self.current_id, "tài khoản cũ đã xóa")
         self.log_message.emit("INFO", f"Đã xóa tài khoản Muse \"{account.name}\" (dữ liệu đăng nhập xóa ở lần mở app sau).")
         self.accounts_changed.emit()
@@ -290,6 +300,53 @@ class MuseAccountManager(QObject):
             if enabled:
                 self._wake_all()
 
+    def _untick(self, account: MuseAccount, why: str, *, comes_back: bool) -> None:
+        """Đang tạo mà tài khoản không tạo được nữa (hết lượt, hạn chế khu vực, mất đăng nhập): bỏ tick để khỏi xoay
+        vòng sang. `comes_back`: hết lượt → tới giờ đặt lại thì revive_reset_accounts tự tick lại; còn lại người dùng
+        sửa xong (cập nhật cookie, Đặt lại trạng thái) thì tick lại."""
+        if not account.enabled:
+            return
+        account.enabled = False
+        self.store.save()
+        after = "tự tick lại khi tới giờ đặt lại hạn mức" if comes_back else "sửa xong thì tick lại hoặc bấm Đặt lại trạng thái"
+        self.log_message.emit("WARN", f"{self._who()}Tài khoản Muse \"{account.name}\" {why}: bỏ tick ({after}).")
+        self.accounts_changed.emit()
+
+    def revive_reset_accounts(self) -> list[str]:
+        """Tài khoản đang bỏ tick vì đã hết lượt (hết hạn mức tuần hoặc bị khóa hết lượt video) mà đã tới giờ đặt lại:
+        tự tick lại để xoay vòng dùng tiếp. Gọi lúc mở app và trước mỗi lần chọn tài khoản (gate). Trả tên các tài
+        khoản vừa bật.
+
+        Tài khoản bỏ tick khi còn hạn mức (người dùng tự loại) không bị bật lại; tài khoản bị chặn khu vực hoặc vướng
+        checkpoint đăng nhập cũng không (cần người dùng xử lý tay)."""
+        now = time.time()
+        revived = []
+        for account in self.store.accounts:
+            if account.enabled or account.region_blocked or account.login_checkpoint:
+                continue
+            # Hết lượt mà đã qua giờ đặt lại (hạn mức tuần và khóa hết lượt video, nếu có, đều đã hết).
+            if account.exhausted() and account.weekly_available(now) and account.video_limit_until <= now:
+                account.enabled = True
+                account.video_limit_until = 0.0
+                revived.append(account.name)
+        if revived:
+            self.store.save()
+            names = ", ".join(f'"{name}"' for name in revived)
+            self.log_message.emit("INFO", f"{self._who()}Tài khoản Muse đã tới ngày đặt lại hạn mức, tự tick dùng lại: {names}.")
+            self.accounts_changed.emit()
+        return revived
+
+    def spare_ready(self) -> bool:
+        """Còn tài khoản được tick, sẵn sàng (còn hạn mức tuần, không tạm nghỉ, đăng nhập được) mà các luồng khác chưa
+        dùng: luồng đã rút lui vì hết tài khoản chạy tiếp được."""
+        now = time.time()
+        peer_ids = self.peer_account_ids()
+        return any(
+            a.enabled and a.id not in peer_ids and not a.region_blocked and self._login_ok(a)
+            and not self.cooling(a.id, now) and a.weekly_available(now)
+            for a in self.store.accounts
+        )
+
     def count_video(self) -> None:
         self.store.count_video(self.current_id)
         self.accounts_changed.emit()
@@ -327,6 +384,7 @@ class MuseAccountManager(QObject):
             account.video_limit_until = now + VIDEO_LIMIT_COOLDOWN_SECONDS
             kind = "hết lượt video 24 giờ"
         self.store.save()
+        self._untick(account, kind, comes_back=True)
         until = time.strftime("%H:%M %d/%m", time.localtime(account.video_limit_until))
         self.log_message.emit("WARN", f"{self._who()}Tài khoản Muse \"{account.name}\" {kind}, không dùng tới {until}.")
         self.accounts_changed.emit()
@@ -338,6 +396,7 @@ class MuseAccountManager(QObject):
             return
         account.region_blocked = True
         self.store.save()
+        self._untick(account, "bị hạn chế khu vực", comes_back=False)
         self.log_message.emit(
             "WARN",
             f"{self._who()}Tài khoản Muse \"{account.name}\" bị hạn chế tạo video theo quốc gia/khu vực: bỏ khỏi xoay vòng "
@@ -381,6 +440,8 @@ class MuseAccountManager(QObject):
 
         def resume() -> None:
             self._wait_timer = None
+            # Thôi giữ chỗ: từ giờ tài khoản là tài khoản đang dùng của luồng này (luồng khác tránh qua current_id).
+            self._wait_account_id = ""
             self.wait_changed.emit(0.0, "")
             if self.current() is None or self.current().id != account.id:
                 self.switch_to(account.id, "hết tạm nghỉ")
@@ -392,6 +453,7 @@ class MuseAccountManager(QObject):
         timer.timeout.connect(resume)
         timer.start(int(max(1.0, until - now + 1) * 1000))
         self._wait_timer = timer
+        self._wait_account_id = account.id
         self.wait_changed.emit(until, account.name)
         return True
 
@@ -406,6 +468,7 @@ class MuseAccountManager(QObject):
         """Huỷ lượt chờ tài khoản hết tạm nghỉ (Dừng, hoặc gate mới thay thế): không tự đổi tài khoản về sau."""
         timer = getattr(self, "_wait_timer", None)
         self._wait_timer = None
+        self._wait_account_id = ""
         if timer is not None:
             timer.stop()
             timer.deleteLater()
@@ -637,6 +700,7 @@ class MuseAccountManager(QObject):
         if not self.store.accounts:
             callback(True, "", False)
             return
+        self.revive_reset_accounts()
         claimed = self._claim_own_account()
         if claimed is None:
             lanes = 1 + sum(1 for p in self.peers if p.in_use())
@@ -660,6 +724,9 @@ class MuseAccountManager(QObject):
             callback(True, "", claimed)
             return
         if not any(a.enabled for a in self.store.accounts):
+            if any(a.exhausted() for a in self.store.accounts):
+                callback(False, self.exhausted_message(), False)
+                return
             callback(False, "Chưa chọn tài khoản Muse nào để xoay vòng (tick ô ở cột # trong danh sách tài khoản).", False)
             return
         tried: set[str] = set()
@@ -671,6 +738,10 @@ class MuseAccountManager(QObject):
                 return
             tried.add(account.id)
             now = time.time()
+            if account.status(now) == STATUS_ALL_OUT:
+                self._untick(account, "hết hạn mức tuần và tokens", comes_back=True)
+            elif account.cookie_invalid and not self._login_ok(account):
+                self._untick(account, "mất đăng nhập, không tự đăng nhập lại được", comes_back=False)
             peer_ids = self.peer_account_ids()
             # Đọc được hạn mức và còn hạn mức tuần (hoặc không đọc được nhưng vẫn đăng nhập): dùng tiếp.
             cooling = self.cooling(account.id, now)
@@ -702,12 +773,14 @@ class MuseAccountManager(QObject):
                 return
             if account.id in peer_ids:
                 reason = "luồng khác đang dùng"
-            elif not account.enabled:
-                reason = "không chọn xoay vòng"
+            elif account.status(now) == STATUS_ALL_OUT:
+                reason = "hết hạn mức tuần và tokens"
             elif account.cookie_invalid:
                 reason = "cookie hết hiệu lực"
             elif account.region_blocked:
                 reason = "bị hạn chế khu vực"
+            elif not account.enabled:
+                reason = "không chọn xoay vòng"
             else:
                 reason = "tạm nghỉ" if cooling else "hết hạn mức tuần"
             self.switch_to(target.id, f"\"{account.name}\" {reason}")

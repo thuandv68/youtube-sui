@@ -7,11 +7,6 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from providers.stock.envato.constants import DEFAULT_ENVATO_SEARCH_URL_TEMPLATE
 
 
-def build_stock_video_search_url(query: str, search_url_template: str = DEFAULT_ENVATO_SEARCH_URL_TEMPLATE) -> str:
-    """Tạo URL search video bằng cách thay query param `term`."""
-    return build_envato_search_url(query, search_url_template)
-
-
 def build_envato_search_url(
     query: str,
     search_url_template: str = DEFAULT_ENVATO_SEARCH_URL_TEMPLATE,
@@ -69,8 +64,3 @@ def normalize_search_url_template(value: str, default_template: str = DEFAULT_EN
 def is_valid_search_url_template(value: str) -> bool:
     """Kiểm tra URL template có đúng trang search Envato hay không."""
     return normalize_search_url_template(value) == (value or "").strip()
-
-
-def default_search_url_preview(query: str = "tiger") -> str:
-    """Tạo URL preview từ template mặc định."""
-    return build_stock_video_search_url(query, DEFAULT_ENVATO_SEARCH_URL_TEMPLATE)

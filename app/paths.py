@@ -112,14 +112,3 @@ def logout_icon_path() -> Path:
 def chevron_down_icon_path() -> Path:
     """Icon mũi tên xuống dùng cho combobox trong Settings."""
     return assets_dir() / "icons" / "chevron-down.svg"
-
-
-
-def globe_icon_path() -> Path:
-    """Icon nút Kiểm tra proxy."""
-    return assets_dir() / "icons" / "globe.svg"
-
-
-def download_icon_path() -> Path:
-    """Icon nút Download trong Result."""
-    return assets_dir() / "icons" / "download.svg"

@@ -19,8 +19,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QKeyEvent, QMouseEvent
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QWidget
@@ -44,10 +44,11 @@ FILL_TO_SUBMIT_MS = 500
 SEND_CONFIRM_SEC = 25
 SUBMIT_ATTEMPTS = 6
 SUBMIT_RETRY_MS = 1500
+# Đọc trực tiếp file trên máy ảo Muse: mỗi lần đọc chờ tới 600 s theo dung lượng, thử 3 lần (dom_scripts.start_download_js).
+DOWNLOAD_TIMEOUT_SEC = 1500
 ATTACH_TIMEOUT_SEC = 60
 ATTACH_RETRY_MS = 500
 ATTACH_FALLBACK_WAIT_MS = 3000
-DOWNLOAD_TIMEOUT_SEC = 120
 CHUNK_CHARS = 1024 * 1024
 USAGE_TIMEOUT_SEC = 8
 SINGLE_BAR_CONFIRM_MS = 1500
@@ -104,7 +105,6 @@ class MuseClient(QObject):
             Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.view.setMouseTracking(True)
         # Không giữ app sống sau khi đóng cửa sổ chính.
         self.view.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self._attach_page(self.page)
@@ -122,7 +122,6 @@ class MuseClient(QObject):
         self._ready_timer = QTimer(self)
         self._ready_timer.setSingleShot(True)
         self._ready_timer.timeout.connect(self._probe_ready)
-        self._hovering_missing_video = False
 
     def _attach_page(self, page: QWebEnginePage) -> None:
         self.view.setPage(page)
@@ -181,8 +180,7 @@ class MuseClient(QObject):
     # ---------- sẵn sàng / đăng nhập ----------
 
     def _keep_visible(self) -> None:
-        """Hiện cửa sổ điều khiển ngoài vùng desktop, không che giao diện chính."""
-        # Widget vẫn visible với Chromium nhưng không phủ lên cửa sổ app chính.
+        """Hiện cửa sổ điều khiển ở ngoài màn hình (Muse cần trang visible mới chạy)."""
         self.view.move(-10000, -10000)
         if not self.view.isVisible():
             self.view.show()
@@ -505,108 +503,7 @@ class MuseClient(QObject):
 
     def poll(self, key: str, callback: ResultCallback) -> None:
         self.remember_chat_url()
-        def on_polled(result: dict[str, Any] | None, error: str) -> None:
-            callback(result, error)
-            if error or not (result or {}).get("ok") or self._hovering_missing_video:
-                return
-            videos = ((result or {}).get("data") or {}).get("videos") or []
-            if not any(isinstance(video, dict) and not video.get("has_src") for video in videos):
-                return
-            hover_script = getattr(self.scripts, "hover_missing_video_js", None)
-            if hover_script is None:
-                return
-            self._hovering_missing_video = True
-            self.run(hover_script(key), self._on_missing_video_hovered)
-
-        self.run(self.scripts.poll_js(key), on_polled)
-
-    def _on_missing_video_hovered(self, result: dict[str, Any] | None, error: str) -> None:
-        self._hovering_missing_video = False
-        if error or not (result or {}).get("ok"):
-            message = error or (result or {}).get("message") or "không rõ lỗi"
-            self.diag.emit(f"không hover được ô video: {message}")
-            return
-        data = (result or {}).get("data") or {}
-        snapshot = str(data.get("snapshot") or "")
-        if snapshot:
-            self.diag.emit(f"snapshot ô video: {snapshot}")
-        if "x" not in data or "y" not in data:
-            return
-        # CSS :hover của Muse không được kích hoạt ổn định khi QWebEngineView nằm
-        # ngoài desktop. Cho Chromium một vùng hiển thị thật trong lúc phát input,
-        # nhưng để cửa sổ gần như trong suốt và trả nó ra ngoài ngay sau đó.
-        screen = QApplication.primaryScreen()
-        if screen is not None:
-            self.view.setWindowOpacity(0.01)
-            self.view.move(screen.availableGeometry().topLeft())
-            self.view.show()
-            self.view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
-        self._send_mouse_move(float(data["x"]), float(data["y"]))
-        # Video viewer của Muse lấy gateway token theo phiên workspace. Sau khi
-        # reload/thread mới, token cũ có thể còn trong WebEngine; refresh session
-        # trước khi click để Muse Set-Cookie được verwerkt trước khi player mount.
-        self.page.runJavaScript(
-            "fetch('/api/session', {credentials:'include', cache:'no-store'})"
-            ".then(r => { window.__ytsMuseSessionStatus = r.status; return r.text(); })"
-            ".catch(() => { window.__ytsMuseSessionStatus = -1; });"
-        )
-        QTimer.singleShot(
-            900,
-            lambda x=float(data["x"]), y=float(data["y"]): self._send_mouse_click(x, y),
-        )
-        # Không đưa view ra ngoài desktop ngay sau click: Muse hủy nguồn video khi
-        # document bị rời trạng thái visible trong lúc HatchVideoPlayerProvider tải.
-        # Lớp gần như trong suốt vẫn giữ app chính nhìn thấy.
-        self.view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.diag.emit(
-            f"hover ô video {int(data.get('video') or 0) + 1} "
-            f"({int(data.get('missing') or 0)} ô đang chờ dữ liệu)"
-        )
-
-    def _restore_hidden_view(self) -> None:
-        """Đưa cửa sổ điều khiển về ngoài desktop sau khi Muse nhận hover."""
-        self.view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
-        self.view.setWindowOpacity(1.0)
-        self.view.move(-10000, -10000)
-
-    def _send_mouse_move(self, x: float, y: float) -> None:
-        """Gửi input chuột vào Chromium mà không di chuyển con trỏ thật của người dùng."""
-        width = max(2, self.view.width())
-        height = max(2, self.view.height())
-        x = max(1.0, min(float(width - 2), x))
-        y = max(1.0, min(float(height - 2), y))
-        # Đi qua một điểm lân cận trước để Chromium luôn nhận được chuyển động, kể cả nhiều
-        # wrapper sau khi scroll đều có tâm ở cùng một tọa độ viewport.
-        for local in (QPointF(max(1.0, x - 3.0), max(1.0, y - 3.0)), QPointF(x, y)):
-            global_pos = QPointF(self.view.mapToGlobal(QPoint(round(local.x()), round(local.y()))))
-            event = QMouseEvent(
-                QEvent.Type.MouseMove,
-                local,
-                local,
-                global_pos,
-                Qt.MouseButton.NoButton,
-                Qt.MouseButton.NoButton,
-                Qt.KeyboardModifier.NoModifier,
-            )
-            QApplication.sendEvent(self.view, event)
-
-    def _send_mouse_click(self, x: float, y: float) -> None:
-        """Gửi click thật vào QWebEngineView để React nhận như thao tác người dùng."""
-        width = max(2, self.view.width())
-        height = max(2, self.view.height())
-        point = QPointF(max(1.0, min(float(width - 2), x)), max(1.0, min(float(height - 2), y)))
-        global_pos = QPointF(self.view.mapToGlobal(QPoint(round(point.x()), round(point.y()))))
-        for event_type in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
-            event = QMouseEvent(
-                event_type,
-                point,
-                point,
-                global_pos,
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton if event_type == QEvent.Type.MouseButtonPress else Qt.MouseButton.NoButton,
-                Qt.KeyboardModifier.NoModifier,
-            )
-            QApplication.sendEvent(self.view, event)
+        self.run(self.scripts.poll_js(key), callback)
 
     # ---------- tải video ----------
 
@@ -627,17 +524,7 @@ class MuseClient(QObject):
             if error or not (result or {}).get("ok"):
                 finish(None, error or str((result or {}).get("message")))
                 return
-            data = (result or {}).get("data") or {}
-            # Poster-only card: viewer is open, wait for its video element to mount.
-            if (result or {}).get("code") == "viewer_opened":
-                if time.time() > deadline:
-                    finish(None, "Muse mở media viewer quá lâu, không thấy nguồn video")
-                    return
-                QTimer.singleShot(700, lambda: self.run(
-                    self.scripts.start_download_js(key, index, token), on_started
-                ))
-                return
-            info.update(data)
+            info.update((result or {}).get("data") or {})
             read(0)
 
         def read(offset: int) -> None:
@@ -656,7 +543,10 @@ class MuseClient(QObject):
                 return
             chunk = str(data.get("chunk") or "")
             total = int(data.get("total") or 0)
-            info.update(mime=data.get("mime"), size=data.get("size"), label=data.get("label") or info.get("label"))
+            info.update(
+                mime=data.get("mime"), size=data.get("size"), label=data.get("label") or info.get("label"),
+                src_scheme=data.get("src_scheme") or info.get("src_scheme"), direct=data.get("direct") or "",
+            )
             chunks.append(chunk)
             if chunk and offset + len(chunk) < total:
                 read(offset + len(chunk))

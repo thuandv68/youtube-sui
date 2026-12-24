@@ -1,7 +1,6 @@
 """Constants riêng của provider Envato (URL trang, template search mặc định)."""
 
 ENVATO_HOME_URL = "https://app.envato.com/"
-ENVATO_SEARCH_URL = "https://app.envato.com/search"
 
 DEFAULT_ENVATO_SEARCH_URL_TEMPLATE = (
     "https://app.envato.com/search?"

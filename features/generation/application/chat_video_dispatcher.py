@@ -40,6 +40,8 @@ MODE_LABELS = {
 }
 # Chế độ nhiều luồng Muse → số luồng Muse.
 MUSE_LANES = {MODE_MUSE2: 2, MODE_MUSE3: 3}
+# Số luồng Muse app dựng sẵn (mỗi luồng một trang điều khiển + tab trình duyệt).
+MUSE_LANE_MAX = max(MUSE_LANES.values())
 # Mỗi luồng sau khởi động lệch thêm chừng này (luồng 2: 8 s, luồng 3: 16 s): các trang không gửi tin/tải video cùng lúc.
 SECOND_LANE_DELAY_MS = 8000
 # Chạy xong cả danh sách mà còn video lỗi: tự tạo lại các video lỗi, tối đa chừng này vòng (lỗi có thể do tài khoản
@@ -54,13 +56,12 @@ class ChatVideoDispatcher(QObject):
     alert = Signal(str, str)
 
     def __init__(
-        self, muse: MuseRunner, meta: MuseRunner, queue: list[VideoJob], parent: QObject | None = None,
-        *, muse2: MuseRunner | None = None, muse3: MuseRunner | None = None,
+        self, lanes: list[MuseRunner], meta: MuseRunner, queue: list[VideoJob], parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self.muse = muse
-        self.muse2 = muse2
-        self.muse3 = muse3
+        # Các luồng Muse theo thứ tự (luồng 1 trước); chế độ Muse ×N dùng N luồng đầu.
+        self.lanes = list(lanes)
+        self.muse = self.lanes[0]
         self.meta = meta
         self._queue = queue
         # Mặc định chỉ Muse: chạy đúng luồng cũ (runner Meta không được dùng).
@@ -73,7 +74,7 @@ class ChatVideoDispatcher(QObject):
         self._retrying = False
         # Một timer cho mỗi luồng sau luồng đầu (luồng i khởi động sau i × SECOND_LANE_DELAY_MS).
         self._stagger_timers: list[QTimer] = []
-        for lane in (1, 2):
+        for lane in range(1, len(self.lanes)):
             timer = QTimer(self)
             timer.setSingleShot(True)
             timer.timeout.connect(lambda lane=lane: self._start_staggered(lane))
@@ -88,7 +89,7 @@ class ChatVideoDispatcher(QObject):
             runner.lane_count = self._lane_count
 
     def all_runners(self) -> list[MuseRunner]:
-        return [r for r in (self.muse, self.muse2, self.muse3, self.meta) if r is not None]
+        return [*self.lanes, self.meta]
 
     # ---------- giao diện giống MuseRunner ----------
 
@@ -107,18 +108,15 @@ class ChatVideoDispatcher(QObject):
 
     def runners(self) -> list[MuseRunner]:
         if self.mode in MUSE_LANES:
-            lanes = [r for r in (self.muse, self.muse2, self.muse3) if r is not None]
-            return lanes[: MUSE_LANES[self.mode]]
+            return self.lanes[: MUSE_LANES[self.mode]]
         return {MODE_MUSE: [self.muse], MODE_META: [self.meta]}.get(self.mode, [self.muse, self.meta])
-
-    def max_muse_lanes(self) -> int:
-        return len([r for r in (self.muse, self.muse2, self.muse3) if r is not None])
 
     def set_mode(self, mode: str) -> None:
         if mode not in MODES or self.running:
             return
-        if mode in MUSE_LANES and MUSE_LANES[mode] > self.max_muse_lanes():
-            mode = MODE_MUSE2 if self.max_muse_lanes() >= 2 else MODE_MUSE
+        if MUSE_LANES.get(mode, 1) > len(self.lanes):
+            # Ít luồng hơn chế độ cần: dùng chế độ nhiều luồng lớn nhất có đủ luồng.
+            mode = max((m for m, n in MUSE_LANES.items() if n <= len(self.lanes)), key=MUSE_LANES.get, default=MODE_MUSE)
         self.mode = mode
         # Nhiều luồng Muse: log ghi "Muse 1"/"Muse 2"/"Muse 3" để biết luồng nào.
         self.muse.spec = replace(MUSE_SPEC, name="Muse 1") if mode in MUSE_LANES else MUSE_SPEC

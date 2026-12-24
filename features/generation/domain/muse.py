@@ -8,7 +8,6 @@ from pathlib import Path
 
 # Giá trị ghi vào cột `provider` của CSV cho video tạo bằng Muse.
 MUSE_PROVIDER = "muse"
-MUSE_VIDEO_PREFIX = "Tạo video 16:9"
 # Muse không trả % tiến trình: dùng thời gian trung bình để ước tính, quá timeout thì báo lỗi.
 MUSE_EXPECTED_SECONDS = 180
 MUSE_TIMEOUT_SECONDS = 15 * 60
@@ -101,11 +100,6 @@ SUBJECT_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 # Muse Image tối đa 4 ảnh / lượt trả lời → 3 clip có chủ thể / tin (còn 1 suất sửa lại ảnh).
 SUBJECT_BATCH_MAX = 3
 SUBJECT_IMAGES_MAX = 6
-# Có ảnh đầu vào thì Muse Video ra 1248×704 (ảnh dọc lẫn vào: 1152×752); Muse chuẩn hoá bằng lệnh này trước khi giao.
-MUSE_NORMALIZE_CMD = (
-    'ffmpeg -i in.mp4 -vf "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720" '
-    "-c:v libx264 -pix_fmt yuv420p -r 24 -c:a copy out.mp4"
-)
 
 
 def load_subject(folder: Path) -> dict | None:

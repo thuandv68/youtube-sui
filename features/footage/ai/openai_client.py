@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -82,6 +83,10 @@ class OpenAIClient:
             raise OpenAIClientError(f"Không kết nối được OpenAI API: {exc.reason}") from exc
         except TimeoutError as exc:
             raise OpenAIClientError("OpenAI API quá thời gian chờ.") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            # urlopen không bọc lỗi lúc đọc trả lời (RemoteDisconnected, ConnectionAborted/Reset, IncompleteRead) thành
+            # URLError → lọt qua vòng thử lại và dừng cả lượt tìm footage (2026-12-20, 1221_pri B018_A034).
+            raise OpenAIClientError(f"Mất kết nối OpenAI API: {type(exc).__name__}: {exc}") from exc
 
         try:
             raw = json.loads(raw_body)

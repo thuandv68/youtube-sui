@@ -34,7 +34,6 @@ from features.generation.domain.models import (
     JOB_GENERATING,
     JOB_PENDING,
     VideoJob,
-    expected_frame_size,
 )
 from features.generation.domain.mp4_probe import inspect_mp4
 from features.generation.domain.muse import (
@@ -60,7 +59,6 @@ from features.generation.domain.muse import (
 from features.generation.project.csv_loader import output_dir_for_csv, video_path_for
 from features.generation.project.job_store import (
     acquire_run_lock,
-    load_chat_inflight,
     refresh_run_lock,
     release_run_lock,
     save_chat_inflight,
@@ -78,25 +76,18 @@ RECOVER_BUSY_SEC = 600
 # Muse hết bận mà câu trả lời đứng yên chừng này lần poll thì coi là đã trả lời xong
 # (vd. chỉ báo lỗi bằng chữ, không có video): báo lỗi ngay thay vì chờ hết timeout.
 SETTLE_POLLS = 4
-# Muse đôi khi trả một câu xác nhận trước rồi mới tạo video. Đây chưa phải kết quả cuối;
-# nếu coi danh sách video rỗng là "tất cả đã sẵn sàng" (all([]) == True), runner sẽ bỏ
-# đoạn chat và không tải các video xuất hiện muộn.
-INTERIM_REPLY_RE = re.compile(
-    r"^\s*(?:(?:\.\.\.|…)(?:\s*\|\s*(?:\.\.\.|…))*|"
-    r".*(?:đã\s+nhận|tôi\s+(?:sẽ|đang)\s+tạo|i(?:'ll|\s+will)\s+(?:create|generate)|"
-    r"(?:received|got)\b.*\bprompts?)\b.*)\s*$",
+# Quy tắc (20/12/2026): Muse rảnh giữa chừng, chỉ báo tiến độ ("Đang tạo…", "Bắt đầu 3 video…", "[B004] [B005]")
+# rồi thẻ video mới hiện sau vài phút — đoán "đã xong mà không có video" từ chữ trả lời nhiều lần sai, làm tài khoản
+# nghỉ oan và gửi lại tốn hạn mức. Nên mã nào chưa có video thì CHỜ tới hết giờ batch, chỉ chốt sớm khi Muse báo
+# đúng một trong các lỗi chắc chắn không ra video: hết lượt video 24 giờ / tuần, hết hạn mức, hạn chế khu vực hoặc
+# tài khoản bị tắt tạo video, model quá tải, prompt bị từ chối vì chính sách.
+# Muse báo model quá tải ("Thất bại: model quá tải.", 19/12/2026): lỗi phía máy chủ, không do tài khoản/prompt →
+# gửi lại mã đó (không cho tài khoản nghỉ), tối đa chừng này lần rồi mới báo lỗi.
+OVERLOAD_RE = re.compile(
+    r"quá tải|overload|at capacity|high demand|too busy|server (is )?busy|model (is )?busy",
     re.IGNORECASE,
 )
-# Muse tạo từng video một trong batch và rảnh một lúc giữa hai video (18/12/2026: "[B004] [B005] [B006]", ra B006,
-# hết bận ~20 s, B004 ra ~1 phút sau — tool đã chốt batch, báo B004/B005 lỗi oan, video B004 rơi sang batch sau).
-# Còn mã chưa có video mà Muse không ghi chữ gì cho mã đó (không báo lỗi/từ chối) thì chờ trạng thái đứng yên
-# chừng này giây rồi mới chốt (nhỏ hơn STALE_RELOAD_SECONDS).
-MISSING_GRACE_SECONDS = 240
-# Chưa có thẻ video nào và chữ trả lời không báo lỗi/hết lượt: chưa chốt "không có video" trước chừng này giây kể từ
-# lúc gửi (18/12/2026: "Batch 5 prompt, tôi tạo lần lượt từng video..." bị chốt sau 27 s, tài khoản bị nghỉ oan).
-# Muse cần hơn 1 phút cho video đầu tiên.
-EMPTY_SETTLE_MIN_SECONDS = 120
-ERROR_TEXT_RE = re.compile(r"lỗi|error|fail|không tìm thấy|not found|không thể|cannot|can't|unable", re.IGNORECASE)
+MAX_OVERLOAD_RETRIES = 3
 # Gửi lỗi liên tiếp (mất đăng nhập, Muse không nhận tin...) thì dừng hàng đợi.
 MAX_SEND_FAILURES = 3
 # Tin hiện trong chat ngay khi bấm Gửi nhưng có thể kẹt "Vẫn đang gửi" (mất kết nối): sau chừng này giây
@@ -111,6 +102,9 @@ MAX_STALE_RELOADS = 3
 # Thẻ video còn "Đang tải video..." sau khi tải lại đoạn chat (2026-12-15, 1216_pri): Muse còn xử lý file, ~20 phút
 # sau mới mở được trong trình xem. Chờ rồi tải lại đoạn chat + tải lại video thay vì báo lỗi ngay (gửi lại = tốn hạn mức).
 VIEWER_RETRY_DELAYS_S = (90, 240, 480, 600)
+# Video khác của luồng đang tải: hoãn tải lại đoạn chat chừng này ms. Trang vừa tải lại trong chừng này giây: không tải lại.
+VIEWER_RELOAD_DEFER_MS = 10_000
+VIEWER_RELOAD_MIN_GAP_S = 60
 # Muse báo hết hạn mức ngay trong chat (chữ chính xác chưa ghi nhận được, khớp rộng cả tiếng Anh/Việt).
 QUOTA_REPLY_RE = re.compile(
     r"weekly (usage )?limit|usage limit|reached (your|the) (weekly )?limit|out of (free )?(usage|credits|tokens)"
@@ -119,10 +113,6 @@ QUOTA_REPLY_RE = re.compile(
 )
 # Batch bị trả về vì hết hạn mức: gửi lại tối đa chừng này lần (sau khi đổi tài khoản), tránh lặp vô hạn.
 MAX_QUOTA_RETRIES = 2
-# Muse (đang chạy bằng tokens) có lúc trả "[mã] Không tìm thấy video" cho cả batch vài phút liền rồi tự hồi
-# (log 14–16/10/2026), vẫn trừ tokens. Cả batch không có video → đưa về hàng đợi, báo tài khoản tạm lỗi
-# (on_unavailable: đổi tài khoản / chờ); mỗi prompt gửi lại tối đa chừng này lần rồi mới báo lỗi.
-MAX_EMPTY_RETRIES = 3
 # Muse báo tài khoản hết lượt video trong 24 giờ ("[mã] đã hết giới hạn video 24 giờ", ghi nhận 11/2026):
 # gửi lại bằng tài khoản này cũng lỗi → đưa prompt về hàng đợi, báo bộ quản lý tài khoản để đổi tài khoản khác.
 # Biến thể ghi nhận 08/12/2026 không có "24h": "Hết giới hạn video", "- đã hết giới hạn video", "- hết giới hạn video".
@@ -159,44 +149,29 @@ REGION_BLOCK_RE = re.compile(
     r"|(quốc gia|khu vực|vùng lãnh thổ|lãnh thổ)[^.!?]{0,60}(không|chưa)\s+(được\s+)?(khả dụng|hỗ trợ|có sẵn|cho phép)"
     r"|(not|n't|un)\s*(yet\s+|currently\s+)?(available|supported|offered|allowed)[^.!?]{0,60}"
     r"\b(countr(y|ies)|regions?|territor(y|ies)|locations?)\b"
-    r"|\b(countr(y|ies)|regions?|territor(y|ies)|locations?)\b[^.!?]{0,40}(not|n't|un)\s*(yet\s+)?(available|supported)",
+    r"|\b(countr(y|ies)|regions?|territor(y|ies)|locations?)\b[^.!?]{0,40}(not|n't|un)\s*(yet\s+)?(available|supported)"
+    # Tài khoản bị tắt tạo video (18/12/2026): "Không tạo được video: tính năng tạo video hiện không khả dụng cho
+    # tài khoản này." — gửi lại bằng tài khoản này cũng vô ích, xử lý như hạn chế khu vực.
+    r"|(không|chưa)\s+(còn\s+)?(khả dụng|hỗ trợ|được hỗ trợ|có sẵn|được phép|được bật|hoạt động)[^.!?]{0,30}"
+    r"(cho|với|ở|trên)\s+tài khoản"
+    r"|(not|n't|un)\s*(currently\s+)?(available|supported|enabled|allowed)[^.!?]{0,30}\b(for|on|to)\s+(this|your)\s+account",
     re.IGNORECASE,
 )
 # Mỗi prompt bị trả về vì hạn chế khu vực tối đa chừng này lần (mỗi lần một tài khoản khác) rồi mới báo lỗi.
 MAX_REGION_RETRIES = 6
-# Muse trả lời bằng câu báo tiến độ ("Đang tạo 3 video.") rồi hết bận, thẻ video hiện sau đó (17/12/2026: tool
-# tưởng đã trả lời xong không có video, bỏ đoạn chat, trong khi 3 video vẫn ra sau đó). Câu trả lời mới nhất là câu
-# báo tiến độ và chưa có thẻ video nào → chưa xong: chờ tiếp (tải lại đoạn chat khi đứng yên, timeout batch vẫn áp dụng).
-PROGRESS_REPLY_RE = re.compile(
-    # "Video của bạn đang được tạo." (18/12/2026): có chữ "được" xen giữa, Muse rảnh luôn, thẻ video hiện sau vài phút.
-    r"\b(đang|sẽ|bắt đầu)\s+(được\s+)?(tạo|dựng|render|xử lý)"
-    # "tôi tạo lần lượt từng video" (18/12/2026)
-    r"|\b(tôi|mình)\s+(sẽ\s+)?(tạo|làm|dựng)\b|lần lượt|từng video"
-    # "Bắt đầu 3 video khẩu trang ... [T1]–[T3], tạo khung đầu ... rồi dựng video 9:16" (20/12/2026): Muse rảnh
-    # ngay sau câu này, thẻ video hiện sau ~2 phút; trước đây bị coi là "không trả video" và cho tài khoản nghỉ oan.
-    r"|^\s*bắt đầu\b|\brồi\s+(tạo|dựng|render)\b|\btạo khung đầu\b"
-    r"|\b(generating|creating|rendering|working on|will (now )?(create|generate)|being (generated|created|rendered|processed))\b"
-    r"|^\s*(starting|start)\b",
-    re.IGNORECASE,
-)
-CODES_ONLY_RE = re.compile(r"(\s*\[[A-Za-z0-9_-]+\]\s*)+")
+# Loại lý do trả mã về hàng đợi (khóa của MuseRunner._retries).
+RETRY_LIMIT = "limit"
+RETRY_REGION = "region"
+RETRY_OVERLOAD = "overload"
 # Prompt bị từ chối thật (nội dung) thì không gửi lại.
 POLICY_NOTE_RE = re.compile(r"vi phạm|chính sách|từ chối|policy|violat|refus|not allowed|không được phép", re.IGNORECASE)
+_FINAL_ERROR_RES = (VIDEO_LIMIT_RE, QUOTA_REPLY_RE, REGION_BLOCK_RE, OVERLOAD_RE, POLICY_NOTE_RE)
+
+
+def is_final_error(text: str) -> bool:
+    """Chữ Muse báo một lỗi chắc chắn không ra video (xem quy tắc ở OVERLOAD_RE). Mọi chữ khác: chờ tiếp."""
+    return any(pattern.search(text or "") for pattern in _FINAL_ERROR_RES)
 MIME_EXT = {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
-
-
-def _reply_has_settled(videos: list[dict[str, Any]], reply: str, settle_count: int) -> bool:
-    """Chỉ coi lượt trả lời đứng yên là xong khi có media sẵn sàng hoặc chữ kết quả cuối.
-
-    Câu xác nhận nhận prompt và dấu ``...`` là trạng thái trung gian của Muse. Đặc biệt
-    không dùng ``all(videos)`` trực tiếp vì ``all([])`` trả True.
-    """
-    if settle_count < SETTLE_POLLS:
-        return False
-    if videos:
-        return all(video.get("has_src") for video in videos)
-    text = str(reply or "").strip()
-    return bool(text) and INTERIM_REPLY_RE.search(text) is None
 
 
 def _reference_signature(job: VideoJob) -> tuple[str, ...]:
@@ -316,15 +291,14 @@ class MuseRunner(QObject):
         # Trang báo tài khoản hết lượt video 24 giờ: báo bộ quản lý tài khoản (khóa tài khoản, đổi sang tài khoản khác).
         # on_video_limit(weekly): True = hết lượt video theo tuần (khóa tới ngày đặt lại tuần).
         self.on_video_limit: Callable[[bool], None] | None = None
-        self._limit_retries: dict[str, int] = {}
         # Trang báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: báo bộ quản lý tài khoản (khóa, đổi tài khoản).
         self.on_region_blocked: Callable[[], None] | None = None
-        self._region_retries: dict[str, int] = {}
+        # Số lần mỗi mã đã bị trả về hàng đợi theo lý do: (RETRY_LIMIT/RETRY_REGION/RETRY_OVERLOAD, asset_id) → lần.
+        # Đặt lại mỗi lần Bắt đầu tạo.
+        self._retries: dict[tuple[str, str], int] = {}
         # Chủ thể có thật của tập (footage/anh_tham_chieu/): {"name", "names", "images"} hoặc None.
         self._subject: dict | None = None
         self._batch_subject = False
-        # Số lần mỗi job (theo asset_id) đã bị trả về vì batch trống video.
-        self._empty_retries: dict[str, int] = {}
         # Số prompt mỗi tin; đổi giữa chừng thì áp dụng từ batch kế tiếp.
         self.batch_size = MUSE_BATCH_DEFAULT
         # Số luồng đang cùng lấy việc từ hàng đợi chung (bộ điều phối gán): dùng để chia đều phần cuối hàng đợi.
@@ -340,7 +314,8 @@ class MuseRunner(QObject):
         self._last_reply = ""
         self._settle_sig = ""
         self._settle_count = 0
-        self._grace_logged = False
+        # Chuỗi tin/thẻ video đọc được ở lần poll gần nhất: hết giờ batch thì vẫn tải các video đã có.
+        self._last_seq: list[dict[str, Any]] = []
         # Chỉ poll sau khi Muse xác nhận đã nhận tin: tránh bắt nhầm video của lần gửi cùng prompt trước đó.
         self._sent = False
         self._sent_at = 0.0
@@ -503,8 +478,7 @@ class MuseRunner(QObject):
         self._send_failures = 0
         self._stuck_retries = 0
         self._quota_retries = 0
-        self._empty_retries.clear()
-        self._limit_retries.clear()
+        self._retries.clear()
         self._chat_sent = -1
         set_aspect(load_aspect(self.csv_path.parent))
         self._frame_dir = self.csv_path.parent.joinpath(*FIRST_FRAME_DIR_PARTS)
@@ -682,7 +656,7 @@ class MuseRunner(QObject):
         self._last_reply = ""
         self._settle_sig = ""
         self._settle_count = 0
-        self._grace_logged = False
+        self._last_seq: list[dict[str, Any]] = []
         self._sent = False
         self._acked = False
         self._poll_state = ""
@@ -788,9 +762,21 @@ class MuseRunner(QObject):
         timeout = self.spec.timeout(self._batch_count)
         if time.time() - self._batch_started > timeout:
             reply = f" {self.spec.name} trả lời: \"{self._last_reply[:200]}\"" if self._last_reply else ""
+            # Hết giờ: mã nào đã có video vẫn tải về, mã còn thiếu báo lỗi (không cho tài khoản nghỉ).
+            match = self.spec.match(self._last_seq, [job.asset_id for job in self._batch]) if self._batch_mode else {}
+            ready = {
+                job.asset_id for job in self._batch
+                if match.get(job.asset_id, {}).get("video") is not None and match[job.asset_id].get("has_src")
+            }
             for job in list(self._batch):
-                self._fail(job, f"Quá {timeout // 60} phút chưa có video.{reply}")
-            self._schedule_next()
+                if job.asset_id in ready:
+                    self._queue_download(job, int(match[job.asset_id]["video"]), "")
+                else:
+                    self._fail(job, f"Quá {timeout // 60} phút chưa có video.{reply}")
+            if ready:
+                self._download_next()
+            else:
+                self._schedule_next()
             return
         self._polling = True
         batch = self._batch
@@ -850,6 +836,7 @@ class MuseRunner(QObject):
         elif not self._acked and time.time() - self._sent_at > SEND_STUCK_SECONDS:
             self._resend_stuck(batch, state)
             return
+        self._last_seq = seq
         # Muse hết bận và câu trả lời đứng yên vài lần poll = đã trả lời xong.
         sig = json.dumps(seq, ensure_ascii=False, sort_keys=True)
         if busy or not seq or sig != self._settle_sig:
@@ -857,58 +844,41 @@ class MuseRunner(QObject):
             self._settle_count = 0
         else:
             self._settle_count += 1
-        settled = (
-            _reply_has_settled(videos, reply, self._settle_count)
-            and not self._still_generating(texts, videos)
-            and (
-                bool(videos)
-                or time.time() - self._sent_at >= EMPTY_SETTLE_MIN_SECONDS
-                or any(ERROR_TEXT_RE.search(t) or VIDEO_LIMIT_RE.search(t) or QUOTA_REPLY_RE.search(t) for t in texts)
-            )
-        )
+        stable = self._settle_count >= SETTLE_POLLS and all(v.get("has_src") for v in videos)
         if not self._batch_mode:
-            self._resolve_single(batch[0], videos, settled)
+            ready = any(v.get("has_src") for v in videos)
+            self._resolve_single(batch[0], videos, stable and (ready or is_final_error(reply)))
             return
         match = self.spec.match(seq, [job.asset_id for job in batch])
         all_ready = all(match[job.asset_id]["video"] is not None and match[job.asset_id]["has_src"] for job in batch)
-        if settled and not all_ready and self._awaiting_more(batch, match, texts):
-            return
-        if (all_ready and not busy) or settled:
+        if (all_ready and not busy) or (stable and self._missing_explained(batch, match, reply)):
             self._resolve_batch(batch, match)
 
-    def _awaiting_more(self, batch: list[VideoJob], match: dict[str, dict[str, Any]], texts: list[str]) -> bool:
-        """Đã có video cho một phần batch, các mã còn lại chưa có video lẫn chữ nào: Muse có thể đang tạo video kế
-        tiếp (rảnh giữa hai video). Chờ tới MISSING_GRACE_SECONDS kể từ lần trạng thái đổi gần nhất."""
-        if not any(match[job.asset_id]["video"] is not None for job in batch):
-            return False
-        joined = " ".join(texts)
-        if VIDEO_LIMIT_RE.search(joined) or QUOTA_REPLY_RE.search(joined) or POLICY_NOTE_RE.search(joined):
-            return False
-        missing = [job for job in batch if match[job.asset_id]["video"] is None]
-        if not missing or any(match[job.asset_id]["note"] or match[job.asset_id]["conflict"] for job in missing):
-            return False
-        waited = time.time() - self._state_since
-        if waited >= MISSING_GRACE_SECONDS:
-            return False
-        if not self._grace_logged:
-            self._grace_logged = True
-            self._log(
-                "INFO",
-                f"{self.spec.name} chưa trả video cho {', '.join(job.asset_id for job in missing)}: "
-                f"chờ thêm tối đa {MISSING_GRACE_SECONDS // 60} phút (Muse tạo từng video một).",
-            )
-        return True
-
     @staticmethod
-    def _still_generating(texts: list[str], videos: list[dict[str, Any]]) -> bool:
-        """Chưa có thẻ video nào và câu trả lời mới nhất chỉ báo "đang tạo" (không kèm lỗi/hết lượt)."""
-        if videos or not texts:
-            return False
-        last = texts[-1]
-        if VIDEO_LIMIT_RE.search(last) or QUOTA_REPLY_RE.search(last) or ERROR_TEXT_RE.search(last):
-            return False
-        # Chỉ có các mã "[B012_A013] [B014_A015]" (Muse ghi mã trước, thẻ video hiện sau) cũng là chưa xong.
-        return bool(PROGRESS_REPLY_RE.search(last) or CODES_ONLY_RE.fullmatch(last))
+    def _error_text(job: VideoJob, batch: list[VideoJob], match: dict[str, dict[str, Any]], reply: str) -> str:
+        """Chữ dùng để xét lỗi của một mã chưa có video: chữ riêng của mã; mã không có chữ riêng thì dùng cả câu trả
+        lời — trừ khi mã khác đã có lỗi riêng (vd. "[T2] Thất bại: model quá tải" không áp cho T3 chưa ra)."""
+        note = match[job.asset_id]["note"] or ""
+        if note:
+            return note
+        others = any(
+            is_final_error(match[other.asset_id]["note"] or "")
+            for other in batch
+            if other is not job and match[other.asset_id]["video"] is None
+        )
+        return "" if others else reply
+
+    @classmethod
+    def _missing_explained(cls, batch: list[VideoJob], match: dict[str, dict[str, Any]], reply: str) -> bool:
+        """Mọi mã chưa có video đều đã có lý do chắc chắn (is_final_error) hoặc không ghép chắc được video.
+        Còn mã chưa rõ thì chờ tới hết giờ batch."""
+        for job in batch:
+            slot = match[job.asset_id]
+            if slot["video"] is not None or slot["conflict"]:
+                continue
+            if not is_final_error(cls._error_text(job, batch, match, reply)):
+                return False
+        return True
 
     def _handle_region_block(self, batch: list[VideoJob], texts: list[str], data: dict[str, Any]) -> bool:
         """Muse báo tài khoản bị hạn chế tạo video theo quốc gia/khu vực: trả batch về hàng đợi, đổi tài khoản ngay."""
@@ -918,29 +888,18 @@ class MuseRunner(QObject):
             return False
         text = hit.string[:200]
         ids = self._batch_ids()
-        if self.on_region_blocked is None or any(
-            self._region_retries.get(job.asset_id, 0) >= MAX_REGION_RETRIES for job in batch
-        ):
+        if self.on_region_blocked is None or any(self._tries(RETRY_REGION, job) >= MAX_REGION_RETRIES for job in batch):
             for job in list(batch):
-                self._fail(job, f"{self.spec.name} báo hạn chế khu vực: \"{text}\"")
+                self._fail(job, f"{self.spec.name} báo tài khoản không được tạo video: \"{text}\"")
             self._schedule_next()
             return True
         self._log(
             "WARN",
-            f"{self.spec.name}: tài khoản bị hạn chế tạo video theo quốc gia/khu vực khi tạo {ids} (\"{text}\"). "
+            f"{self.spec.name}: tài khoản không được tạo video (hạn chế khu vực / tắt tính năng) khi tạo {ids} (\"{text}\"). "
             "Đưa về hàng đợi, đổi tài khoản khác.",
         )
-        for job in batch:
-            self._region_retries[job.asset_id] = self._region_retries.get(job.asset_id, 0) + 1
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-        self._batch = []
-        if not self.stopping:
-            self._queue[:0] = batch
-        for job in batch:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
+        self._count_retry(RETRY_REGION, batch)
+        self._requeue(batch)
         self.on_region_blocked()
         self._schedule_next()
         return True
@@ -993,17 +952,7 @@ class MuseRunner(QObject):
             f"Mở đoạn chat mới và gửi lại (lần {self._stuck_retries}/{MAX_STUCK_RETRIES}).",
         )
         self._diag(f"tin kẹt: {state}")
-        for job in batch:
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-        self._batch = []
-        if not self.stopping:
-            self._queue[:0] = batch
-        for job in batch:
-            self.job_changed.emit(job)
-        # Đoạn chat hiện tại có tin kẹt: không gửi tiếp vào đó.
-        self._chat_sent = -1
+        self._requeue(batch)
         self._schedule_next()
 
     def _requeue_for_quota(self, batch: list[VideoJob]) -> bool:
@@ -1013,47 +962,24 @@ class MuseRunner(QObject):
         self._quota_retries += 1
         ids = self._batch_ids()
         self._log("WARN", f"{self.spec.name} báo hết hạn mức khi tạo {ids}: \"{self._last_reply[:160]}\". Kiểm tra hạn mức rồi gửi lại.")
-        for job in batch:
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-        self._batch = []
-        if not self.stopping:
-            self._queue[:0] = batch
-        for job in batch:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
+        self._requeue(batch)
         self._schedule_next()
         return True
 
-    def _requeue_empty(self, batch: list[VideoJob], notes: list[str]) -> bool:
-        """Cả batch không có video mà không phải bị từ chối nội dung: đưa về hàng đợi, báo tài khoản tạm lỗi."""
-        if self.on_unavailable is None or any(POLICY_NOTE_RE.search(note or "") for note in notes):
-            return False
-        if any(self._empty_retries.get(job.asset_id, 0) >= MAX_EMPTY_RETRIES for job in batch):
-            return False
-        for job in batch:
-            self._empty_retries[job.asset_id] = self._empty_retries.get(job.asset_id, 0) + 1
-        ids = self._batch_ids()
-        tries = max(self._empty_retries[job.asset_id] for job in batch)
+    def _requeue_overload(self, jobs: list[VideoJob]) -> list[VideoJob]:
+        """Muse báo model quá tải cho các mã này: đưa về đầu hàng đợi để gửi lại, KHÔNG cho tài khoản nghỉ (lỗi máy chủ).
+        Mã đã gửi lại đủ MAX_OVERLOAD_RETRIES lần thì giữ trong batch để báo lỗi. Trả về các mã đã đưa về hàng đợi."""
+        jobs = [job for job in jobs if self._tries(RETRY_OVERLOAD, job) < MAX_OVERLOAD_RETRIES]
+        if not jobs:
+            return []
+        tries = self._count_retry(RETRY_OVERLOAD, jobs)
         self._log(
             "WARN",
-            f"{self.spec.name} không trả video nào cho batch {ids} (\"{self._last_reply[:120]}\"). "
-            f"Đưa về hàng đợi để tạo lại (lần {tries}/{MAX_EMPTY_RETRIES}).",
+            f"{self.spec.name} báo model quá tải khi tạo {', '.join(job.asset_id for job in jobs)}. "
+            f"Đưa về hàng đợi để gửi lại (lần {tries}/{MAX_OVERLOAD_RETRIES}), không đổi tài khoản.",
         )
-        for job in batch:
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-        self._batch = []
-        if not self.stopping:
-            self._queue[:0] = batch
-        for job in batch:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
-        self.on_unavailable()
-        self._schedule_next()
-        return True
+        self._requeue(jobs)
+        return jobs
 
     def _resolve_single(self, job: VideoJob, videos: list[dict[str, Any]], settled: bool) -> None:
         """1 prompt/tin: lấy video đầu tiên đã có dữ liệu; Muse trả lời xong mà không có video thì báo lỗi ngay."""
@@ -1068,7 +994,10 @@ class MuseRunner(QObject):
             if VIDEO_LIMIT_RE.search(self._last_reply) and self._requeue_video_limit([job]):
                 self._schedule_next()
                 return
-            if self._requeue_for_quota([job]) or self._requeue_empty([job], [self._last_reply]):
+            if self._requeue_for_quota([job]):
+                return
+            if OVERLOAD_RE.search(self._last_reply) and self._requeue_overload([job]):
+                self._schedule_next()
                 return
             self._fail(job, f"{self.spec.name} trả lời nhưng không có video: \"{self._last_reply[:300]}\"")
             self._schedule_next()
@@ -1094,9 +1023,19 @@ class MuseRunner(QObject):
                 return
             batch = [job for job in batch if job in self._batch]
             no_video = False
-        if no_video:
-            if self._requeue_for_quota(batch) or self._requeue_empty(batch, [match[job.asset_id]["note"] for job in batch]):
+        # Model quá tải: theo chữ của từng mã, hoặc cả câu trả lời khi mã không có chữ riêng.
+        overloaded = [
+            job for job in batch
+            if match[job.asset_id]["video"] is None and not match[job.asset_id]["conflict"]
+            and OVERLOAD_RE.search(self._error_text(job, batch, match, self._last_reply))
+        ]
+        if overloaded and self._requeue_overload(overloaded):
+            if not self._batch:
+                self._schedule_next()
                 return
+            batch = [job for job in batch if job in self._batch]
+        if no_video and self._requeue_for_quota(batch):
+            return
         quota_jobs: list[VideoJob] = []
         for job in list(batch):
             slot = match[job.asset_id]
@@ -1140,24 +1079,14 @@ class MuseRunner(QObject):
         """
         if self.on_video_limit is None:
             return False
-        if any(self._limit_retries.get(job.asset_id, 0) >= MAX_LIMIT_RETRIES for job in jobs):
+        if any(self._tries(RETRY_LIMIT, job) >= MAX_LIMIT_RETRIES for job in jobs):
             return False
-        for job in jobs:
-            self._limit_retries[job.asset_id] = self._limit_retries.get(job.asset_id, 0) + 1
-            job.status = JOB_PENDING
-            job.started_at = 0.0
-            job.allow_resubmit = self._batch_resubmit.get(id(job), False)
-            if job in self._batch:
-                self._batch.remove(job)
+        self._count_retry(RETRY_LIMIT, jobs)
         ids = ", ".join(job.asset_id for job in jobs)
         weekly = bool(WEEKLY_LIMIT_RE.search(self._last_reply))
         kind = "hết lượt video tuần" if weekly else "hết lượt video/ảnh 24 giờ"
         self._log("WARN", f"{self.spec.name}: tài khoản {kind} khi tạo {ids}. Đưa về hàng đợi, đổi tài khoản khác.")
-        if not self.stopping:
-            self._queue[:0] = jobs
-        for job in jobs:
-            self.job_changed.emit(job)
-        self._chat_sent = -1
+        self._requeue(jobs)
         self.on_video_limit(weekly)
         return True
 
@@ -1170,6 +1099,16 @@ class MuseRunner(QObject):
                 self._fail(job, f"{self.spec.name} báo hết quota nhiều lần liên tiếp mà không đổi được tài khoản.")
             return
         self._log("WARN", f"{self.spec.name} hết quota khi tạo {ids}: đưa về hàng đợi để tạo lại.")
+        self._requeue(jobs)
+        if self.on_quota is not None:
+            self.on_quota()
+
+    def _requeue(self, jobs: list[VideoJob]) -> None:
+        """Rút các mã khỏi batch, đưa về đầu hàng đợi để gửi lại (Dừng rồi thì chỉ trả về trạng thái chờ).
+
+        Tin sau mở đoạn chat mới: đoạn chat này vừa có lỗi (kẹt, hết lượt, đổi tài khoản...).
+        """
+        jobs = list(jobs)
         for job in jobs:
             job.status = JOB_PENDING
             job.started_at = 0.0
@@ -1181,8 +1120,15 @@ class MuseRunner(QObject):
         for job in jobs:
             self.job_changed.emit(job)
         self._chat_sent = -1
-        if self.on_quota is not None:
-            self.on_quota()
+
+    def _tries(self, kind: str, job: VideoJob) -> int:
+        return self._retries.get((kind, job.asset_id), 0)
+
+    def _count_retry(self, kind: str, jobs: list[VideoJob]) -> int:
+        """Tăng số lần trả về hàng đợi vì `kind` của các mã; trả về số lần lớn nhất (để ghi log)."""
+        for job in jobs:
+            self._retries[(kind, job.asset_id)] = self._tries(kind, job) + 1
+        return max((self._tries(kind, job) for job in jobs), default=0)
 
     # ---------- tải video ----------
 
@@ -1243,9 +1189,18 @@ class MuseRunner(QObject):
             self._viewer_waiting = max(0, self._viewer_waiting - 1)
             self._finish_if_idle()
             return
+        # Nhiều video cùng batch chờ trình xem thì hẹn giờ lệch nhau ~20 s. Tải lại đoạn chat cho video sau trong lúc
+        # video trước đang tải (hoặc vừa xếp tải) làm mất dữ liệu tải → "Mất dữ liệu tải" (2026-12-20, 1221_pri: video
+        # cuối batch luôn được, mọi video trước nó hỏng). Đang có video tải → hoãn; trang vừa tải lại → dùng luôn.
         reload_chat = getattr(self.client, "reload_chat", None)
-        if reload_chat is not None and not self._downloading:
-            reload_chat()
+        if reload_chat is not None:
+            if self._downloading or self._downloads:
+                QTimer.singleShot(VIEWER_RELOAD_DEFER_MS, lambda job=job, index=index: self._viewer_reload(job, index))
+                return
+            now = time.time()
+            if now - getattr(self, "_last_viewer_reload", 0.0) >= VIEWER_RELOAD_MIN_GAP_S:
+                self._last_viewer_reload = now
+                reload_chat()
         QTimer.singleShot(20_000, lambda job=job, index=index: self._viewer_requeue(job, index))
 
     @_guarded

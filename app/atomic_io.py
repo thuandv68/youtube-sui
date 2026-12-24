@@ -23,11 +23,6 @@ def backup_path(path: str | Path) -> Path:
     return path.with_name(path.name + BACKUP_SUFFIX)
 
 
-def is_zero_filled(data: bytes) -> bool:
-    """File có nội dung nhưng toàn byte 0 — dấu hiệu ghi dở khi mất điện."""
-    return bool(data) and not data.strip(b"\0")
-
-
 def looks_corrupt(path: str | Path) -> bool:
     """File văn bản bị hỏng kiểu mất điện: rỗng hoặc có byte 0."""
     try:

@@ -36,15 +36,14 @@ from features.generation.application.chat_video_dispatcher import (
     MODE_LABELS,
     MODE_META,
     MODE_MUSE,
-    MODE_MUSE2,
-    MODE_MUSE3,
+    MUSE_LANES,
     UI_MODES,
     ChatVideoDispatcher,
 )
 from features.generation.domain.models import JOB_DONE, JOB_DOWNLOADING, JOB_ERROR, JOB_GENERATING, JOB_PENDING, VideoJob
 from features.generation.domain.muse import MUSE_BATCH_MAX, MUSE_BATCH_MIN, MUSE_BATCH_RECOMMENDED_MAX
 from features.generation.project.csv_loader import VideoCsvError, load_veo3_jobs, output_dir_for_csv
-from features.generation.project.job_store import load_chat_video_mode, load_muse_batch_size, save_chat_video_mode, save_muse_batch_size
+from features.generation.project.job_store import load_muse_batch_size, save_muse_batch_size
 from features.generation.ui.video_card import FrameGrabber, VideoCard
 from features.generation.ui.video_page import BAR_COLOR, BUTTON_STYLE, FIELD_STYLE, LABEL_STYLE, PANEL_BG, STATUS_TEXT, AlertBanner, _icon
 from providers.muse.muse_client import MUSE_ERROR, MUSE_LOADING, MUSE_NOT_LOGGED_IN, MUSE_READY
@@ -61,14 +60,12 @@ class MuseVideoPage(QWidget):
     open_login_requested = Signal()
     open_meta_login_requested = Signal()
 
-    def __init__(self, runner: ChatVideoDispatcher, client, meta_client, parent: QWidget | None = None, *, client2=None, client3=None) -> None:
+    def __init__(self, runner: ChatVideoDispatcher, clients: list, meta_client, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.runner = runner
-        self.client = client
+        # Trang điều khiển của từng luồng Muse (luồng 1 trước; chế độ Muse ×N dùng N luồng đầu).
+        self.clients = list(clients)
         self.meta_client = meta_client
-        # Trang điều khiển luồng Muse 2/3 (chế độ Muse ×2/×3); None = không có.
-        self.client2 = client2
-        self.client3 = client3
         self.jobs: list[VideoJob] = []
         self.csv_path: Path | None = None
         self.cards: dict[str, VideoCard] = {}
@@ -77,20 +74,15 @@ class MuseVideoPage(QWidget):
         self._followed_key: str | None = None
         self.grabber = FrameGrabber(self)
         self._build()
-        self._set_client_status(client.state, client.message)
+        for lane, client in enumerate(self.clients):
+            self._set_client_status(client.state, client.message, lane)
+            client.state_changed.connect(lambda state, message, lane=lane: self._set_client_status(state, message, lane))
         self._set_meta_status(meta_client.state, meta_client.message)
-        if client2 is not None:
-            self._set_client2_status(client2.state, client2.message)
-            client2.state_changed.connect(self._set_client2_status)
-        if client3 is not None:
-            self._set_client3_status(client3.state, client3.message)
-            client3.state_changed.connect(self._set_client3_status)
 
         runner.job_changed.connect(self._on_job_changed)
         runner.log_message.connect(self.log_message)
         runner.running_changed.connect(self._on_running_changed)
         runner.alert.connect(lambda level, text: self.alert.show_message("alert", level, text))
-        client.state_changed.connect(self._set_client_status)
         meta_client.state_changed.connect(self._set_meta_status)
 
         # Luồng Muse đang chờ tài khoản hết tạm nghỉ: tên luồng → (lúc chạy tiếp, tài khoản sẽ dùng).
@@ -102,15 +94,9 @@ class MuseVideoPage(QWidget):
         self._tick.start()
         self._sync_controls()
 
-    def set_account_text(self, text: str) -> None:
-        """Tài khoản Muse đang dùng (hiện cạnh trạng thái kết nối)."""
-        self.account_label.setText(f"· {text}" if text else "")
-
-    def set_account2_text(self, text: str) -> None:
-        self.account2_label.setText(f"· {text}" if text else "")
-
-    def set_account3_text(self, text: str) -> None:
-        self.account3_label.setText(f"· {text}" if text else "")
+    def set_account_text(self, text: str, lane: int = 0) -> None:
+        """Tài khoản luồng Muse `lane` (0 = luồng 1) đang dùng, hiện cạnh trạng thái kết nối."""
+        self._lane_rows[lane][2].setText(f"· {text}" if text else "")
 
     def set_meta_account_text(self, text: str) -> None:
         self.meta_account_label.setText(f"· {text}" if text else "")
@@ -212,9 +198,8 @@ class MuseVideoPage(QWidget):
         self.alert = AlertBanner()
         layout.addWidget(self.alert)
 
-        self.status_dot, self.status_label, self.account_label, self.muse_status_row = self._status_row(layout)
-        self.status2_dot, self.status2_label, self.account2_label, self.muse2_status_row = self._status_row(layout)
-        self.status3_dot, self.status3_label, self.account3_label, self.muse3_status_row = self._status_row(layout)
+        # Mỗi luồng Muse một dòng (chấm, trạng thái kết nối, tài khoản, khung dòng).
+        self._lane_rows = [self._status_row(layout) for _ in self.clients]
         self.meta_status_dot, self.meta_status_label, self.meta_account_label, self.meta_status_row = self._status_row(layout)
 
         # Bên tạo video: song song thì mỗi bên tự lấy batch kế, một bên hết hạn mức thì bên kia làm nốt.
@@ -226,7 +211,7 @@ class MuseVideoPage(QWidget):
         mode_row.addStretch(1)
         self.mode_combo = QComboBox()
         for mode in UI_MODES:
-            if (mode == MODE_MUSE2 and self.client2 is None) or (mode == MODE_MUSE3 and (self.client2 is None or self.client3 is None)):
+            if MUSE_LANES.get(mode, 1) > len(self.clients):
                 continue
             self.mode_combo.addItem(MODE_LABELS[mode], mode)
         self.mode_combo.setToolTip(
@@ -238,7 +223,9 @@ class MuseVideoPage(QWidget):
         self.mode_combo.setStyleSheet("QComboBox { " + FIELD_STYLE + " }")
         self.mode_combo.setMinimumWidth(200)
         # Mở app luôn ở Muse ×3 (người dùng chọn Muse ×1/×2 khi cần, chỉ trong phiên đó).
-        mode = next((m for m in (MODE_MUSE3, MODE_MUSE2) if self.mode_combo.findData(m) >= 0), MODE_MUSE)
+        mode = max(
+            (m for m in MUSE_LANES if self.mode_combo.findData(m) >= 0), key=MUSE_LANES.get, default=MODE_MUSE,
+        )
         self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(mode)))
         self.runner.set_mode(mode)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
@@ -615,6 +602,12 @@ class MuseVideoPage(QWidget):
     def _refresh_active(self) -> None:
         if not self.runner.running:
             return
+        # Thông báo dừng (hết tài khoản, CSV bị khóa...) chỉ đúng lúc báo: có luồng đang gửi tin lại (tài khoản vừa
+        # đặt lại hạn mức được tick, luồng rút lui chạy tiếp) thì bỏ, trang theo tình hình hiện tại.
+        if self.alert.kind == "alert":
+            runners = getattr(self.runner, "runners", lambda: [self.runner])()
+            if any(r.running and not r.stopping and not r.retired for r in runners):
+                self.alert.dismiss()
         now = time.time()
         self._update_progress(now)
         for job in self.jobs:
@@ -701,9 +694,13 @@ class MuseVideoPage(QWidget):
             ),
         )
 
-    def _set_client_status(self, state: str, message: str) -> None:
-        self.status_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
-        self.status_label.setText(message or "Muse chưa kết nối")
+    def _set_client_status(self, state: str, message: str, lane: int = 0) -> None:
+        dot, label, _account, _row = self._lane_rows[lane]
+        dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
+        label.setText(message or (f"Muse {lane + 1} chưa kết nối" if lane else "Muse chưa kết nối"))
+        if lane:
+            # Luồng 2/3 tự đăng nhập/đổi tài khoản khi chạy; cảnh báo đăng nhập chỉ theo luồng 1.
+            return
         if state == MUSE_NOT_LOGGED_IN:
             self.alert.show_message(
                 "login", "ERROR", "Chưa đăng nhập Muse trong app. Đăng nhập rồi bấm Bắt đầu tạo lại.",
@@ -711,14 +708,6 @@ class MuseVideoPage(QWidget):
             )
         elif state == MUSE_READY:
             self.alert.hide_kind("login")
-
-    def _set_client2_status(self, state: str, message: str) -> None:
-        self.status2_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
-        self.status2_label.setText(message or "Muse 2 chưa kết nối")
-
-    def _set_client3_status(self, state: str, message: str) -> None:
-        self.status3_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
-        self.status3_label.setText(message or "Muse 3 chưa kết nối")
 
     def _set_meta_status(self, state: str, message: str) -> None:
         self.meta_status_dot.setStyleSheet(f"background:transparent; color:{self._state_color(state)}; font-size:10px;")
@@ -733,15 +722,14 @@ class MuseVideoPage(QWidget):
 
     def _sync_status_rows(self) -> None:
         mode = self.runner.mode
-        self.muse_status_row.setVisible(mode in (MODE_BOTH, MODE_MUSE, MODE_MUSE2, MODE_MUSE3))
-        self.muse2_status_row.setVisible(mode in (MODE_MUSE2, MODE_MUSE3))
-        self.muse3_status_row.setVisible(mode == MODE_MUSE3)
+        lanes = MUSE_LANES.get(mode, 1 if mode in (MODE_MUSE, MODE_BOTH) else 0)
+        for lane, (_dot, _label, _account, row) in enumerate(self._lane_rows):
+            row.setVisible(lane < lanes)
         self.meta_status_row.setVisible(mode in (MODE_BOTH, MODE_META) and mode in UI_MODES)
 
     def _on_mode_changed(self) -> None:
         mode = self.mode_combo.currentData()
         self.runner.set_mode(mode)
-        save_chat_video_mode(mode)
         self._sync_status_rows()
 
     # ================= lệnh =================
@@ -772,8 +760,8 @@ class MuseVideoPage(QWidget):
 
     def _provider_text(self) -> str:
         return {
-            MODE_MUSE: "Muse", MODE_META: "Meta AI", MODE_MUSE2: "2 tài khoản Muse (song song)",
-            MODE_MUSE3: "3 tài khoản Muse (song song)",
+            MODE_MUSE: "Muse", MODE_META: "Meta AI",
+            **{mode: f"{n} tài khoản Muse (song song)" for mode, n in MUSE_LANES.items()},
         }.get(self.runner.mode, "Muse và Meta AI (song song)")
 
     def _start_question(self, count: int) -> str:

@@ -36,7 +36,6 @@ from app.paths import (
     app_icon_path,
     browser_profile_dir,
     google_flow_profile_dir,
-    globe_icon_path,
     meta_profile_dir,
     muse_profile_dir,
     user_data_dir,
@@ -80,7 +79,7 @@ from providers.stock.envato.login_check_script import CHECK_LOGIN_SCRIPT
 from infrastructure.proxy.proxy_service import proxy_signature, proxy_summary
 from providers.google_flow.extension_websocket_service import FlowExtensionWebSocketService
 from ui.pages.settings_page import SettingsPage
-from features.footage.ui.queue_table import QueueTableController
+from features.footage.ui.queue_table import PHASE_DOWNLOAD, PHASE_IDLE, PHASE_SEARCH, QueueTableController
 from ui.theme import APP_STYLE_SHEET, SECTION_TITLE_STYLE
 from ui.widgets.csv_dialog import choose_csv_file
 from ui.widgets.follow_scroll import follow_scroll_widget
@@ -92,7 +91,7 @@ from features.generation.testing.mock_backend import MockVideoBackend
 from features.generation.ui.video_page import VideoGenerationPage
 from dataclasses import replace as dc_replace
 
-from features.generation.application.chat_video_dispatcher import MUSE_LANES, ChatVideoDispatcher, shared_lock_owner
+from features.generation.application.chat_video_dispatcher import MUSE_LANE_MAX, MUSE_LANES, ChatVideoDispatcher, shared_lock_owner
 from features.generation.application.chat_video_spec import META_SPEC, MUSE_SPEC
 from features.generation.application.meta_accounts import MetaAccountManager
 from features.generation.application.muse_accounts import MuseAccountManager
@@ -168,6 +167,8 @@ GOOGLE_FLOW_CHECK_LOGIN_SCRIPT = r"""
 """
 
 SHOW_TEMP_IMPORT_DB_BUTTON = False
+# Chu kỳ kiểm tra tài khoản Muse tới ngày đặt lại hạn mức (chỉ đọc dữ liệu đã lưu, không mở trang Muse).
+MUSE_REVIVE_INTERVAL_MS = 5 * 60 * 1000
 # Menu tạm ẩn (trang vẫn tồn tại, vẫn mở được bằng code/ctl.py show): Tạo video VEO3, Đăng nhập Google Flow, Đăng nhập Meta AI.
 SHOW_VEO3_MENU = False
 SHOW_GOOGLE_FLOW_MENU = False
@@ -276,34 +277,18 @@ class MainWindow(QMainWindow):
         self.muse_accounts.activate_current()
         self.muse_accounts.log_message.connect(self._append_log)
         self.muse_accounts.accounts_changed.connect(self._on_muse_accounts_changed)
-        self.muse_runner.account_gate = self.muse_accounts.gate
-        self.muse_runner.on_unavailable = self.muse_accounts.report_unavailable
-        self.muse_runner.on_video_limit = self.muse_accounts.report_video_limit
-        self.muse_runner.on_region_blocked = self.muse_accounts.report_region_blocked
-        self.muse_runner.video_saved.connect(self.muse_accounts.count_video)
-        # Dừng tạo (xong hoặc bấm Dừng): đọc lại token để bảng tài khoản có số sau batch cuối.
-        self.muse_runner.running_changed.connect(
-            lambda running: None if running else QTimer.singleShot(
-                3000, lambda: None if self.muse_runner.running else self.muse_accounts.refresh_after_run()
-            )
-        )
+        self._wire_muse_lane(self.muse_runner, self.muse_accounts)
         self.muse_browser.load_finished.connect(self._maybe_check_muse_login_after_load)
         self._pending_muse_login_check_after_load = False
-        # Luồng Muse 2 và 3 (chế độ Muse ×2/×3): mỗi luồng một trang điều khiển + tab trình duyệt riêng, tài khoản
-        # riêng (lane2_id/lane3_id), chung danh sách tài khoản/profile với luồng 1. Profile tạo sẵn của controller chỉ
-        # là chỗ giữ, đổi ngay sang profile tài khoản khi luồng nhận tài khoản.
-        self.muse2_browser_view, self.muse2_browser, self.muse2_client, self.muse2_runner, self.muse2_accounts = (
-            self._build_muse_lane(2, chat_lock_owner)
-        )
-        self.muse3_browser_view, self.muse3_browser, self.muse3_client, self.muse3_runner, self.muse3_accounts = (
-            self._build_muse_lane(3, chat_lock_owner)
-        )
-        # Các luồng Muse theo thứ tự: (browser, client, accounts, runner).
-        self.muse_lanes = [
-            (self.muse_browser, self.muse_client, self.muse_accounts, self.muse_runner),
-            (self.muse2_browser, self.muse2_client, self.muse2_accounts, self.muse2_runner),
-            (self.muse3_browser, self.muse3_client, self.muse3_accounts, self.muse3_runner),
-        ]
+        # Các luồng Muse theo thứ tự: (browser, client, accounts, runner); tab trình duyệt của từng luồng.
+        # Luồng 2..N (chế độ Muse ×N): mỗi luồng một trang điều khiển + tab trình duyệt riêng, tài khoản riêng,
+        # chung danh sách tài khoản/profile với luồng 1.
+        self.muse_lanes = [(self.muse_browser, self.muse_client, self.muse_accounts, self.muse_runner)]
+        self.muse_lane_views = [self.muse_browser_view]
+        for index in range(2, MUSE_LANE_MAX + 1):
+            view, lane = self._build_muse_lane(index, chat_lock_owner)
+            self.muse_lane_views.append(view)
+            self.muse_lanes.append(lane)
         lane_managers = [lane[2] for lane in self.muse_lanes]
         for index, manager in enumerate(lane_managers, start=1):
             manager.peers = [m for m in lane_managers if m is not manager]
@@ -336,9 +321,14 @@ class MainWindow(QMainWindow):
         self.meta_runner.video_saved.connect(self.meta_accounts.count_video)
         self.meta_browser.load_finished.connect(self._maybe_check_meta_login_after_load)
         self._pending_meta_login_check_after_load = False
-        self.chat_video = ChatVideoDispatcher(
-            self.muse_runner, self.meta_runner, self.chat_video_queue, self, muse2=self.muse2_runner, muse3=self.muse3_runner,
-        )
+        self.chat_video = ChatVideoDispatcher([lane[3] for lane in self.muse_lanes], self.meta_runner, self.chat_video_queue, self)
+        # Tài khoản Muse tới ngày đặt lại hạn mức: tự tick dùng lại lúc mở app (đợi khung Nhật ký dựng xong) và định kỳ;
+        # đang chạy nhiều luồng mà có luồng đã rút lui vì hết tài khoản thì cho luồng đó chạy tiếp.
+        self._muse_revive_timer = QTimer(self)
+        self._muse_revive_timer.setInterval(MUSE_REVIVE_INTERVAL_MS)
+        self._muse_revive_timer.timeout.connect(self._revive_muse_accounts)
+        self._muse_revive_timer.start()
+        QTimer.singleShot(3000, self._revive_muse_accounts)
         self.runner = JobRunner(self.browser)
         self.downloader = DownloadRunner(self.browser)
         self._apply_settings(self.settings, announce=False)
@@ -399,7 +389,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self._load_csv(csv_path))
 
     def _build_muse_lane(self, index: int, lock_owner: str):
-        """Luồng Muse thứ `index` (2, 3): trình duyệt + trang điều khiển + runner + manager tài khoản riêng."""
+        """Luồng Muse thứ `index` (2, 3...): tab trình duyệt và (browser, client, accounts, runner) riêng.
+
+        Profile tạo sẵn của controller chỉ là chỗ giữ, đổi ngay sang profile tài khoản khi luồng nhận tài khoản.
+        """
         name = f"Muse {index}"
         view = QWebEngineView()
         blank = user_data_dir() / f"muse_lane{index}_blank"
@@ -415,19 +408,26 @@ class MainWindow(QMainWindow):
         )
         accounts = MuseAccountManager(
             self.muse_accounts_store, browser, client, self,
-            slot=f"lane{index}_id", lane_name=name, lane_index=index, share_with=self.muse_accounts,
+            lane_name=name, lane_index=index, share_with=self.muse_accounts,
         )
+        self._wire_muse_lane(runner, accounts)
+        return view, (browser, client, accounts, runner)
+
+    @staticmethod
+    def _wire_muse_lane(runner: MuseRunner, accounts: MuseAccountManager) -> None:
+        """Nối runner một luồng Muse với bộ quản lý tài khoản của luồng: kiểm tra/đổi tài khoản trước mỗi tin, báo lỗi
+        tài khoản (không trả video, hết lượt, hạn chế khu vực), đếm video."""
         runner.account_gate = accounts.gate
         runner.on_unavailable = accounts.report_unavailable
         runner.on_video_limit = accounts.report_video_limit
         runner.on_region_blocked = accounts.report_region_blocked
         runner.video_saved.connect(accounts.count_video)
+        # Dừng tạo (xong hoặc bấm Dừng): đọc lại token để bảng tài khoản có số sau batch cuối.
         runner.running_changed.connect(
             lambda running: None if running else QTimer.singleShot(
                 3000, lambda: None if runner.running else accounts.refresh_after_run()
             )
         )
-        return view, browser, client, runner, accounts
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -454,9 +454,7 @@ class MainWindow(QMainWindow):
         # Chưa đăng nhập Flow: người dùng đăng nhập trong browser của app (cùng profile với tool).
         self.video_page.open_flow_requested.connect(lambda: self._show_google_flow_page(True, True))
         self.page_stack.addWidget(self.video_page)
-        self.muse_page = MuseVideoPage(
-            self.chat_video, self.muse_client, self.meta_client, client2=self.muse2_client, client3=self.muse3_client,
-        )
+        self.muse_page = MuseVideoPage(self.chat_video, [lane[1] for lane in self.muse_lanes], self.meta_client)
         self.muse_page.log_message.connect(self._append_log)
         self.muse_page.logs_toggle_requested.connect(lambda: self._toggle_logs_drawer())
         self.muse_page.open_login_requested.connect(lambda: self._show_muse_login_page(True, True))
@@ -1078,7 +1076,7 @@ class MainWindow(QMainWindow):
         # Mỗi luồng một trình duyệt: Muse 1 (tài khoản luồng chính), Muse 2/3 (tài khoản luồng 2/3 của chế độ
         # Muse ×2/×3), chọn bằng thanh nút gạt có chấm trạng thái đăng nhập của từng luồng.
         self.muse_browser_tabs = LaneTabs()
-        for i, view in enumerate((self.muse_browser_view, self.muse2_browser_view, self.muse3_browser_view), start=1):
+        for i, view in enumerate(self.muse_lane_views, start=1):
             self.muse_browser_tabs.add_tab(view, f"Muse {i}")
         self.muse_browser_tabs.currentChanged.connect(self._on_muse_tab_changed)
         for index, (_browser, client, _accounts, _runner) in enumerate(self.muse_lanes):
@@ -1124,7 +1122,26 @@ class MainWindow(QMainWindow):
         self._set_muse_login_state(LOGIN_CHECKING)
         self.muse_browser.load_url(MUSE_HOME_URL)
 
+    def _revive_muse_accounts(self) -> None:
+        if self.muse_accounts.busy:
+            return
+        self.muse_accounts.revive_reset_accounts()
+        chat_video = self.chat_video
+        if not chat_video.running or chat_video.stopping:
+            return
+        active = chat_video.runners()
+        for index, (_browser, _client, accounts, runner) in enumerate(self.muse_lanes, start=1):
+            if runner in active and runner.retired and not runner.running and accounts.spare_ready():
+                runner.retired = False
+                if runner.resume():
+                    self._append_log("INFO", f"Muse {index}: có tài khoản Muse sẵn sàng lại, luồng này chạy tiếp.")
+                else:
+                    runner.retired = True
+
     def _on_muse_accounts_changed(self) -> None:
+        # Người dùng vừa tick tài khoản / đặt lại trạng thái lúc đang chạy: luồng đã rút lui chạy tiếp ngay.
+        if getattr(self, "chat_video", None) is not None:
+            QTimer.singleShot(0, self._revive_muse_accounts)
         # Luồng 1 vừa đổi sang đúng tài khoản luồng 2/3 (hoặc tài khoản luồng đó bị xóa): luồng đó nhận tài khoản khác.
         # Không làm khi đang tạo video (gate tự xử lý) hay khi đang kiểm tra lần lượt mọi tài khoản.
         chat_video = getattr(self, "chat_video", None)
@@ -1141,8 +1158,8 @@ class MainWindow(QMainWindow):
         total = len(self.muse_accounts_store.accounts)
         if hasattr(self, "muse_page"):
             self.muse_page.set_account_text(f"Tài khoản: {names[0]} · {self.muse_accounts.available_count()}/{self.muse_accounts.rotation_count()} còn hạn mức tuần" if total else "")
-            self.muse_page.set_account2_text(f"Tài khoản: {names[1]}" if total else "")
-            self.muse_page.set_account3_text(f"Tài khoản: {names[2]}" if total else "")
+            for lane, name in enumerate(names[1:], start=1):
+                self.muse_page.set_account_text(f"Tài khoản: {name}" if total else "", lane)
         if hasattr(self, "muse_accounts_panel"):
             self.muse_accounts_panel.refresh()
         # Tab Muse 2/3 tự mở Muse bằng tài khoản của luồng (đổi tài khoản thì trang cũ bị thay, mở lại).
@@ -1155,23 +1172,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "page_stack") and self.page_stack.currentWidget() is self.muse_login_page:
             if "muse.ai" not in self.muse_browser.current_url():
                 self._open_muse_home()
-
-    def _check_muse_login(self) -> None:
-        lane = self._muse_lane_tab()
-        if lane >= 1:
-            # Luồng 2/3: kiểm tra bằng đọc hạn mức (cũng xác nhận đăng nhập) trên trang điều khiển của luồng đó.
-            accounts = self.muse_lanes[lane][2]
-            if self.chat_video.running:
-                self._append_log("INFO", f"Đang tạo video: luồng Muse {lane + 1} tự kiểm tra trước mỗi tin.")
-            elif accounts.current() is not None:
-                accounts.check_current(lambda account, error: None)
-            return
-        self._set_muse_login_state(LOGIN_CHECKING)
-        if "muse.ai" not in self.muse_browser.current_url():
-            self._open_muse_home()
-            return
-        self._muse_login_check_attempts = 0
-        self.muse_browser.run_javascript(muse_dom_scripts.STATE_JS, self._handle_muse_login_check_result)
 
     def _maybe_check_muse_login_after_load(self, ok: bool) -> None:
         if not self._pending_muse_login_check_after_load:
@@ -1630,7 +1630,7 @@ class MainWindow(QMainWindow):
         self.candidate_pools_by_row_id = {}
         self.rejected_candidate_ids_by_row_id = {}
         self.codex_session_id = ""
-        self.queue.phase = "idle"
+        self.queue.phase = PHASE_IDLE
         self._clear_grid()
         self.queue.populate(self.rows)
         self.grid_scroll.setUpdatesEnabled(False)
@@ -1655,8 +1655,6 @@ class MainWindow(QMainWindow):
                 f"({prefilled} có sẵn từ trước, {downloaded} do tool tải ở lần chạy trước).",
             )
         self._sync_search_progress_from_rows()
-
-
 
     def _update_queue_row(self, row: SearchInputRow) -> None:
         self.queue.set_status(row.row_id, self.queue.row_status_text(row.status), self.queue.row_status_color(row.status))
@@ -1930,43 +1928,8 @@ class MainWindow(QMainWindow):
             self.select_all_results_checkbox.setCheckState(Qt.CheckState.PartiallyChecked)
         self.select_all_results_checkbox.blockSignals(False)
 
-
-
     def _scroll_result_to_card(self, card: FootageCard) -> None:
         QTimer.singleShot(0, lambda card=card: follow_scroll_widget(self.grid_scroll, card, self.grid_layout.verticalSpacing()))
-
-    def _build_placeholder_cards_from_rows(self) -> None:
-        for row in self.rows:
-            if row.row_id in self.card_by_source_row_id:
-                continue
-            card = FootageCard(self._placeholder_candidate_for_row(row))
-            card.retry_requested.connect(self._retry_candidate_download)
-            card.selection_changed.connect(self._handle_result_card_selection_changed)
-            card.set_selected_for_download(False, emit_signal=False)
-            self.displayed_cards.append(card)
-            self.displayed_source_rows.add(row.row_id)
-            self.card_by_source_row_id[row.row_id] = card
-            self.card_by_candidate_id[card.candidate.candidate_id] = card
-        self._relayout_grid()
-        self._sync_result_selection_controls()
-
-    def _placeholder_candidate_for_row(self, row: SearchInputRow) -> StockCandidate:
-        return StockCandidate(
-            candidate_id=f"placeholder_{row.row_id}",
-            source_row_id=row.row_id,
-            source_row_number=row.row_number,
-            beat_id=row.beat_id,
-            asset_id=row.asset_id,
-            main_idea=row.main_idea,
-            visual_query=row.visual_query,
-            avoid=row.avoid,
-            search_query=row.visual_query,
-            title=row.visual_query or row.asset_id or row.beat_id or "Footage đang chờ",
-            item_url="",
-            item_type=row.item_type or "stock-video",
-            provider=normalize_source_provider(row.provider) or DEFAULT_SOURCE_PROVIDER,
-            raw_metadata={"placeholder_row_card": True},
-        )
 
     @staticmethod
     def _is_placeholder_candidate(candidate: StockCandidate) -> bool:
@@ -2026,7 +1989,7 @@ class MainWindow(QMainWindow):
         if not result.candidates:
             return
 
-        self.queue.phase = "search"
+        self.queue.phase = PHASE_SEARCH
         for candidate in result.candidates:
             row = self._row_by_id(candidate.source_row_id)
             if row:
@@ -2237,7 +2200,7 @@ class MainWindow(QMainWindow):
         if not self.rows:
             QMessageBox.information(self, "Chưa có CSV", "Hãy import CSV trước khi Start.")
             return
-        self.queue.phase = "search"
+        self.queue.phase = PHASE_SEARCH
         recovered_candidates = list(self.selected_candidates)
         if recovered_candidates:
             start_mode = self._ask_existing_recovery_start_mode()
@@ -2392,7 +2355,7 @@ class MainWindow(QMainWindow):
 
     def _on_download_started(self) -> None:
         self._stop_requested = False
-        self.queue.phase = "download"
+        self.queue.phase = PHASE_DOWNLOAD
         for card in self.displayed_cards:
             card.set_retry_visible(False)
         self.start_btn.setEnabled(False)

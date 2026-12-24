@@ -170,10 +170,6 @@ class QueueTableController:
         item.setText(text)
         item.setForeground(color)
 
-    def set_row_status(self, row: SearchInputRow) -> None:
-        """Cập nhật ô status theo trạng thái search của row."""
-        self.set_status(row.row_id, self.row_status_text(row.status), self.row_status_color(row.status))
-
     def scroll_to_row(self, row_id: str) -> None:
         table_row = self.row_table_map.get(row_id)
         if table_row is None:
