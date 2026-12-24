@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWebEngineCore import QWebEngineProfile
 
 from infrastructure.browser.controller import BrowserController
-from infrastructure.browser.cookie_import import CookieSpec, cookie_expiry, import_cookies
+from infrastructure.browser.cookie_import import CookieSpec, cookie_expiry, import_cookies, wipe_login
 from infrastructure.browser.identity import apply_chrome_identity
 from providers.muse.account_store import (
     LEGACY_PROFILE,
@@ -258,14 +258,31 @@ class MuseAccountManager(QObject):
         self.store.remove(account_id)
         if was_current and self.store.accounts and self.lane_index <= 1:
             self.switch_to(self.current_id, "tài khoản cũ đã xóa")
-        self.log_message.emit("INFO", f"Đã xóa tài khoản Muse \"{account.name}\" (dữ liệu đăng nhập xóa ở lần mở app sau).")
+        profile = self._profiles.get(account.profile)
+        if profile is not None:
+            # Trang nào còn mở bằng profile này phải rời đi trước, không thì trang có thể ghi cookie trở lại.
+            for manager in [self, *self.peers]:
+                if manager.client.page.profile() is profile:
+                    manager.cancel_login()
+                    manager.client.set_profile(manager._blank_profile)
+                if manager.browser.page.profile() is profile:
+                    manager.browser.set_profile(manager._blank_profile)
+                    manager.browser.load_url(manager.client.HOME_URL)
+        wipe_login(profile, self.store.data_dir, account.profile)
+        self._cooldown.pop(account.id, None)
+        self._login_failed.pop(account.id, None)
+        self.log_message.emit("INFO", f"Đã xóa tài khoản Muse \"{account.name}\" và cookie đăng nhập.")
         self.accounts_changed.emit()
 
     def remove_all(self) -> None:
         # Xóa cookie ngay khi các profile còn sống. Thư mục profile sẽ được store dọn ở lần mở app sau,
         # vì Chromium không cho xóa an toàn thư mục của profile đang mở.
+        # Tài khoản chưa mở trong phiên này thì xóa luôn thư mục.
         for profile in self._profiles.values():
             profile.cookieStore().deleteAllCookies()
+        for account in self.store.accounts:
+            if account.profile not in self._profiles:
+                wipe_login(None, self.store.data_dir, account.profile)
         count = self.store.remove_all()
         if not count:
             return

@@ -16,7 +16,7 @@ from PySide6.QtWebEngineCore import QWebEngineProfile
 
 from features.generation.domain.meta_ai import META_DAILY_CAP
 from infrastructure.browser.controller import BrowserController
-from infrastructure.browser.cookie_import import CookieSpec, cookie_expiry, import_cookies
+from infrastructure.browser.cookie_import import CookieSpec, cookie_expiry, import_cookies, wipe_login
 from infrastructure.browser.identity import apply_chrome_identity
 from providers.meta_ai.account_store import MetaAccount, MetaAccountStore, earliest_reopen, today_key
 from providers.meta_ai.meta_client import MetaClient
@@ -142,7 +142,8 @@ class MetaAccountManager(QObject):
                 self.switch_to(self.store.current_id, "tài khoản cũ đã xóa")
             else:
                 self.activate_current()
-        self.log_message.emit("INFO", f"Đã xóa tài khoản Meta AI \"{account.name}\" (dữ liệu đăng nhập xóa ở lần mở app sau).")
+        wipe_login(self._profiles.get(account.profile), self.store.data_dir, account.profile)
+        self.log_message.emit("INFO", f"Đã xóa tài khoản Meta AI \"{account.name}\" và cookie đăng nhập.")
         self.accounts_changed.emit()
 
     def reorder(self, ids: list[str]) -> None:

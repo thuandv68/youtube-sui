@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable
 
 from PySide6.QtCore import QByteArray, QDateTime, QUrl
@@ -180,6 +182,20 @@ def _specs_from_header(text: str, default_domain: str) -> list[CookieSpec]:
 def cookie_expiry(specs: list[CookieSpec], name: str) -> float:
     """Hạn (Unix giây) của cookie `name`; 0 nếu không có hoặc là cookie phiên."""
     return next((spec.expires or 0.0 for spec in specs if spec.name == name), 0.0)
+
+
+def wipe_login(profile: QWebEngineProfile | None, data_dir: Path, rel: str) -> None:
+    """Xóa ngay dữ liệu đăng nhập của tài khoản vừa xóa khỏi tool.
+
+    Profile đang mở (`profile`): chỉ xóa được cookie, Chromium còn giữ thư mục nên store dọn ở lần mở app sau.
+    Profile chưa mở trong phiên này (None): xóa luôn thư mục `data_dir/rel`.
+    """
+    if profile is not None:
+        profile.cookieStore().deleteAllCookies()
+        return
+    path = (data_dir / rel).resolve()
+    if data_dir.resolve() in path.parents:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def import_cookies(profile: QWebEngineProfile, specs: list[CookieSpec], *, clear_existing: bool) -> int:

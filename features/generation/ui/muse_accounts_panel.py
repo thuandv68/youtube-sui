@@ -688,11 +688,13 @@ class MuseAccountsPanel(QWidget):
         account = self.manager.store.get(account_id)
         if account is None:
             return
-        if account_id == self.manager.store.current_id and self._blocked():
+        # Luồng nào đang dùng tài khoản này mà đang tạo video thì không cho xóa: xóa cookie làm hỏng batch đang chạy.
+        in_use = account_id == self.manager.store.current_id or any(lane.current_id == account_id for _, lane in self.extra_lanes)
+        if in_use and self._blocked():
             return
         answer = QMessageBox.question(
             self, f"Xóa tài khoản {self.PROVIDER}",
-            f"Xóa \"{account.name}\" khỏi tool? Cookie đăng nhập của tài khoản này trong tool sẽ bị xóa ở lần mở app sau.",
+            f"Xóa \"{account.name}\" khỏi tool? Cookie đăng nhập của tài khoản này trong tool sẽ bị xóa ngay.",
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.manager.remove(account_id)
