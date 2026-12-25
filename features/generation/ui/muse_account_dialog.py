@@ -1,5 +1,5 @@
 """Hộp thoại "Thêm nhanh" tài khoản Muse: dán dòng thông tin tài khoản nơi bán gửi
-(`mã | email | link OTP | hatch_sess=...`), một dòng hoặc cả danh sách. Tên tài khoản do tool tự đặt (Muse-n)."""
+(`tên | email | link OTP`, cookie hatch_sess tùy chọn), một dòng hoặc cả danh sách. Tên tài khoản do tool tự đặt (Muse-n)."""
 
 from __future__ import annotations
 
@@ -27,14 +27,16 @@ def ask_muse_accounts(
     layout = QVBoxLayout(dialog)
 
     hint = QLabel(
-        "Dán thông tin tài khoản như nơi bán gửi, mỗi dòng một tài khoản: <b>mã | email | link OTP | hatch_sess=...</b><br>"
-        "Tên tự đặt Muse-1, Muse-2... nối tiếp danh sách. Email đã có trong tool thì chỉ cập nhật cookie. "
-        "Cookie hết hạn thì tool tự đăng nhập lại bằng email + link OTP."
+        "Dán thông tin tài khoản như nơi bán gửi, mỗi dòng một tài khoản: <b>tên | email | link OTP</b> "
+        "(cookie <code>hatch_sess=...</code> dán thêm nếu có cũng được).<br>"
+        "Link OTP nhận cả giao diện <b>tempmail.plus</b> (vd. https://tempmail.plus/en/?ten@mailto.plus) "
+        "lẫn link đọc mã dạng JSON. Tên tự đặt Muse-1, Muse-2... nối tiếp danh sách. "
+        "Email đã có trong tool thì chỉ cập nhật. Chưa đăng nhập / cookie hết hạn thì tool tự đăng nhập bằng email + link OTP."
     )
     hint.setWordWrap(True)
     layout.addWidget(hint)
     editor = QPlainTextEdit()
-    editor.setPlaceholderText("1501RN | ten@haiproxy.top | https://otp.haiproxy.top/read?email=...&key=... | hatch_sess=...")
+    editor.setPlaceholderText("47TM | ten@mailto.plus | https://tempmail.plus/en/?ten@mailto.plus")
     layout.addWidget(editor, 1)
     status = QLabel("")
     status.setWordWrap(True)
@@ -67,16 +69,22 @@ def ask_muse_accounts(
         dupes = sorted({e for e in emails if emails.count(e) > 1})
         if dupes:
             return fail(f"Trùng email trong danh sách: {', '.join(dupes)}.")
-        missing = [item.name or "?" for item in items if not item.has_cookie(session_cookie)]
-        if missing:
-            return fail(f"Thiếu cookie {session_cookie} (phiên đăng nhập) ở: {', '.join(missing)}.")
+        # Mỗi tài khoản phải đăng nhập được: hoặc có cookie phiên (dùng ngay), hoặc có link OTP (tool tự đăng nhập lấy cookie).
+        no_login = [item.name or "?" for item in items if not item.has_cookie(session_cookie) and not item.otp_url]
+        if no_login:
+            return fail(f"Cần cookie {session_cookie} hoặc link OTP (để tự đăng nhập) ở: {', '.join(no_login)}.")
         now = time.time()
-        expired = [item.name for item in items if 0 < cookie_expiry(item.specs, session_cookie) < now]
+        # Cookie hết hạn chỉ chặn khi không có link OTP; có link OTP thì hết hạn tool tự đăng nhập lại.
+        expired = [item.name for item in items if not item.otp_url and 0 < cookie_expiry(item.specs, session_cookie) < now]
         if expired:
-            return fail(f"{session_cookie} đã hết hạn ở: {', '.join(expired)}.")
+            return fail(f"{session_cookie} đã hết hạn (và không có link OTP) ở: {', '.join(expired)}.")
+        with_cookie = sum(1 for item in items if item.has_cookie(session_cookie))
+        otp_only = sum(1 for item in items if item.otp_url and not item.has_cookie(session_cookie))
         names = ", ".join(item.email for item in items[:5]) + (" ..." if len(items) > 5 else "")
+        detail = ", ".join(p for p in (f"{with_cookie} có cookie" if with_cookie else "",
+                                       f"{otp_only} tự đăng nhập bằng OTP" if otp_only else "") if p)
         status.setStyleSheet(_OK_STYLE)
-        status.setText(f"Đọc được {len(items)} tài khoản có {session_cookie}: {names}")
+        status.setText(f"Đọc được {len(items)} tài khoản ({detail}): {names}")
         parsed["items"] = items
         return True
 

@@ -7,6 +7,9 @@ Quy trình (khảo sát trang thật 2026-12-17, đăng nhập qua tài khoản 
   → vào lại muse.ai đã đăng nhập (ô chat sẵn sàng).
 Link OTP (vd. https://otp.haiproxy.top/read?email=..&key=..) là trang JS gọi `/otp?email=..&key=..` → JSON
 `{otp, receivedAt, subject, ...}`; mã mới = mã có receivedAt khác mã đọc được trước khi bấm Continue.
+Link tempmail.plus (vd. https://tempmail.plus/en/?ten@mailto.plus) là giao diện web, không trả mã khi tải thẳng:
+với link này tool gọi API thật của tempmail.plus (`/api/mails` lấy mail mới nhất → `/api/mails/<id>` đọc nội dung
+→ tìm chuỗi 6 số), dùng `timestamp` của mail làm dấu thời gian để phân biệt mã mới với mã cũ.
 Selector dựa vào thuộc tính autocomplete/type nên chạy được cả giao diện tiếng Việt.
 
 Chạy trên trang điều khiển (`MuseClient.page`) của tài khoản đang dùng, nên cookie mới nằm luôn trong profile đó.
@@ -166,6 +169,27 @@ def parse_otp_payload(raw: bytes) -> tuple[str, str]:
     return (match.group(1) if match else ""), ""
 
 
+def is_tempmail_url(otp_url: str) -> bool:
+    """Link OTP có phải giao diện web tempmail.plus không (phải đọc qua API, không tải thẳng được)."""
+    return "tempmail.plus" in urlsplit(otp_url.strip()).netloc.lower()
+
+
+def tempmail_email(otp_url: str, fallback: str) -> str:
+    """Email hộp thư tempmail.plus: lấy từ sau dấu `?` của link; không có thì dùng email đăng nhập."""
+    query = urlsplit(otp_url.strip()).query.strip()
+    # Link kiểu https://tempmail.plus/en/?ten@mailto.plus → email nằm nguyên trong query (không "key=value").
+    if query and "@" in query and "=" not in query.split("@", 1)[0]:
+        return query
+    return fallback
+
+
+def code_from_mail(data: dict[str, Any]) -> str:
+    """Tìm mã 6 số trong một mail đọc từ tempmail.plus (gộp subject + text + html, bỏ thẻ HTML)."""
+    blob = " ".join(str(data.get(k) or "") for k in ("subject", "text", "html"))
+    match = re.search(r"(?<!\d)(\d{6})(?!\d)", re.sub(r"<[^>]+>", " ", blob))
+    return match.group(1) if match else ""
+
+
 class MuseOtpLogin(QObject):
     """Một lần đăng nhập; callback(ok, lỗi) đúng một lần. Gọi `start()`; `cancel()` để dừng."""
 
@@ -173,7 +197,18 @@ class MuseOtpLogin(QObject):
         super().__init__(client)
         self.client = client
         self.email = email
-        self.api_url = otp_api_url(otp_url)
+        # Hai nguồn OTP: "tempmail" (đọc hộp thư tempmail.plus qua API) hoặc "generic" (tải thẳng link → JSON/6 số).
+        if is_tempmail_url(otp_url):
+            self.otp_source = "tempmail"
+            parts = urlsplit(otp_url.strip())
+            self.mail_api_base = f"{parts.scheme or 'https'}://{parts.netloc}/api"
+            self.mail_email = tempmail_email(otp_url, email)
+            self.api_url = ""
+        else:
+            self.otp_source = "generic"
+            self.mail_api_base = ""
+            self.mail_email = ""
+            self.api_url = otp_api_url(otp_url)
         self.callback = callback
         self.log = log
         self.net = QNetworkAccessManager(self)
@@ -386,15 +421,28 @@ class MuseOtpLogin(QObject):
 
     # ---------- đọc OTP ----------
 
-    def _fetch_otp(self, done: Callable[[str, str, str], None]) -> None:
-        self.fetching = True
-        url = QUrl(self.api_url)
+    def _http_get(self, url_str: str) -> QNetworkReply:
+        """GET một URL (thêm tham số chống cache + User-Agent trình duyệt để tempmail.plus không chặn)."""
+        url = QUrl(url_str)
         query = url.query()
         url.setQuery((query + "&" if query else "") + f"_={int(time.time() * 1000)}")
         request = QNetworkRequest(url)
         request.setTransferTimeout(15000)
         request.setRawHeader(b"Cache-Control", b"no-store")
-        reply = self.net.get(request)
+        request.setRawHeader(b"User-Agent", b"Mozilla/5.0")
+        request.setRawHeader(b"Accept", b"application/json, text/plain, */*")
+        return self.net.get(request)
+
+    def _fetch_otp(self, done: Callable[[str, str, str], None]) -> None:
+        self.fetching = True
+        if self.otp_source == "tempmail":
+            self._fetch_tempmail_otp(done)
+        else:
+            self._fetch_generic_otp(done)
+
+    def _fetch_generic_otp(self, done: Callable[[str, str, str], None]) -> None:
+        """Tải thẳng link OTP → JSON `{otp, receivedAt}` hoặc text có chuỗi 6 số."""
+        reply = self._http_get(self.api_url)
 
         def finished() -> None:
             self.fetching = False
@@ -406,6 +454,61 @@ class MuseOtpLogin(QObject):
             done(code, stamp, "")
 
         reply.finished.connect(finished)
+
+    # Số mail mới nhất tối đa mở ra để tìm mã (mail chứa mã luôn là mail mới nhất → 1-2 là đủ).
+    TEMPMAIL_SCAN = 3
+
+    def _fetch_tempmail_otp(self, done: Callable[[str, str, str], None]) -> None:
+        """Đọc hộp thư tempmail.plus: lấy danh sách mail → mở lần lượt mail mới nhất tìm mã 6 số."""
+        list_url = f"{self.mail_api_base}/mails?email={self.mail_email}&limit=20&epin="
+        reply = self._http_get(list_url)
+
+        def listed() -> None:
+            reply.deleteLater()
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                self.fetching = False
+                done("", "", reply.errorString())
+                return
+            try:
+                data = json.loads(bytes(reply.readAll()).decode("utf-8", "replace"))
+            except json.JSONDecodeError as exc:
+                self.fetching = False
+                done("", "", f"danh sách mail không phải JSON: {exc}")
+                return
+            mails = [m for m in (data.get("mail_list") or []) if isinstance(m, dict)][: self.TEMPMAIL_SCAN]
+            self._scan_mails(mails, done)
+
+        reply.finished.connect(listed)
+
+    def _scan_mails(self, mails: list[dict[str, Any]], done: Callable[[str, str, str], None]) -> None:
+        """Mở từng mail (mới nhất trước), trả về mã 6 số đầu tiên tìm thấy kèm timestamp của mail đó."""
+        if not mails:
+            self.fetching = False
+            done("", "", "")  # chưa có mail nào chứa mã: coi như chưa có mã mới, chờ tiếp
+            return
+        mail, rest = mails[0], mails[1:]
+        mail_id = mail.get("mail_id")
+        stamp = str(mail.get("timestamp") or mail.get("time") or "")
+        reply = self._http_get(f"{self.mail_api_base}/mails/{mail_id}?email={self.mail_email}&epin=")
+
+        def detailed() -> None:
+            reply.deleteLater()
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                self._scan_mails(rest, done)  # mail này lỗi thì thử mail kế
+                return
+            try:
+                detail = json.loads(bytes(reply.readAll()).decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                self._scan_mails(rest, done)
+                return
+            code = code_from_mail(detail) if isinstance(detail, dict) else ""
+            if code:
+                self.fetching = False
+                done(code, stamp, "")
+                return
+            self._scan_mails(rest, done)
+
+        reply.finished.connect(detailed)
 
     def _finish(self, ok: bool, error: str) -> None:
         if self.done:
